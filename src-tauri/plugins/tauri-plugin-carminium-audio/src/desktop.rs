@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rodio::{Decoder, OutputStream, Sink, Source};
+use rodio::{buffer::SamplesBuffer, Decoder, OutputStream, Sink, Source};
 use serde::de::DeserializeOwned;
 use tauri::{ipc::Channel, plugin::PluginApi, AppHandle, Runtime};
 
@@ -28,6 +28,11 @@ enum AudioCmd {
         base_position_ms: f64,
         duration_ms: f64,
         seekable_in_sink: bool,
+    },
+    LoadFailed {
+        gen: u64,
+        track_id: String,
+        message: String,
     },
     Pause,
     Resume,
@@ -89,6 +94,16 @@ fn find_ffmpeg() -> Option<PathBuf> {
 
     for c in candidates {
         if c.exists() && c.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&c) {
+                    let mode = meta.permissions().mode();
+                    if mode & 0o111 == 0 {
+                        let _ = std::fs::set_permissions(&c, std::fs::Permissions::from_mode(mode | 0o755));
+                    }
+                }
+            }
             return Some(c);
         }
     }
@@ -101,7 +116,7 @@ fn decode_with_ffmpeg(
     seek_ms: f64,
 ) -> Result<Box<dyn Source<Item = i16> + Send>, String> {
     let ffmpeg = find_ffmpeg().ok_or_else(|| "ffmpeg not found for fallback decode".to_string())?;
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = Command::new(&ffmpeg);
     cmd.arg("-hide_banner").arg("-loglevel").arg("error");
 
     if !headers.is_empty() && (input_path.starts_with("http://") || input_path.starts_with("https://")) {
@@ -116,19 +131,22 @@ fn decode_with_ffmpeg(
     }
     cmd.arg("-i")
         .arg(input_path)
-        .args(["-vn", "-acodec", "pcm_s16le", "-f", "wav", "pipe:1"])
+        .args(["-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", "-f", "s16le", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = cmd.output().map_err(|e| format!("ffmpeg spawn failed: {e}"))?;
-    if !output.status.success() || output.stdout.is_empty() {
+    let output = cmd.output().map_err(|e| format!("ffmpeg ({}) spawn failed: {e}", ffmpeg.display()))?;
+    if !output.status.success() || output.stdout.len() < 4 {
         let err_msg = String::from_utf8_lossy(&output.stderr);
         return Err(format!("ffmpeg decode failed: {}", err_msg.trim()));
     }
-    let decoder = Decoder::new_wav(Cursor::new(output.stdout))
-        .map_err(|e| format!("wav decoder failed: {e}"))?;
-    Ok(Box::new(decoder))
+    let sample_count = output.stdout.len() / 2;
+    let mut samples = Vec::with_capacity(sample_count);
+    for chunk in output.stdout.chunks_exact(2) {
+        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    Ok(Box::new(SamplesBuffer::new(2, 44100, samples)))
 }
 
 fn resolve_local_path(url: &str) -> Option<String> {
@@ -262,10 +280,13 @@ fn spawn_loader(
                 });
             }
             Err(err) => {
-                log::warn!("[desktop-audio] {err}");
-                // Let audio_thread emit the error only if still on the same generation
+                eprintln!("[desktop-audio] load failed: {err}");
                 if play_gen.load(Ordering::SeqCst) == gen {
-                    let _ = tx.send(AudioCmd::Stop);
+                    let _ = tx.send(AudioCmd::LoadFailed {
+                        gen,
+                        track_id: req.metadata.track_id.clone(),
+                        message: err,
+                    });
                 }
             }
         }
@@ -385,6 +406,31 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
                     }
 
                     current_sink = Some(sink);
+                }
+                AudioCmd::LoadFailed {
+                    gen,
+                    track_id,
+                    message,
+                } => {
+                    if play_gen.load(Ordering::SeqCst) != gen {
+                        continue;
+                    }
+                    is_playing = false;
+                    is_paused = false;
+                    emit_event(
+                        &event_channel,
+                        NativeAudioEvent::Error {
+                            message,
+                            track_id: track_id.clone(),
+                        },
+                    );
+                    emit_event(
+                        &event_channel,
+                        NativeAudioEvent::State {
+                            status: "stopped".to_string(),
+                            track_id,
+                        },
+                    );
                 }
                 AudioCmd::Pause => {
                     if let Some(s) = current_sink.as_ref() {
