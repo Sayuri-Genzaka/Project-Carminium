@@ -7,6 +7,7 @@ mod lyrics;
 mod player;
 mod scanner;
 mod settings;
+mod sortkey;
 mod subsonic;
 mod webdav;
 
