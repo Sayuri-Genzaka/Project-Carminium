@@ -642,14 +642,44 @@ impl PlayerState {
             } => match action.as_str() {
                 "play" => self.play(app, db),
                 "pause" => self.pause(app),
+                "toggle" => {
+                    let is_playing = self.inner.lock().unwrap().state == "playing";
+                    if is_playing {
+                        self.pause(app);
+                    } else {
+                        self.play(app, db);
+                    }
+                }
+                "stop" => self.pause(app),
                 "next" => self.next_track(app, db, false),
                 "prev" => self.prev_track(app, db),
                 "seek" => {
                     if let Some(ms) = position_ms {
-                        let mut inner = self.inner.lock().unwrap();
-                        inner.position_ms = ms;
-                        drop(inner);
-                        emit_bridge(app, "position_changed", json!(ms));
+                        #[cfg(any(target_os = "ios", target_os = "android"))]
+                        {
+                            let mut inner = self.inner.lock().unwrap();
+                            inner.position_ms = ms;
+                            drop(inner);
+                            emit_bridge(app, "position_changed", json!(ms));
+                        }
+                        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                        {
+                            self.seek(app, ms);
+                        }
+                    }
+                }
+                "seek_by" => {
+                    if let Some(delta_ms) = position_ms {
+                        let target = {
+                            let inner = self.inner.lock().unwrap();
+                            let max = if inner.duration_ms > 0.0 {
+                                inner.duration_ms
+                            } else {
+                                f64::MAX
+                            };
+                            (inner.position_ms + delta_ms).clamp(0.0, max)
+                        };
+                        self.seek(app, target);
                     }
                 }
                 _ => {}

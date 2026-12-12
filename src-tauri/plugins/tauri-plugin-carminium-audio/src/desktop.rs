@@ -10,6 +10,10 @@ use std::time::Duration;
 
 use rodio::{buffer::SamplesBuffer, Decoder, OutputStream, Sink, Source};
 use serde::de::DeserializeOwned;
+use souvlaki::{
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+    SeekDirection,
+};
 use tauri::{ipc::Channel, plugin::PluginApi, AppHandle, Runtime};
 
 use crate::models::*;
@@ -40,6 +44,51 @@ enum AudioCmd {
     Seek(f64),
     SetVolume(f32),
     SetRate(f32),
+    UpdateMetadata(TrackMetadata),
+}
+
+fn push_os_metadata(controls: &Arc<Mutex<Option<MediaControls>>>, meta: &TrackMetadata, duration_ms: f64) {
+    let Ok(mut guard) = controls.lock() else { return };
+    let Some(ctrl) = guard.as_mut() else { return };
+    let cover_url = meta.artwork_path.as_deref().and_then(|p| {
+        if p.is_empty() {
+            None
+        } else if p.starts_with("file://") || p.starts_with("http://") || p.starts_with("https://") {
+            Some(p.to_string())
+        } else {
+            Some(format!("file://{p}"))
+        }
+    });
+    let dur = if duration_ms > 0.0 {
+        Some(Duration::from_secs_f64(duration_ms / 1000.0))
+    } else {
+        meta.duration_ms
+            .filter(|&d| d > 0.0)
+            .map(|d| Duration::from_secs_f64(d / 1000.0))
+    };
+    let _ = ctrl.set_metadata(MediaMetadata {
+        title: if meta.title.is_empty() { None } else { Some(meta.title.as_str()) },
+        artist: if meta.artist.is_empty() { None } else { Some(meta.artist.as_str()) },
+        album: if meta.album.is_empty() { None } else { Some(meta.album.as_str()) },
+        duration: dur,
+        cover_url: cover_url.as_deref(),
+    });
+}
+
+fn push_os_playback(
+    controls: &Arc<Mutex<Option<MediaControls>>>,
+    state: &str,
+    position_ms: f64,
+) {
+    let Ok(mut guard) = controls.lock() else { return };
+    let Some(ctrl) = guard.as_mut() else { return };
+    let prog = Some(MediaPosition(Duration::from_secs_f64(position_ms.max(0.0) / 1000.0)));
+    let playback = match state {
+        "playing" => MediaPlayback::Playing { progress: prog },
+        "paused" => MediaPlayback::Paused { progress: prog },
+        _ => MediaPlayback::Stopped,
+    };
+    let _ = ctrl.set_playback(playback);
 }
 
 trait ReadSeek: Read + Seek + Send + Sync {}
@@ -51,18 +100,76 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
 ) -> crate::Result<CarminiumAudio<R>> {
     let (tx, rx) = mpsc::channel::<AudioCmd>();
     let play_gen = Arc::new(AtomicU64::new(0));
+    let shared_channel: Arc<Mutex<Option<Channel<NativeAudioEvent>>>> = Arc::new(Mutex::new(None));
+    let os_controls: Arc<Mutex<Option<MediaControls>>> = Arc::new(Mutex::new(None));
+
+    // Initialize OS Media Controls (macOS Control Center / Now Playing / Media Keys,
+    // Windows SMTC, Linux MPRIS).
+    let config = PlatformConfig {
+        dbus_name: "carminium",
+        display_name: "Project Carminium",
+        hwnd: None,
+    };
+    match MediaControls::new(config) {
+        Ok(mut controls) => {
+            let ch_for_cb = shared_channel.clone();
+            if let Err(e) = controls.attach(move |event: MediaControlEvent| {
+                let remote = match event {
+                    MediaControlEvent::Play => Some(("play", None)),
+                    MediaControlEvent::Pause => Some(("pause", None)),
+                    MediaControlEvent::Toggle => Some(("toggle", None)),
+                    MediaControlEvent::Next => Some(("next", None)),
+                    MediaControlEvent::Previous => Some(("prev", None)),
+                    MediaControlEvent::Stop => Some(("stop", None)),
+                    MediaControlEvent::SetPosition(MediaPosition(dur)) => {
+                        Some(("seek", Some(dur.as_secs_f64() * 1000.0)))
+                    }
+                    MediaControlEvent::SeekBy(dir, dur) => {
+                        let ms = dur.as_secs_f64() * 1000.0;
+                        let signed = match dir {
+                            SeekDirection::Forward => ms,
+                            SeekDirection::Backward => -ms,
+                        };
+                        Some(("seek_by", Some(signed)))
+                    }
+                    _ => None,
+                };
+                if let Some((action, position_ms)) = remote {
+                    if let Ok(guard) = ch_for_cb.lock() {
+                        if let Some(ch) = guard.as_ref() {
+                            let _ = ch.send(NativeAudioEvent::Remote {
+                                action: action.to_string(),
+                                position_ms,
+                            });
+                        }
+                    }
+                }
+            }) {
+                eprintln!("[desktop-audio] failed to attach OS media controls: {e:?}");
+            } else if let Ok(mut guard) = os_controls.lock() {
+                *guard = Some(controls);
+            }
+        }
+        Err(e) => {
+            eprintln!("[desktop-audio] failed to initialize OS media controls: {e:?}");
+        }
+    }
+
     let tx_clone = tx.clone();
     let gen_clone = play_gen.clone();
+    let ch_clone = shared_channel.clone();
+    let ctrl_clone = os_controls.clone();
 
     std::thread::Builder::new()
         .name("carminium-desktop-audio".to_string())
-        .spawn(move || audio_thread(rx, tx_clone, gen_clone))
+        .spawn(move || audio_thread(rx, tx_clone, gen_clone, ch_clone, ctrl_clone))
         .expect("failed to spawn desktop audio thread");
 
     Ok(CarminiumAudio {
         _app: app.clone(),
         tx: Arc::new(Mutex::new(tx)),
         play_gen,
+        _os_controls: os_controls,
     })
 }
 
@@ -293,7 +400,13 @@ fn spawn_loader(
     });
 }
 
-fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc<AtomicU64>) {
+fn audio_thread(
+    rx: Receiver<AudioCmd>,
+    tx_self: Sender<AudioCmd>,
+    play_gen: Arc<AtomicU64>,
+    shared_channel: Arc<Mutex<Option<Channel<NativeAudioEvent>>>>,
+    os_controls: Arc<Mutex<Option<MediaControls>>>,
+) {
     let mut stream_pair = OutputStream::try_default().ok();
     let mut current_sink: Option<Sink> = None;
     let mut event_channel: Option<Channel<NativeAudioEvent>> = None;
@@ -312,6 +425,9 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(cmd) => match cmd {
                 AudioCmd::SetChannel(ch) => {
+                    if let Ok(mut guard) = shared_channel.lock() {
+                        *guard = Some(ch.clone());
+                    }
                     event_channel = Some(ch);
                 }
                 AudioCmd::PreparePlay { track_id } => {
@@ -344,6 +460,7 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
                     seekable_in_sink = can_seek;
                     let start_ms = req.start_position_ms.unwrap_or(0.0);
                     let auto_play = req.auto_play.unwrap_or(true);
+                    push_os_metadata(&os_controls, &req.metadata, duration_ms);
                     current_req = Some(req);
 
                     if stream_pair.is_none() {
@@ -386,6 +503,7 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
                         sink.pause();
                         is_playing = false;
                         is_paused = true;
+                        push_os_playback(&os_controls, "paused", start_ms.max(base_pos));
                         emit_event(
                             &event_channel,
                             NativeAudioEvent::State {
@@ -396,6 +514,7 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
                     } else {
                         is_playing = true;
                         is_paused = false;
+                        push_os_playback(&os_controls, "playing", start_ms.max(base_pos));
                         emit_event(
                             &event_channel,
                             NativeAudioEvent::State {
@@ -437,6 +556,8 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
                         s.pause();
                         is_playing = false;
                         is_paused = true;
+                        let pos = base_position_ms + s.get_pos().as_secs_f64() * 1000.0;
+                        push_os_playback(&os_controls, "paused", pos);
                         emit_event(
                             &event_channel,
                             NativeAudioEvent::State {
@@ -451,6 +572,8 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
                         s.play();
                         is_playing = true;
                         is_paused = false;
+                        let pos = base_position_ms + s.get_pos().as_secs_f64() * 1000.0;
+                        push_os_playback(&os_controls, "playing", pos);
                         emit_event(
                             &event_channel,
                             NativeAudioEvent::State {
@@ -467,6 +590,7 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
                     is_playing = false;
                     is_paused = false;
                     base_position_ms = 0.0;
+                    push_os_playback(&os_controls, "stopped", 0.0);
                     emit_event(
                         &event_channel,
                         NativeAudioEvent::State {
@@ -484,6 +608,11 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
                                 base_position_ms = 0.0;
                                 seek_ok = true;
                                 let pos = s.get_pos().as_secs_f64() * 1000.0;
+                                push_os_playback(
+                                    &os_controls,
+                                    if is_playing { "playing" } else { "paused" },
+                                    pos,
+                                );
                                 emit_event(
                                     &event_channel,
                                     NativeAudioEvent::Tick {
@@ -529,6 +658,9 @@ fn audio_thread(rx: Receiver<AudioCmd>, tx_self: Sender<AudioCmd>, play_gen: Arc
                         s.set_speed(current_rate);
                     }
                 }
+                AudioCmd::UpdateMetadata(meta) => {
+                    push_os_metadata(&os_controls, &meta, current_duration_ms);
+                }
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -566,6 +698,7 @@ pub struct CarminiumAudio<R: Runtime> {
     _app: AppHandle<R>,
     tx: Arc<Mutex<Sender<AudioCmd>>>,
     play_gen: Arc<AtomicU64>,
+    _os_controls: Arc<Mutex<Option<MediaControls>>>,
 }
 
 impl<R: Runtime> CarminiumAudio<R> {
@@ -616,8 +749,8 @@ impl<R: Runtime> CarminiumAudio<R> {
         self.send(AudioCmd::SetRate(rate))
     }
 
-    pub fn update_metadata(&self, _metadata: TrackMetadata) -> crate::Result<()> {
-        Ok(())
+    pub fn update_metadata(&self, metadata: TrackMetadata) -> crate::Result<()> {
+        self.send(AudioCmd::UpdateMetadata(metadata))
     }
 
     pub fn open_airplay(&self) -> crate::Result<()> {
