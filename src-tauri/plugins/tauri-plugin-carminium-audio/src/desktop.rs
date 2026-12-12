@@ -47,48 +47,169 @@ enum AudioCmd {
     UpdateMetadata(TrackMetadata),
 }
 
-fn push_os_metadata(controls: &Arc<Mutex<Option<MediaControls>>>, meta: &TrackMetadata, duration_ms: f64) {
-    let Ok(mut guard) = controls.lock() else { return };
-    let Some(ctrl) = guard.as_mut() else { return };
-    let cover_url = meta.artwork_path.as_deref().and_then(|p| {
-        if p.is_empty() {
-            None
-        } else if p.starts_with("file://") || p.starts_with("http://") || p.starts_with("https://") {
-            Some(p.to_string())
-        } else {
-            Some(format!("file://{p}"))
-        }
-    });
-    let dur = if duration_ms > 0.0 {
-        Some(Duration::from_secs_f64(duration_ms / 1000.0))
-    } else {
-        meta.duration_ms
-            .filter(|&d| d > 0.0)
-            .map(|d| Duration::from_secs_f64(d / 1000.0))
+type MainThreadRunner = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+
+#[cfg(target_os = "macos")]
+unsafe fn set_macos_artwork_sync(path: &str) {
+    use block::ConcreteBlock;
+    use core_graphics::geometry::CGSize;
+    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
+
+    unsafe extern "C" {
+        static MPMediaItemPropertyArtwork: *mut Object;
+    }
+
+    let Ok(bytes) = std::fs::read(path) else {
+        eprintln!("[desktop-audio] artwork file unreadable: {path}");
+        return;
     };
-    let _ = ctrl.set_metadata(MediaMetadata {
-        title: if meta.title.is_empty() { None } else { Some(meta.title.as_str()) },
-        artist: if meta.artist.is_empty() { None } else { Some(meta.artist.as_str()) },
-        album: if meta.album.is_empty() { None } else { Some(meta.album.as_str()) },
-        duration: dur,
-        cover_url: cover_url.as_deref(),
-    });
+    if bytes.is_empty() {
+        return;
+    }
+
+    let ns_data: *mut Object = msg_send![
+        class!(NSData),
+        dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void
+        length: bytes.len()
+    ];
+    if ns_data.is_null() {
+        return;
+    }
+
+    let image: *mut Object = msg_send![class!(NSImage), alloc];
+    let image: *mut Object = msg_send![image, initWithData: ns_data];
+    if image.is_null() {
+        eprintln!("[desktop-audio] NSImage initWithData failed: {path}");
+        return;
+    }
+
+    let size: CGSize = msg_send![image, size];
+    if size.width <= 0.0 || size.height <= 0.0 {
+        let _: () = msg_send![image, release];
+        return;
+    }
+
+    let img_ptr = image as usize;
+    let handler = ConcreteBlock::new(move |_requested: CGSize| -> *mut Object {
+        img_ptr as *mut Object
+    })
+    .copy();
+
+    let artwork: *mut Object = msg_send![class!(MPMediaItemArtwork), alloc];
+    let artwork: *mut Object = msg_send![
+        artwork,
+        initWithBoundsSize: size
+        requestHandler: &*handler
+    ];
+    if artwork.is_null() {
+        let _: () = msg_send![image, release];
+        return;
+    }
+
+    let media_center: *mut Object = msg_send![class!(MPNowPlayingInfoCenter), defaultCenter];
+    let prev: *mut Object = msg_send![media_center, nowPlayingInfo];
+    let dict: *mut Object = msg_send![class!(NSMutableDictionary), dictionary];
+    if !prev.is_null() {
+        let _: () = msg_send![dict, addEntriesFromDictionary: prev];
+    }
+    let _: () = msg_send![dict, setObject: artwork forKey: MPMediaItemPropertyArtwork];
+    let _: () = msg_send![media_center, setNowPlayingInfo: dict];
+    let _: () = msg_send![artwork, release];
+}
+
+fn push_os_metadata_and_playback(
+    run_on_main: &MainThreadRunner,
+    controls: &Arc<Mutex<Option<MediaControls>>>,
+    meta: &TrackMetadata,
+    duration_ms: f64,
+    playback_state: Option<(&str, f64)>,
+) {
+    let controls = controls.clone();
+    let meta = meta.clone();
+    let state_owned = playback_state.map(|(s, p)| (s.to_string(), p));
+
+    run_on_main(Box::new(move || {
+        let Ok(mut guard) = controls.lock() else { return };
+        let Some(ctrl) = guard.as_mut() else { return };
+
+        let dur = if duration_ms > 0.0 {
+            Some(Duration::from_secs_f64(duration_ms / 1000.0))
+        } else {
+            meta.duration_ms
+                .filter(|&d| d > 0.0)
+                .map(|d| Duration::from_secs_f64(d / 1000.0))
+        };
+
+        #[cfg(target_os = "macos")]
+        {
+            // Set text metadata synchronously on main thread (cover_url = None to bypass
+            // souvlaki's async Queue::global race condition), then attach MPMediaItemArtwork
+            // synchronously from NSData before updating playback state.
+            let _ = ctrl.set_metadata(MediaMetadata {
+                title: if meta.title.is_empty() { None } else { Some(meta.title.as_str()) },
+                artist: if meta.artist.is_empty() { None } else { Some(meta.artist.as_str()) },
+                album: if meta.album.is_empty() { None } else { Some(meta.album.as_str()) },
+                duration: dur,
+                cover_url: None,
+            });
+            if let Some(path) = meta.artwork_path.as_deref() {
+                if !path.is_empty() {
+                    unsafe { set_macos_artwork_sync(path) };
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let cover_url = meta.artwork_path.as_deref().and_then(|p| {
+                if p.is_empty() {
+                    None
+                } else if p.starts_with("file://") || p.starts_with("http://") || p.starts_with("https://") {
+                    Some(p.to_string())
+                } else {
+                    Some(format!("file://{p}"))
+                }
+            });
+            let _ = ctrl.set_metadata(MediaMetadata {
+                title: if meta.title.is_empty() { None } else { Some(meta.title.as_str()) },
+                artist: if meta.artist.is_empty() { None } else { Some(meta.artist.as_str()) },
+                album: if meta.album.is_empty() { None } else { Some(meta.album.as_str()) },
+                duration: dur,
+                cover_url: cover_url.as_deref(),
+            });
+        }
+
+        if let Some((state, pos_ms)) = state_owned {
+            let prog = Some(MediaPosition(Duration::from_secs_f64(pos_ms.max(0.0) / 1000.0)));
+            let playback = match state.as_str() {
+                "playing" => MediaPlayback::Playing { progress: prog },
+                "paused" => MediaPlayback::Paused { progress: prog },
+                _ => MediaPlayback::Stopped,
+            };
+            let _ = ctrl.set_playback(playback);
+        }
+    }));
 }
 
 fn push_os_playback(
+    run_on_main: &MainThreadRunner,
     controls: &Arc<Mutex<Option<MediaControls>>>,
     state: &str,
     position_ms: f64,
 ) {
-    let Ok(mut guard) = controls.lock() else { return };
-    let Some(ctrl) = guard.as_mut() else { return };
-    let prog = Some(MediaPosition(Duration::from_secs_f64(position_ms.max(0.0) / 1000.0)));
-    let playback = match state {
-        "playing" => MediaPlayback::Playing { progress: prog },
-        "paused" => MediaPlayback::Paused { progress: prog },
-        _ => MediaPlayback::Stopped,
-    };
-    let _ = ctrl.set_playback(playback);
+    let controls = controls.clone();
+    let state = state.to_string();
+    run_on_main(Box::new(move || {
+        let Ok(mut guard) = controls.lock() else { return };
+        let Some(ctrl) = guard.as_mut() else { return };
+        let prog = Some(MediaPosition(Duration::from_secs_f64(position_ms.max(0.0) / 1000.0)));
+        let playback = match state.as_str() {
+            "playing" => MediaPlayback::Playing { progress: prog },
+            "paused" => MediaPlayback::Paused { progress: prog },
+            _ => MediaPlayback::Stopped,
+        };
+        let _ = ctrl.set_playback(playback);
+    }));
 }
 
 trait ReadSeek: Read + Seek + Send + Sync {}
@@ -155,6 +276,11 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
         }
     }
 
+    let app_for_main = app.clone();
+    let run_on_main: MainThreadRunner = Arc::new(move |task: Box<dyn FnOnce() + Send>| {
+        let _ = app_for_main.run_on_main_thread(task);
+    });
+
     let tx_clone = tx.clone();
     let gen_clone = play_gen.clone();
     let ch_clone = shared_channel.clone();
@@ -162,7 +288,7 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
 
     std::thread::Builder::new()
         .name("carminium-desktop-audio".to_string())
-        .spawn(move || audio_thread(rx, tx_clone, gen_clone, ch_clone, ctrl_clone))
+        .spawn(move || audio_thread(rx, tx_clone, gen_clone, ch_clone, ctrl_clone, run_on_main))
         .expect("failed to spawn desktop audio thread");
 
     Ok(CarminiumAudio {
@@ -406,6 +532,7 @@ fn audio_thread(
     play_gen: Arc<AtomicU64>,
     shared_channel: Arc<Mutex<Option<Channel<NativeAudioEvent>>>>,
     os_controls: Arc<Mutex<Option<MediaControls>>>,
+    run_on_main: MainThreadRunner,
 ) {
     let mut stream_pair = OutputStream::try_default().ok();
     let mut current_sink: Option<Sink> = None;
@@ -460,7 +587,7 @@ fn audio_thread(
                     seekable_in_sink = can_seek;
                     let start_ms = req.start_position_ms.unwrap_or(0.0);
                     let auto_play = req.auto_play.unwrap_or(true);
-                    push_os_metadata(&os_controls, &req.metadata, duration_ms);
+                    let meta_for_os = req.metadata.clone();
                     current_req = Some(req);
 
                     if stream_pair.is_none() {
@@ -503,7 +630,13 @@ fn audio_thread(
                         sink.pause();
                         is_playing = false;
                         is_paused = true;
-                        push_os_playback(&os_controls, "paused", start_ms.max(base_pos));
+                        push_os_metadata_and_playback(
+                            &run_on_main,
+                            &os_controls,
+                            &meta_for_os,
+                            duration_ms,
+                            Some(("paused", start_ms.max(base_pos))),
+                        );
                         emit_event(
                             &event_channel,
                             NativeAudioEvent::State {
@@ -514,7 +647,13 @@ fn audio_thread(
                     } else {
                         is_playing = true;
                         is_paused = false;
-                        push_os_playback(&os_controls, "playing", start_ms.max(base_pos));
+                        push_os_metadata_and_playback(
+                            &run_on_main,
+                            &os_controls,
+                            &meta_for_os,
+                            duration_ms,
+                            Some(("playing", start_ms.max(base_pos))),
+                        );
                         emit_event(
                             &event_channel,
                             NativeAudioEvent::State {
@@ -557,7 +696,7 @@ fn audio_thread(
                         is_playing = false;
                         is_paused = true;
                         let pos = base_position_ms + s.get_pos().as_secs_f64() * 1000.0;
-                        push_os_playback(&os_controls, "paused", pos);
+                        push_os_playback(&run_on_main, &os_controls, "paused", pos);
                         emit_event(
                             &event_channel,
                             NativeAudioEvent::State {
@@ -573,7 +712,7 @@ fn audio_thread(
                         is_playing = true;
                         is_paused = false;
                         let pos = base_position_ms + s.get_pos().as_secs_f64() * 1000.0;
-                        push_os_playback(&os_controls, "playing", pos);
+                        push_os_playback(&run_on_main, &os_controls, "playing", pos);
                         emit_event(
                             &event_channel,
                             NativeAudioEvent::State {
@@ -590,7 +729,7 @@ fn audio_thread(
                     is_playing = false;
                     is_paused = false;
                     base_position_ms = 0.0;
-                    push_os_playback(&os_controls, "stopped", 0.0);
+                    push_os_playback(&run_on_main, &os_controls, "stopped", 0.0);
                     emit_event(
                         &event_channel,
                         NativeAudioEvent::State {
@@ -609,6 +748,7 @@ fn audio_thread(
                                 seek_ok = true;
                                 let pos = s.get_pos().as_secs_f64() * 1000.0;
                                 push_os_playback(
+                                    &run_on_main,
                                     &os_controls,
                                     if is_playing { "playing" } else { "paused" },
                                     pos,
@@ -659,7 +799,7 @@ fn audio_thread(
                     }
                 }
                 AudioCmd::UpdateMetadata(meta) => {
-                    push_os_metadata(&os_controls, &meta, current_duration_ms);
+                    push_os_metadata_and_playback(&run_on_main, &os_controls, &meta, current_duration_ms, None);
                 }
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {}

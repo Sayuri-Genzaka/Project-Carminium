@@ -4613,7 +4613,10 @@ dependencies = [
 name = "tauri-plugin-carminium-audio"
 version = "0.1.0"
 dependencies = [
+ "block",
+ "core-graphics",
  "log",
+ "objc",
  "reqwest 0.12.28",
  "rfd",
  "rodio",
