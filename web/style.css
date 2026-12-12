@@ -6824,10 +6824,12 @@ select.cmd-text-field__input + .cmd-text-field__label {
   position: fixed;
   top: 0;
   right: 0;
+  display: flex;
+  flex-direction: column;
   min-width: var(--md-comp-menu-min-width);
   max-width: 360px;
   max-height: 320px;
-  overflow-y: auto;
+  overflow: hidden;
   z-index: 99999;
   --md-comp-mdx-shape: 24px;
   --md-comp-mdx-aura-spread: 0px;
@@ -6843,7 +6845,20 @@ select.cmd-text-field__input + .cmd-text-field__label {
   visibility: visible;
   transform: translateY(0);
 }
+.md-dropdown-list {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  border-radius: var(--md-comp-seglist-container-shape);
+}
 .md-dropdown-item {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   min-height: var(--md-comp-menu-item-height);
