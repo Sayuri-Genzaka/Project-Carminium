@@ -33,8 +33,7 @@
     var present = {};
     (letters || []).forEach(function (l) { present[l] = true; });
 
-    var order = [];
-    if (present['#']) order.push('#');
+    var order = ['#'];
     for (var i = 0; i < 26; i++) order.push(String.fromCharCode(65 + i));
 
     var panel = document.createElement('div');
@@ -223,7 +222,7 @@
   }
 
   function isAlphabetical(letters) {
-    if (!letters || letters.length < 2) return false;
+    if (!letters || letters.length < 1) return false;
     for (var i = 0; i < letters.length; i++) {
       if (!LETTER_RE.test(String(letters[i]))) return false;
     }

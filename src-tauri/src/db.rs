@@ -74,14 +74,11 @@ pub struct LibraryDb {
 }
 
 fn make_sort_key(text: &str) -> String {
-    text.trim().to_lowercase()
+    crate::sortkey::make_sort_key(text)
 }
 
 fn make_first_letter(text: &str) -> String {
-    match text.trim().chars().next() {
-        Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase().to_string(),
-        _ => "#".to_string(),
-    }
+    crate::sortkey::make_first_letter(text)
 }
 
 fn normalize_nfkc_lite(s: &str) -> String {
@@ -584,10 +581,20 @@ impl LibraryDb {
             .map(|t| {
                 let artists = split_artists(&t.artist, separators);
                 let sort_letter = make_first_letter(&t.title);
+                let artist_sort_key = make_sort_key(&t.artist);
+                let album_sort_key = make_sort_key(&t.album);
+                let alias_sort_key = t
+                    .alias_title
+                    .as_deref()
+                    .map(make_sort_key)
+                    .unwrap_or_default();
                 let mut v = serde_json::to_value(&t).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("artists".to_string(), json!(artists));
                     obj.insert("sort_letter".to_string(), json!(sort_letter));
+                    obj.insert("artist_sort_key".to_string(), json!(artist_sort_key));
+                    obj.insert("album_sort_key".to_string(), json!(album_sort_key));
+                    obj.insert("alias_sort_key".to_string(), json!(alias_sort_key));
                 }
                 v
             })
