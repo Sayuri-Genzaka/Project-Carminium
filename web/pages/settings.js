@@ -1649,7 +1649,7 @@
                 <span class="md-dropdown-value">—</span>
                 <span class="material-symbols-rounded md-dropdown-arrow">arrow_drop_down</span>
               </button>
-              <div class="md-dropdown-menu mdx md-seglist" role="menu">${optsHtml}</div>
+              <div class="md-dropdown-menu mdx" role="menu"><div class="md-dropdown-list md-seglist">${optsHtml}</div></div>
             </div>
           </div>
         </div>
@@ -1742,7 +1742,7 @@
                 <span class="md-dropdown-value" data-default="${defaultLabel}">${defaultLabel}</span>
                 <span class="material-symbols-rounded md-dropdown-arrow">arrow_drop_down</span>
               </button>
-              <div class="md-dropdown-menu mdx md-seglist" role="menu"></div>
+              <div class="md-dropdown-menu mdx" role="menu"><div class="md-dropdown-list md-seglist"></div></div>
             </div>
           </div>
         </div>
@@ -2610,9 +2610,16 @@
     function positionMenu() {
       var rect = trigger.getBoundingClientRect();
       var rightOffset = window.innerWidth - rect.right;
-      menu.style.top = rect.bottom + 'px';
       menu.style.right = rightOffset + 'px';
       menu.style.width = rect.width + 'px';
+      var estHeight = Math.min(320, menu.scrollHeight || 320);
+      var spaceBelow = window.innerHeight - rect.bottom - 12;
+      var spaceAbove = rect.top - 12;
+      if (spaceBelow < estHeight && spaceAbove > spaceBelow) {
+        menu.style.top = Math.max(12, rect.top - Math.min(estHeight, spaceAbove) - 6) + 'px';
+      } else {
+        menu.style.top = (rect.bottom + 4) + 'px';
+      }
     }
 
     function closeMenu() {
@@ -2660,7 +2667,8 @@
     }
 
     function _renderDeviceMenu(devices, currentVal, onSelect) {
-      menu.innerHTML = '';
+      var listEl = menu.querySelector('.md-dropdown-list') || menu;
+      listEl.innerHTML = '';
 
       var defaultItem = document.createElement('div');
       defaultItem.className = 'md-dropdown-item' + (!currentVal ? ' selected' : '');
@@ -2674,7 +2682,7 @@
         onSelect('');
         _refreshSelectedItem(menu, '');
       });
-      menu.appendChild(defaultItem);
+      listEl.appendChild(defaultItem);
 
       devices.forEach(function (dev) {
         var item = document.createElement('div');
@@ -2690,7 +2698,7 @@
           onSelect(dev.id);
           _refreshSelectedItem(menu, dev.id);
         });
-        menu.appendChild(item);
+        listEl.appendChild(item);
       });
 
       if (!currentVal) {
@@ -3045,9 +3053,16 @@
     function positionMenu() {
       var rect = trigger.getBoundingClientRect();
       var rightOffset = window.innerWidth - rect.right;
-      menu.style.top = rect.bottom + 'px';
       menu.style.right = rightOffset + 'px';
       menu.style.width = rect.width + 'px';
+      var estHeight = Math.min(320, menu.scrollHeight || 320);
+      var spaceBelow = window.innerHeight - rect.bottom - 12;
+      var spaceAbove = rect.top - 12;
+      if (spaceBelow < estHeight && spaceAbove > spaceBelow) {
+        menu.style.top = Math.max(12, rect.top - Math.min(estHeight, spaceAbove) - 6) + 'px';
+      } else {
+        menu.style.top = (rect.bottom + 4) + 'px';
+      }
     }
     function closeMenu() {
       menu.classList.remove('open');
