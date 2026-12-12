@@ -1725,8 +1725,11 @@
       console.error('[app] AudioEngine class not found');
       return;
     }
-    if (!window.__electronAPI) {
-      console.warn('[app] __electronAPI not available, skip AudioEngine init');
+    if (!window.__electronAPI || !window.__electronAPI.isElectron) {
+      console.log('[app] Tauri / non-Electron runtime: using native Rust audio engine');
+      if (window.__electronAPI && window.__electronAPI.invoke) {
+        window.__electronAPI.invoke('renderer_ready', false).catch(function () {});
+      }
       return;
     }
 

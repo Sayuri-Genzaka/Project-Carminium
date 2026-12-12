@@ -1078,7 +1078,7 @@ function createMainWindow() {
     show: false,
     autoHideMenuBar: true,
     ...(isMac
-      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 12 } }
+      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 14 } }
       : { frame: false }),
     ...materialOpts,
     webPreferences: {

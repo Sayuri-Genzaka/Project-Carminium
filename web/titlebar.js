@@ -257,9 +257,29 @@
 
 
   function _bindDoubleClick() {
-    if (_isMac) return; // macOS 原生 hiddenInset 标题栏会自动按系统设置缩放或最小化
     var titleBar = document.getElementById('title-bar');
     if (!titleBar) return;
+
+    var isTauri = !!(window.__electronAPI && window.__electronAPI.isTauri);
+    if (isTauri) {
+      titleBar.addEventListener('mousedown', function (e) {
+        if (e.button !== 0) return;
+        if (e.target.closest('.title-bar-btn, button, input, a, .title-bar-busy')) return;
+        if (e.detail === 2) {
+          if (App.nowPlaying && App.nowPlaying.isLogoEggActive && App.nowPlaying.isLogoEggActive()) return;
+          if (window.__electronAPI) window.__electronAPI.invoke('maximize_window');
+          return;
+        }
+        try {
+          if (window.__TAURI__ && window.__TAURI__.window && window.__TAURI__.window.getCurrentWindow) {
+            window.__TAURI__.window.getCurrentWindow().startDragging();
+          }
+        } catch (_) {}
+      });
+      return;
+    }
+
+    if (_isMac) return; // Electron macOS 原生 hiddenInset 标题栏会自动按系统设置缩放或最小化
 
     titleBar.addEventListener('dblclick', function (e) {
       if (e.target.closest('.title-bar-btn')) return;

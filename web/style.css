@@ -9136,9 +9136,18 @@ body.settings-active.np-fullscreen .title-bar-center {
 
 }
 
-/* macOS 使用原生 titleBarStyle: 'hiddenInset' 红绿灯，隐藏 HTML 假按钮并预留左侧空间 */
+/* macOS 使用原生红绿灯，隐藏 HTML 假按钮并按 macOS 窗口圆角与标题栏高度留出间距 */
 .platform-darwin {
   --md-comp-mdx-plate-blur: 10px;
+}
+
+.platform-darwin .app-root {
+  grid-template-rows: 42px 1fr;
+}
+
+.platform-darwin .title-bar {
+  height: 42px;
+  padding: 0 10px 0 0;
 }
 
 .platform-darwin .title-bar-btn.title-bar-close,
@@ -9148,11 +9157,11 @@ body.settings-active.np-fullscreen .title-bar-center {
 }
 
 .platform-darwin .title-bar-left {
-  padding-left: 74px;
+  padding-left: 96px;
 }
 
 .platform-darwin.window-fullscreen .title-bar-left {
-  padding-left: 0;
+  padding-left: 10px;
 }
 
 .title-bar-logo {
