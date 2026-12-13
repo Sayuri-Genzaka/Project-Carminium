@@ -14,6 +14,7 @@
 const path = require('path');
 const { BrowserWindow, ipcMain, screen, nativeTheme } = require('electron');
 const { parseLyricLines, buildLineItems } = require('./lyrics_parse');
+const { DEFAULT_FONT_STACK_CN, DEFAULT_FONT_STACK_JP } = require('./settings');
 
 // 逐字高亮靠窗口内插值，位置事件 300ms 一次即可（任务栏歌词为 400ms）。
 const POSITION_PUSH_MS = 300;
@@ -55,6 +56,8 @@ const SETTING_KEYS = [
   'desktop_lyrics_bounds',
   'language',
   'ui_font',
+  'ui_jp_font',
+  'custom_font_enabled',
   'lyrics_font',
   // 日语歌词字体走「字体策略 → 歌词字体」那一组，不是界面日语字体开关。
   'lyrics_jp_font',
@@ -192,6 +195,9 @@ class DesktopLyricsController {
     const align = String(s.get('desktop_lyrics_align', 'left'));
     const bounds = s.get('desktop_lyrics_bounds', null);
     const lang = String(s.get('language', 'zh-CN'));
+    // 关闭「自定义字体」总开关后，所有字体字段都不生效，统一回到内置规则集。
+    const customFonts = s.get('custom_font_enabled', true) !== false;
+    const jpDistinct = customFonts && s.get('lyrics_jp_use_distinct', true) !== false;
 
     return {
       enabled: s.get('desktop_lyrics', false) === true,
@@ -206,16 +212,20 @@ class DesktopLyricsController {
       width: _clampInt(s.get('desktop_lyrics_width', 900), MIN_WIDTH, MAX_WIDTH, 900),
       bounds: bounds && typeof bounds === 'object' ? bounds : null,
       // 正文字体＝主窗歌词正文的字体设置（lyrics_font），不是界面字体。
-      // 空值＝主窗那边也是"继承 --ui-font"，这里同样不设，落到 body 的 --ui-font。
-      lyricsFontFamily: String(s.get('lyrics_font', '') || '').trim(),
+      // 关闭自定义字体时使用内置中文字体规则集。
+      lyricsFontFamily: customFonts
+        ? String(s.get('lyrics_font', '') || '').trim()
+        : DEFAULT_FONT_STACK_CN,
       // 界面字体：只用于「翻译行回落」与 lyrics_font 为空时的继承栈，与主窗 --ui-font 同源。
-      uiFontFamily: String(s.get('ui_font', '') || '').trim(),
+      uiFontFamily: customFonts
+        ? String(s.get('ui_font', '') || '').trim()
+        : DEFAULT_FONT_STACK_CN,
       // 日语歌词沿用「日语歌词字体」那组设置（含独立开关），与主窗歌词同一策略。
       // jpDistinct 要单独带出去：主窗的「整首含日语」容器类（.np-lyrics.jp）
-      // 在 lyrics_jp_font 为空时会落到 Yu Gothic 那条兜底栈，渲染层要照抄。
-      jpDistinct: s.get('lyrics_jp_use_distinct', true) !== false,
-      jpFontFamily: s.get('lyrics_jp_use_distinct', true) !== false
-        ? String(s.get('lyrics_jp_font', '') || '').trim()
+      // 在 lyrics_jp_font 为空时会落到内置日文规则集，渲染层要照抄。
+      jpDistinct,
+      jpFontFamily: jpDistinct
+        ? (customFonts ? String(s.get('lyrics_jp_font', '') || '').trim() : DEFAULT_FONT_STACK_JP)
         : '',
       language: LABELS[lang] ? lang : 'zh-CN',
     };

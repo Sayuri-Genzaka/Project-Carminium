@@ -26,118 +26,52 @@
   unicode-range: U+1F1E6-1F1FF;
 }
 
+/* 内置字体（随包分发，见 web/fonts）。Google 三款只覆盖拉丁/希腊/西里尔，
+   中日韩字形由后面的 MiSans 逐字回退；所有字体都保留可变轴，字重由
+   font-weight 直接驱动，不再像 Roboto 那样一个权重一个文件。 */
 @font-face {
-  font-family: 'Roboto';
+  font-family: 'Google Sans Flex';
   font-style: normal;
-  font-weight: 100;
+  font-weight: 1 1000;
+  font-stretch: 25% 151%;
   font-display: swap;
-  src: url(fonts/Roboto-Thin.woff2) format('woff2');
+  src: url(fonts/GoogleSansFlex-VF.woff2) format('woff2');
 }
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 100;
-  font-display: swap;
-  src: url(fonts/Roboto-ThinItalic.woff2) format('woff2');
-}
-@font-face {
-  font-family: 'Roboto';
+  font-family: 'Google Sans';
   font-style: normal;
-  font-weight: 300;
+  font-weight: 400 700;
   font-display: swap;
-  src: url(fonts/Roboto-Light.woff2) format('woff2');
+  src: url(fonts/GoogleSans-VF.woff2) format('woff2');
 }
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 300;
-  font-display: swap;
-  src: url(fonts/Roboto-LightItalic.woff2) format('woff2');
-}
-@font-face {
-  font-family: 'Roboto';
+  font-family: 'Google Sans Flex Rounded';
   font-style: normal;
-  font-weight: 400;
+  font-weight: 1 1000;
+  font-stretch: 25% 151%;
   font-display: swap;
-  src: url(fonts/Roboto-Regular.woff2) format('woff2');
+  src: url(fonts/GoogleSansFlexRounded-VF.woff2) format('woff2');
 }
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 400;
-  font-display: swap;
-  src: url(fonts/Roboto-Italic.woff2) format('woff2');
-}
-@font-face {
-  font-family: 'Roboto';
+  font-family: 'MiSans VF';
   font-style: normal;
-  font-weight: 500;
+  font-weight: 150 700;
   font-display: swap;
-  src: url(fonts/Roboto-Medium.woff2) format('woff2');
+  src: url(fonts/MiSans-VF.woff2) format('woff2');
 }
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 500;
-  font-display: swap;
-  src: url(fonts/Roboto-MediumItalic.woff2) format('woff2');
-}
-@font-face {
-  font-family: 'Roboto';
+  font-family: 'MiSans Japanese VF';
   font-style: normal;
-  font-weight: 700;
+  font-weight: 150 700;
   font-display: swap;
-  src: url(fonts/Roboto-Bold.woff2) format('woff2');
+  src: url(fonts/MiSansJapanese-VF.woff2) format('woff2');
 }
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 700;
-  font-display: swap;
-  src: url(fonts/Roboto-BoldItalic.woff2) format('woff2');
-}
-@font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 900;
-  font-display: swap;
-  src: url(fonts/Roboto-BlackItalic.woff2) format('woff2');
-}
-
-@font-face {
-  font-family: 'Roboto Condensed';
+  font-family: 'MiSans Korean VF';
   font-style: normal;
-  font-weight: 300;
+  font-weight: 150 700;
   font-display: swap;
-  src: url(fonts/RobotoCondensed-Light.woff2) format('woff2');
-}
-@font-face {
-  font-family: 'Roboto Condensed';
-  font-style: italic;
-  font-weight: 300;
-  font-display: swap;
-  src: url(fonts/RobotoCondensed-LightItalic.woff2) format('woff2');
-}
-@font-face {
-  font-family: 'Roboto Condensed';
-  font-style: italic;
-  font-weight: 400;
-  font-display: swap;
-  src: url(fonts/RobotoCondensed-Italic.woff2) format('woff2');
-}
-@font-face {
-  font-family: 'Roboto Condensed';
-  font-style: normal;
-  font-weight: 700;
-  font-display: swap;
-  src: url(fonts/RobotoCondensed-Bold.woff2) format('woff2');
-}
-@font-face {
-  font-family: 'Roboto Condensed';
-  font-style: italic;
-  font-weight: 700;
-  font-display: swap;
-  src: url(fonts/RobotoCondensed-BoldItalic.woff2) format('woff2');
+  src: url(fonts/MiSansKorean-VF.woff2) format('woff2');
 }
 
 .material-symbols-rounded {
@@ -269,7 +203,7 @@
 
 :root {
 
-  --ui-font: 'Roboto', 'Google Sans Flex', 'Google Sans', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable', 'Segoe UI', system-ui, 'Noto Color Emoji Flags', sans-serif;
+  --ui-font: 'Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans VF', 'MiSans Japanese VF', 'MiSans Korean VF', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable', 'Segoe UI', system-ui, 'Noto Color Emoji Flags', sans-serif;
 
   --md-sys-shape-corner-none:                 0;
   --md-sys-shape-corner-extra-small:          4px;
@@ -1656,6 +1590,12 @@ body.nav-wide .nav-label {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.track-title-alias {
+  margin-left: 6px;
+  font-size: 0.86em;
+  font-weight: 400;
+  color: var(--md-on-surface-variant);
+}
 .track-artist-album {
   font-size: var(--md-comp-settings-sub-size);
   line-height: var(--md-comp-settings-sub-line);
@@ -2509,7 +2449,7 @@ body.nav-wide .nav-label {
 }
 
 /* 压暗层：封面如果是蓝天白云/白底图这类高明度图，直接当背景会是一片白雾，
-   流体染上去也只是浅色。AMLL 同样先把封面压成深色氛围再上色。
+   流体染上去也只是浅色。先把封面压成深色氛围再上色，
    颜色跟着封面主色走，保证压暗后仍是同一色系。 */
 .np-bg-scrim {
   position: absolute;
@@ -2543,9 +2483,8 @@ background: linear-gradient(180deg,
 
 /* 律动层：.np-bg-mask 把封面盖掉了大半（88% 以下完全不透明），在 covers 上做 scale /
    opacity 变化平均下来整屏差不到 1.4/255，等于看不见。这一层在 mask 之上。
-   做法参考 AMLL（applemusic-like-lyrics）的 bg-render：多主色场 + 音量推拉 + 暗角，
-   只是把 WebGL mesh 换成约三分之一分辨率的 canvas 每帧重绘，因此是"色团真的在游动"，
-   不是整张图平移。 */
+   多主色场 + 音量推拉 + 暗角，用约三分之一分辨率的 canvas 每帧重绘，
+   因此是"色团真的在游动"，不是整张图平移。 */
 .np-bg-fluid {
   position: absolute;
   inset: -4%;
@@ -3315,10 +3254,6 @@ body.np-fullscreen .title-bar-left {
   display: none;
 }
 
-body.np-fullscreen:not(.settings-active) .title-bar-settings {
-  display: none;
-}
-
 .now-playing-pane.fullscreen {
   display: grid;
   grid-template-columns: minmax(280px, 360px) minmax(360px, 480px);
@@ -3845,10 +3780,12 @@ padding: 0;
   user-select: none;
   width: 100%;
   word-break: break-word;
+  /* 行缩放由弹簧驱动（见 utils.cascadeLyricLines），以对齐侧为原点 */
+  transform-origin: left center;
 
   transition:
-    opacity 0.42s cubic-bezier(0.2, 0, 0, 1),
-    color 0.42s cubic-bezier(0.2, 0, 0, 1);
+    opacity var(--motion-medium) var(--ease-standard),
+    color var(--motion-medium) var(--ease-standard);
 }
 
 /* 长句折行：一句按空格拆成多行时，每行一个块，各行间距沿用 line-height */
@@ -3861,12 +3798,16 @@ padding: 0;
   margin-top: 3px;
 }
 
+/* 正在做错位滚动 / 缩放动画的元素：提成独立合成层，transform 逐帧变化不再触发重绘 */
+.np-lyrics-moving {
+  will-change: transform;
+}
 .np-lyrics-line.np-near {
-  will-change: opacity, filter;
+  will-change: opacity, filter, transform;
   transition:
-    opacity 0.42s cubic-bezier(0.2, 0, 0, 1),
-    color 0.42s cubic-bezier(0.2, 0, 0, 1),
-    filter 0.36s cubic-bezier(0.2, 0, 0, 1);
+    opacity var(--motion-medium) var(--ease-standard),
+    color var(--motion-medium) var(--ease-standard),
+    filter var(--motion-short) var(--ease-standard);
 }
 
 .np-lyrics-wrap.progressive-blur .np-lyrics-line.np-lyrics-static {
@@ -3884,7 +3825,7 @@ padding: 0;
   opacity: 0.2;
 }
 
-/* 对唱歌手标签（[s:歌手名]）与和声行（[bg]），AMLL TTML 转换产物 */
+/* 对唱歌手标签（[s:歌手名]）与和声行（[bg]），TTML 歌词转换产物 */
 .np-lyrics-line .np-lyrics-singer {
   display: block;
   font-size: 0.62em;
@@ -3901,6 +3842,7 @@ padding: 0;
   font-weight: 700;
   color: inherit;
   opacity: 0.72;
+  transform-origin: left center;
 }
 .np-lyrics-line.np-lyrics-bg-line {
   font-size: 0.8em;
@@ -3908,6 +3850,11 @@ padding: 0;
 /* 对唱：奇数序歌手歌词行右对齐（第一歌手左对齐为默认） */
 .np-lyrics .np-lyrics-line.np-lyrics-align-right {
   text-align: right;
+}
+/* 右对齐行从右边缩放，和左对齐行镜像 */
+.np-lyrics .np-lyrics-line.np-lyrics-align-right,
+.np-lyrics .np-lyrics-line.np-lyrics-align-right .np-lyrics-bg {
+  transform-origin: right center;
 }
 
 .np-lyrics-line[data-time],
@@ -3970,8 +3917,8 @@ padding: 0;
   line-height: 1.4;
   font-style: italic;
   transition:
-    opacity 0.5s cubic-bezier(0.2, 0, 0, 1),
-    color 0.5s cubic-bezier(0.2, 0, 0, 1);
+    opacity var(--motion-medium) var(--ease-standard),
+    color var(--motion-medium) var(--ease-standard);
 }
 .np-lyrics-line.active .np-lyrics-romaji {
   color: var(--md-primary);
@@ -3990,8 +3937,8 @@ padding: 0;
   margin-top: 1px;
   line-height: 1.4;
   transition:
-    opacity 0.5s cubic-bezier(0.2, 0, 0, 1),
-    color 0.5s cubic-bezier(0.2, 0, 0, 1);
+    opacity var(--motion-medium) var(--ease-standard),
+    color var(--motion-medium) var(--ease-standard);
 }
 .np-lyrics-line.active .np-lyrics-trans {
   color: var(--md-primary);
@@ -4121,17 +4068,38 @@ padding: 0;
 
 .np-lyrics-credits {
   flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   margin-top: 24px;
   padding-top: 16px;
   border-top: 1px solid var(--md-outline-variant, rgba(255,255,255,0.12));
   font-size: 12px;
   font-weight: 500;
   color: var(--md-on-surface-variant);
-  opacity: 0.7;
   line-height: 1.6;
 }
+.np-lyrics-credits .np-credit-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.np-lyrics-credits .np-credit-role {
+  flex: none;
+  opacity: 0.6;
+}
+.np-lyrics-credits .np-credit-names {
+  min-width: 0;
+  opacity: 0.85;
+  word-break: break-word;
+}
 .np-lyrics.lyrics-centered .np-lyrics-credits {
+  align-items: center;
   text-align: center;
+}
+.np-lyrics.lyrics-centered .np-lyrics-credits .np-credit-row {
+  justify-content: center;
 }
 
 .np-lyrics .np-lyrics-placeholder {
@@ -4163,7 +4131,7 @@ padding: 0;
 }
 
 .np-lyrics.jp .np-lyrics-line {
-  font-family: "Yu Gothic UI", "Yu Gothic", "Hiragino Kaku Gothic ProN", "Meiryo", "MS PGothic", sans-serif;
+  font-family: 'Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans Japanese VF', 'MiSans VF', 'MiSans Korean VF', 'Yu Gothic UI', 'Yu Gothic', 'Hiragino Kaku Gothic ProN', 'Meiryo', 'MS PGothic', 'Noto Sans SC', 'Noto Sans', sans-serif;
 }
 .np-lyrics.jp .np-lyrics-line .np-lyrics-trans {
   font-family: var(--ui-font);
@@ -5287,40 +5255,63 @@ padding: 0;
 .cmd-dialog-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 0;
+  gap: 8px;
   margin: 0 -24px;
   padding: 8px 24px 24px 24px;
 }
 .cmd-dialog-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 64px;
   height: 40px;
-  padding: 0 12px;
-  border: none;
-  border-radius: 20px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: var(--md-sys-shape-corner-full);
   font-family: inherit;
   font-size: 14px;
   font-weight: 500;
+  line-height: 1;
   letter-spacing: 0.1px;
+  white-space: nowrap;
   cursor: pointer;
   background: transparent;
   color: var(--md-primary);
   position: relative;
   overflow: hidden;
-  transition: transform var(--motion-short) var(--ease-standard);
+  transition: background-color var(--motion-effects-fast),
+              border-color var(--motion-effects-fast),
+              color var(--motion-effects-fast),
+              border-radius var(--motion-spatial-fast),
+              transform var(--motion-spatial-fast);
 }
 .cmd-dialog-btn::before {
   content: '';
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: var(--md-primary);
+  background: currentColor;
   opacity: 0;
-  transition: opacity var(--motion-short) var(--ease-standard);
+  pointer-events: none;
+  transition: opacity var(--motion-effects-fast);
 }
 .cmd-dialog-btn:hover::before {
   opacity: 0.08;
 }
+.cmd-dialog-btn:focus-visible::before {
+  opacity: 0.1;
+}
+.cmd-dialog-btn:active::before {
+  opacity: 0.1;
+}
 .cmd-dialog-btn:active {
+  border-radius: var(--pressed-morph-shape);
   transform: scale(0.97);
+}
+.cmd-dialog-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+  pointer-events: none;
 }
 .cmd-dialog-btn span,
 .cmd-dialog-btn {
@@ -5328,10 +5319,12 @@ padding: 0;
   z-index: 1;
 }
 .cmd-dialog-btn--cancel {
-  color: var(--md-primary);
+  border-color: var(--md-primary);
+  color: var(--md-on-surface);
 }
 .cmd-dialog-btn--confirm {
-  color: var(--md-primary);
+  background: var(--md-primary);
+  color: var(--md-on-primary);
 }
 
 /* 窗口内信息对话框（曲目属性）：cmd-dialog 的结构化只读内容 */
@@ -6905,7 +6898,7 @@ select.cmd-text-field__input + .cmd-text-field__label {
 .settings-row-text .settings-font-input[data-bind="ui_font"],
 .settings-row-text .settings-font-input[data-bind="lyrics_font"],
 .settings-row-text .settings-font-input[data-bind="lyrics_jp_font"] {
-  max-width: 480px;
+  max-width: 720px;
 }
 
 .settings-file-picker-control {
@@ -7010,6 +7003,44 @@ select.cmd-text-field__input + .cmd-text-field__label {
   cursor: not-allowed;
 }
 
+/* 字体名称 / 版权所属 两列表格（总开关下方的内置字体清单） */
+.settings-font-credits {
+  align-items: flex-start;
+  padding: 12px var(--md-comp-list-item-padding-inline);
+}
+.settings-font-credits:hover,
+.settings-font-credits:focus-within {
+  background-color: var(--md-comp-seglist-item-container);
+}
+.settings-font-credits-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.6fr);
+  column-gap: 20px;
+  row-gap: 8px;
+  width: 100%;
+}
+.settings-font-credits-head {
+  font-size: var(--md-comp-settings-sub-size);
+  line-height: var(--md-comp-settings-sub-line);
+  letter-spacing: var(--md-comp-settings-sub-tracking);
+  font-weight: var(--md-sys-typescale-emphasized-body-font-weight);
+  color: var(--md-on-surface-variant);
+}
+.settings-font-credits-name {
+  font-size: var(--md-comp-settings-label-size);
+  line-height: var(--md-comp-settings-label-line);
+  letter-spacing: var(--md-comp-settings-label-tracking);
+  color: var(--md-on-surface);
+}
+.settings-font-credits-copy {
+  font-size: var(--md-comp-settings-sub-size);
+  line-height: var(--md-comp-settings-sub-line);
+  letter-spacing: var(--md-comp-settings-sub-tracking);
+  color: var(--md-on-surface-variant);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .settings-row-shortcut {
   cursor: pointer;
 }
@@ -7054,11 +7085,15 @@ select.cmd-text-field__input + .cmd-text-field__label {
 .about-page {
   margin: 0;
 }
+/* md-seglist / md-chip 自己带 display，会盖掉 UA 的 [hidden] */
+.about-page [hidden] {
+  display: none !important;
+}
 
-.about-version-card {
+.about-panel-row {
   cursor: pointer;
 }
-.about-version-card.expanded .about-chevron {
+.about-panel-row.expanded .about-chevron {
   transform: rotate(90deg);
 }
 .about-app-icon {
@@ -7087,60 +7122,42 @@ select.cmd-text-field__input + .cmd-text-field__label {
   opacity: 0.6;
 }
 
-.about-version-expander {
-  max-height: 0;
-  opacity: 0;
-  overflow: hidden;
-  transition: max-height 0.2s cubic-bezier(0.4, 0, 0.2, 1),
-              opacity 0.2s cubic-bezier(0.4, 0, 0.2, 1),
-              padding 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-  padding: 0 var(--md-comp-list-item-padding-inline);
+.about-chip-dev {
+  background: var(--md-tertiary-container);
+  color: var(--md-on-tertiary-container);
+}
+
+/* 可展开面板（「更多贡献者」用）。0fr → 1fr 的网格行展开，不设高度上限 */
+.about-panel {
+  display: grid;
+  grid-template-rows: 0fr;
   border-top: 1px solid transparent;
   pointer-events: none;
-
-  --_seg-top: var(--md-comp-seglist-item-shape);
-  --_seg-bottom: var(--md-comp-seglist-item-shape);
+  transition: grid-template-rows var(--motion-medium) var(--ease-standard),
+              border-color var(--motion-short) var(--ease-standard);
 }
-.about-version-expander.active {
-  max-height: 600px;
-  opacity: 1;
-  padding: 16px var(--md-comp-list-item-padding-inline) 20px;
+.about-panel.active {
+  grid-template-rows: 1fr;
   border-top-color: var(--md-outline-variant);
   pointer-events: auto;
 }
-.about-version-expander:not(.active) {
-  margin-top: -2px;
+/* 收起时面板高度为 0，把 seglist 的缝收回来，否则行和面板之间会留一条空隙 */
+.about-panel:not(.active) {
+  margin-top: calc(-1 * var(--md-comp-seglist-gap));
 }
-.md-seglist > .about-version-card:has(+ .about-version-expander:not(.active)) {
+.about-panel-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+/* 面板是内容区不是可点行：把 seglist 的 hover / active 形状和底色反馈关掉 */
+.md-seglist > .about-panel:hover,
+.md-seglist > .about-panel:active {
+  --_seg-top: var(--md-comp-seglist-item-shape);
+  --_seg-bottom: var(--md-comp-seglist-item-shape);
+  background-color: var(--md-comp-seglist-item-container);
+}
+.md-seglist > .about-panel-row:has(+ .about-panel:not(.active)) {
   --_seg-bottom: var(--md-comp-seglist-container-shape);
-}
-.about-version-expander-inner {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.about-copyright {
-  font-size: 13px;
-  color: var(--md-on-surface-variant);
-  opacity: 0.8;
-  line-height: 1.6;
-  margin: 0;
-}
-.about-license {
-  font-size: 13px;
-  color: var(--md-on-surface-variant);
-  opacity: 0.8;
-  line-height: 1.6;
-  margin: 0;
-}
-
-.about-links {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.about-links .btn-filled {
-  text-decoration: none;
 }
 
 .about-action-row {
@@ -7200,6 +7217,67 @@ select.cmd-text-field__input + .cmd-text-field__label {
 .about-update-notes.is-empty {
   font-style: italic;
   opacity: 0.7;
+}
+
+/* 开发人员 / 社区：独立卡片网格（不是连续分段列表，四个角都取容器圆角） */
+.md-seglist.about-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--md-comp-seglist-gap);
+}
+.md-seglist.about-grid > .settings-row,
+.md-seglist.about-grid > .settings-row:hover,
+.md-seglist.about-grid > .settings-row:active {
+  --_seg-top: var(--md-comp-seglist-container-shape);
+  --_seg-bottom: var(--md-comp-seglist-container-shape);
+}
+.md-seglist.about-grid > .settings-row {
+  cursor: pointer;
+}
+.md-seglist.about-grid.about-grid--nested {
+  padding: 12px 0;
+}
+@media (max-width: 700px) {
+  .md-seglist.about-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.about-link-card,
+.about-person-card {
+  text-decoration: none;
+  color: inherit;
+}
+.about-link-icon {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  color: var(--md-on-surface-variant);
+}
+.about-avatar {
+  position: relative;
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--shape-full);
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-size: 16px;
+  font-weight: 500;
+  text-transform: uppercase;
+}
+.about-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.about-avatar.is-fallback img {
+  display: none;
 }
 
 .detail-header {
@@ -8070,8 +8148,7 @@ select.cmd-text-field__input + .cmd-text-field__label {
   z-index: 9999;
   pointer-events: none;
 }
-/* FlClash 的 AnchoredPopupRoute.barrierColor 为 null（弹窗原本不压暗页面），
-   这里补一层 M3E scrim：色值与时长跟 .cmd-dialog-overlay 对齐。
+/* 遮罩层：色值与时长跟 .cmd-dialog-overlay 对齐。
    🔴 遮罩是 layer 的**兄弟节点**，不能写成 layer 自己的 background-color——
    给 layer 加 opacity/背景会让 .mdx::after 的 backdrop-filter 重新建 backdrop
    root，毛玻璃会整块变灰发糊。 */
@@ -8098,16 +8175,20 @@ select.cmd-text-field__input + .cmd-text-field__label {
   display: flex;
   flex-direction: column;
   width: 300px;
-  /* FlClash 的卡片几何：_cardRadius = _itemRadius(16) + _cardInset(8) = 24。
-     行圆角由 .mdx 的同心公式自动变成 24 − 8 = 16 = _itemRadius。
+  /* 卡片几何：圆角 = 行圆角(16) + 卡片内边距(8) = 24。
+     行圆角由 .mdx 的同心公式自动变成 24 − 8 = 16。
      🔴 不要改回令牌默认的 28px：动画弹簧收在 24，静止值必须是 24，否则落位会跳角 */
   --md-comp-mdx-shape: 24px;
-  /* _PopupLayoutDelegate.getConstraintsForChild：菜单框被 loose 约束限制在
-     屏幕减去 _screenMargin×2 的范围内，放不下就内部滚动而不是溢出屏幕 */
+  /* 菜单框被限制在屏幕减去 2×16px 边距的范围内，
+     放不下就内部滚动而不是溢出屏幕 */
   max-height: calc(100vh - 32px);
 }
-/* 壳的底板与取色光晕跟随展开进度（--cm-shell-alpha = settled），对应 FlClash 的
-   fill = lerp(sourceColor, surfaceColor, settled)；圆角跟随 --cm-radius */
+/* 短标签菜单（标题栏入口）：M3 菜单宽度随内容收窄，300px 会留出大片空白 */
+.context-menu-container.is-compact {
+  width: 240px;
+}
+/* 壳的底板与取色光晕跟随展开进度（--cm-shell-alpha = settled）由虚到实；
+   圆角跟随 --cm-radius */
 .context-menu-container.mdx::after {
   background: color-mix(in srgb, var(--md-comp-mdx-plate) calc(var(--cm-shell-alpha, 1) * 100%), transparent);
 }
@@ -8120,7 +8201,7 @@ select.cmd-text-field__input + .cmd-text-field__label {
   overflow-y: auto;
   overflow-x: hidden;
 }
-/* 源控件快照（FlClash sourceImage）：克隆节点保留原类名，几何由 JS 逐帧写入，
+/* 源控件快照：克隆节点保留原类名，几何由 JS 逐帧写入，
    必须盖在菜单壳上方（壳有 overflow:hidden，所以不能放进去） */
 .context-menu-layer > .cm-source-ghost {
   position: fixed;
@@ -8131,7 +8212,7 @@ select.cmd-text-field__input + .cmd-text-field__label {
   will-change: transform, opacity;
 }
 
-/* 行不单独做入场：FlClash 的做法是整块内容跟着壳一起缩放、由虚到实 */
+/* 行不单独做入场：整块内容跟着壳一起缩放、由虚到实 */
 
 .context-menu-header {
   padding: 10px 12px;
@@ -9019,6 +9100,16 @@ body.settings-active.np-fullscreen .title-bar-center {
 
 /* 标题栏功能图标（歌词 / 浮窗 / 设置）：15px 渲染 → 笔画约 1px，
    与上面 Segoe 窗口字形同一视觉重量。按下态的笔画加重也走这条 transition。 */
+.title-bar-glyph.material-symbols-rounded {
+  font-family: 'Material Symbols Rounded', sans-serif;
+  font-size: 18px;
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+}
+
+.title-bar-max .title-bar-glyph.material-symbols-rounded {
+  font-size: 16px;
+}
+
 .title-bar-glyph-app svg {
   width: 15px;
   height: 15px;
@@ -9049,26 +9140,12 @@ body.settings-active.np-fullscreen .title-bar-center {
   border-radius: 6px;
 }
 
-.title-bar-settings,
-.title-bar-desktop-lyrics,
-.title-bar-mini {
+/* 标题栏菜单入口：与右侧窗口按钮同一套克制语言，不铺大色块。 */
+.title-bar-menu {
   width: 40px;
 }
-.title-bar-settings:hover {
+.title-bar-menu:hover {
   color: var(--md-primary);
-}
-
-/* 桌面歌词入口（与浮窗按钮并列）：按下＝primary + 淡底 + 笔画加重。
-   和标题栏其它按钮同一套克制语言，不铺大色块。 */
-.title-bar-desktop-lyrics:hover {
-  color: var(--md-primary);
-}
-.title-bar-desktop-lyrics[aria-pressed="true"] {
-  color: var(--md-primary);
-  background: color-mix(in srgb, var(--md-primary) 12%, transparent);
-}
-.title-bar-desktop-lyrics[aria-pressed="true"] .title-bar-glyph-app svg {
-  stroke-width: 2.2;
 }
 
 .platform-non-win .traffic-light-group {
@@ -9426,7 +9503,7 @@ body.window-fullscreen.np-fullscreen .now-playing-pane.fullscreen {
 }
 
 /* ===== 年度周报 =====
-   参考 Apple Music Replay 的信息层次：渐变 Hero → 常听艺人 → 双列歌曲榜 →
+   信息层次：渐变 Hero → 常听艺人 → 双列歌曲榜 →
    专辑网格 → 流派排行 → 数据卡片 → 巨型年份页脚。
    颜色全部取自 M3 主题变量，不另造色板；卡片与统计项复用站内组件。 */
 .yr-page {
@@ -11108,7 +11185,7 @@ body.onboarding-active.np-fullscreen .title-bar-left { display: flex; }
 body.onboarding-active .title-bar-back { display: none; }
 body.onboarding-active .title-bar-title-wrap { display: none; }
 body.onboarding-active .title-bar-center { display: none !important; }
-body.onboarding-active .title-bar-settings { display: none; }
+body.onboarding-active .title-bar-menu { display: none; }
 
 /* ── Onboarding (Material You Expressive layout + shared .md-seglist) ── */
 .onboarding-page {
@@ -12014,4 +12091,50 @@ html.acrylic-window .detail-header.hero .detail-cover-gradient {
 }
 .artwork-viewer-close .material-symbols-rounded {
   font-size: 22px;
+}
+
+/* ── 漫游 ────────────────────────────────────────────────────────────
+   全窗口视图的正在播放界面取代内容区：面板整体铺满窗口，背景组（封面 +
+   流体）因此蔓延到整窗；面板自己的内容用内边距让出标题栏与侧栏那一列，
+   正好落在内容岛原来的位置。岛不再有实色底，改铺一层半透明的实色 ——
+   流体从岛的内外都能看见，岛的轮廓靠这层底色和岛外的背景拉开。 */
+body.roam-active .title-bar {
+  z-index: 1100;
+}
+body.roam-active .nav-drawer {
+  z-index: 1001;
+}
+body.roam-active .content-pane,
+body.roam-active .mini-player {
+  visibility: hidden;
+}
+body.roam-active .now-playing-pane.fullscreen {
+  top: 0;
+  height: 100vh;
+  padding: 52px 20px 20px calc(var(--nav-w, var(--m3e-nav-rail-width)) + 12px);
+  background: transparent;
+}
+/* 内容岛的半透明底。挂在背景组里（而不是面板上）：这样它压在流体之上、
+   面板内容之下，不会给封面和文字蒙一层。侧栏岛用它自己的半透明底就够了。 */
+body.roam-active .np-bg::after {
+  content: '';
+  position: absolute;
+  inset: 40px 8px 8px var(--nav-w, var(--m3e-nav-rail-width));
+  border-radius: var(--island-radius);
+  background: color-mix(in srgb, var(--md-surface-container-low) 40%, transparent);
+  pointer-events: none;
+}
+/* 漫游里不放这些入口：收起、视图大小切换（单栏 / 双栏 / 歌词、全窗口 / 全屏）、
+   播放队列 / 歌词切换 */
+body.roam-active .now-playing-pane.fullscreen .np-collapse-btn,
+body.roam-active .now-playing-pane.fullscreen .split-button,
+body.roam-active .now-playing-pane.fullscreen .np-content-switch,
+body.roam-active .now-playing-pane.fullscreen .np-pivot {
+  display: none;
+}
+/* 「不喜欢」对话框的选项列表：行容器默认和对话框底同色（都是 container-low），
+   升到 container-high 才分得出层级；inset 归零，让行和标题左对齐。 */
+.roam-dislike-dialog .md-seglist {
+  margin-inline: 0;
+  --md-comp-seglist-item-container: var(--md-surface-container-high);
 }

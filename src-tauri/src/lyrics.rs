@@ -156,6 +156,7 @@ pub async fn search_lyrics<R: Runtime>(app: &AppHandle<R>, query: &str, source: 
     match source {
         "lrclib" => search_lrclib(app, q).await,
         "qqmusic" => search_qqmusic(app, q).await,
+        "kugou" => search_kugou(app, q).await,
         "amll" => search_ncm(app, q).await,
         _ => search_ncm(app, q).await,
     }
@@ -169,6 +170,7 @@ pub async fn fetch_lyrics_by_id<R: Runtime>(
     match source {
         "lrclib" => fetch_lrclib(app, song_id).await,
         "qqmusic" => fetch_qqmusic(app, song_id).await,
+        "kugou" => fetch_kugou(app, song_id).await,
         "amll" => fetch_amll_or_ncm(app, song_id).await,
         _ => fetch_ncm(app, song_id).await,
     }
@@ -525,6 +527,239 @@ async fn fetch_qqmusic<R: Runtime>(app: &AppHandle<R>, song_mid: &str) -> Value 
         "has_romaji": false,
         "error": null,
     })
+}
+
+// ── Kugou Music ─────────────────────────────────────────────────────
+
+const KUGOU_HEADERS: [(&str, &str); 2] = [
+    ("Referer", "https://www.kugou.com/"),
+    (
+        "User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    ),
+];
+
+const KRC_KEY: [u8; 16] = [
+    0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
+    0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
+];
+
+async fn search_kugou<R: Runtime>(app: &AppHandle<R>, query: &str) -> Value {
+    let qs = format!(
+        "?format=json&keyword={}&page=1&pagesize=20&showtype=1",
+        urlencoding::encode(query)
+    );
+    let bases = [
+        "https://mobiles.kugou.com/api/v3/search/song",
+        "http://mobilecdn.kugou.com/api/v3/search/song",
+    ];
+    let mut last_err = String::from("not found");
+    for base in bases {
+        let url = format!("{}{}", base, qs);
+        match fetch_text(app, "GET", &url, &KUGOU_HEADERS, None).await {
+            Ok((_, raw)) => {
+                if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(arr) = data.pointer("/data/info").and_then(|v| v.as_array()) {
+                        let songs: Vec<Value> = arr
+                            .iter()
+                            .filter_map(|s| {
+                                let hash = s.get("hash").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                if hash.is_empty() {
+                                    return None;
+                                }
+                                let album = s
+                                    .get("album_name")
+                                    .or_else(|| s.get("albumname"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                Some(json!({
+                                    "id": hash,
+                                    "name": s.get("songname").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "artist": s.get("singername").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "album": album,
+                                    "duration": s.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) * 1000,
+                                }))
+                            })
+                            .collect();
+                        return json!({ "songs": songs, "error": null });
+                    }
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    json!({ "songs": [], "error": last_err })
+}
+
+fn krc_decrypt(buf: &[u8]) -> String {
+    use flate2::read::{DeflateDecoder, ZlibDecoder};
+    use std::io::Read;
+
+    if buf.len() <= 4 {
+        return String::new();
+    }
+    let mut dec: Vec<u8> = buf[4..].to_vec();
+    for (i, b) in dec.iter_mut().enumerate() {
+        *b ^= KRC_KEY[i % 16];
+    }
+    let mut out = String::new();
+    if ZlibDecoder::new(dec.as_slice()).read_to_string(&mut out).is_ok() {
+        return out;
+    }
+    out.clear();
+    if DeflateDecoder::new(dec.as_slice()).read_to_string(&mut out).is_ok() {
+        return out;
+    }
+    String::new()
+}
+
+fn krc_to_enhanced_lrc(krc_text: &str) -> (String, bool, bool) {
+    if krc_text.trim().is_empty() {
+        return (String::new(), false, false);
+    }
+    let mut offset: i64 = 0;
+    for line in krc_text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("[offset:").and_then(|s| s.strip_suffix(']')) {
+            if let Ok(v) = rest.trim().parse::<i64>() {
+                offset = v;
+                break;
+            }
+        }
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw_line in krc_text.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('[') {
+            continue;
+        }
+        let Some(end_bracket) = line.find(']') else { continue };
+        let header = &line[1..end_bracket];
+        let Some((s_str, d_str)) = header.split_once(',') else { continue };
+        let (Ok(raw_start), Ok(dur)) = (s_str.trim().parse::<i64>(), d_str.trim().parse::<i64>()) else {
+            continue;
+        };
+        let line_start = (raw_start - offset).max(0);
+        let line_end = line_start + dur.max(0);
+        let content = &line[end_bracket + 1..];
+
+        let mut words: Vec<(i64, i64, String)> = Vec::new();
+        let mut rest = content;
+        while let Some(lt) = rest.find('<') {
+            let after_lt = &rest[lt + 1..];
+            let Some(gt) = after_lt.find('>') else { break };
+            let tag = &after_lt[..gt];
+            let after_gt = &after_lt[gt + 1..];
+            let next_lt = after_gt.find('<').unwrap_or(after_gt.len());
+            let wtext = &after_gt[..next_lt];
+            let mut parts = tag.split(',');
+            if let (Some(w_off), Some(w_dur)) = (
+                parts.next().and_then(|s| s.trim().parse::<i64>().ok()),
+                parts.next().and_then(|s| s.trim().parse::<i64>().ok()),
+            ) {
+                words.push((line_start + w_off, w_dur, wtext.to_string()));
+            }
+            rest = &after_gt[next_lt..];
+        }
+
+        if words.is_empty() {
+            let plain = content.trim();
+            if !plain.is_empty() {
+                out_lines.push(format!("{}{}", format_ts(line_start), plain));
+            }
+        } else {
+            let mut vocal_end = line_start;
+            let mut lrc_line = format_ts(line_start);
+            for (ws, wd, wt) in &words {
+                let ts = format_ts(*ws);
+                let word_ts = format!("<{}>", &ts[1..ts.len() - 1]);
+                lrc_line.push_str(&word_ts);
+                lrc_line.push_str(wt);
+                vocal_end = vocal_end.max(*ws + *wd);
+            }
+            let last_start = words.last().map(|w| w.0).unwrap_or(line_start);
+            let end_ts = format_ts(if vocal_end > last_start { vocal_end } else { line_end });
+            lrc_line.push_str(&format!("<{}>", &end_ts[1..end_ts.len() - 1]));
+            out_lines.push(lrc_line);
+        }
+    }
+    (out_lines.join("\n"), false, false)
+}
+
+async fn fetch_kugou<R: Runtime>(app: &AppHandle<R>, song_hash: &str) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let hash = song_hash.trim();
+    if hash.is_empty() {
+        return json!({ "lyrics": "", "has_translation": false, "has_romaji": false, "error": "empty hash" });
+    }
+    let search_url = format!(
+        "https://krcs.kugou.com/search?ver=1&man=yes&client=pc&keyword=&duration=&hash={}",
+        urlencoding::encode(hash)
+    );
+    let Ok((_, raw)) = fetch_text(app, "GET", &search_url, &KUGOU_HEADERS, None).await else {
+        return json!({ "lyrics": "", "has_translation": false, "has_romaji": false, "error": "search failed" });
+    };
+    let Ok(res) = serde_json::from_str::<Value>(&raw) else {
+        return json!({ "lyrics": "", "has_translation": false, "has_romaji": false, "error": "parse failed" });
+    };
+    let Some(cand) = res.pointer("/candidates/0") else {
+        return json!({ "lyrics": "", "has_translation": false, "has_romaji": false, "error": "not found" });
+    };
+    let id_owned = cand
+        .get("id")
+        .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+        .unwrap_or_default();
+    let accesskey = cand.get("accesskey").and_then(|v| v.as_str()).unwrap_or("");
+    if id_owned.is_empty() || accesskey.is_empty() {
+        return json!({ "lyrics": "", "has_translation": false, "has_romaji": false, "error": "missing candidate key" });
+    }
+
+    let dl_base = format!(
+        "https://lyrics.kugou.com/download?ver=1&client=pc&id={}&accesskey={}",
+        urlencoding::encode(&id_owned),
+        urlencoding::encode(accesskey)
+    );
+    let mut last_err = String::from("not found");
+    for fmt in ["krc", "lrc"] {
+        let dl_url = format!("{}&fmt={}&charset=utf8", dl_base, fmt);
+        match fetch_text(app, "GET", &dl_url, &KUGOU_HEADERS, None).await {
+            Ok((_, dl_raw)) => {
+                if let Ok(dl) = serde_json::from_str::<Value>(&dl_raw) {
+                    if dl.get("status").and_then(|v| v.as_i64()) != Some(200) {
+                        continue;
+                    }
+                    let content_b64 = dl.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Ok(bytes) = STANDARD.decode(content_b64) {
+                        if fmt == "krc" {
+                            let krc_txt = krc_decrypt(&bytes);
+                            let (lrc, has_trans, has_romaji) = krc_to_enhanced_lrc(&krc_txt);
+                            if !lrc.trim().is_empty() {
+                                return json!({
+                                    "lyrics": lrc,
+                                    "has_translation": has_trans,
+                                    "has_romaji": has_romaji,
+                                    "error": null
+                                });
+                            }
+                        } else if let Ok(text) = String::from_utf8(bytes) {
+                            if !text.trim().is_empty() {
+                                return json!({
+                                    "lyrics": combine_lrc(&text, "", ""),
+                                    "has_translation": false,
+                                    "has_romaji": false,
+                                    "error": null
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    json!({ "lyrics": "", "has_translation": false, "has_romaji": false, "error": last_err })
 }
 
 // ── LRC Merging Helper ──────────────────────────────────────────────

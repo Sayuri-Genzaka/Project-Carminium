@@ -195,6 +195,16 @@ CREATE TABLE IF NOT EXISTS artist_overrides (
     updated_at  REAL NOT NULL
 );
 
+-- 曲目标题的中文译名。zh_title = 平台查到的译名（空串 = 查过但没有），
+-- custom = 用户手写的别名，优先于 zh_title。单独成表是为了重扫时不被人写覆盖。
+CREATE TABLE IF NOT EXISTS track_aliases (
+    track_id   TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    zh_title   TEXT,
+    source     TEXT,
+    custom     TEXT,
+    updated_at REAL NOT NULL
+);
+
 -- 歌手链接：只保存「显示名 → 库内歌手名」的映射，不改 tracks 里的原始标签。
 -- 一个链接包含 2–3 个名称；name 必须是 members 之一，避免显示名与库内实体脱节。
 CREATE TABLE IF NOT EXISTS artist_links (
@@ -232,6 +242,16 @@ CREATE TABLE IF NOT EXISTS external_plays (
 
 CREATE INDEX IF NOT EXISTS idx_external_plays_time ON external_plays(played_at DESC);
 CREATE INDEX IF NOT EXISTS idx_external_plays_track ON external_plays(track_id);
+
+-- 漫游里点「不喜欢」记下的名字。kind ∈ song | artist | album | genre，
+-- name 是归一化后的名字（比较用），display 是当时显示给用户的那一份。
+CREATE TABLE IF NOT EXISTS roam_dislikes (
+    kind     TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    display  TEXT,
+    added_at REAL NOT NULL,
+    PRIMARY KEY (kind, name)
+);
 `;
 
 function trackId(filePath) {
@@ -1412,6 +1432,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   _invalidateDedupCache(clearCovers = true) {
     this._dedupCache = null;
     this._dedupLocalPathCache = null;
+    this._trackAliasCache = null;
     if (clearCovers && this._coverDataCache) {
       this._coverDataCache.clear();
       this._coverDataCacheBytes = 0;
@@ -2496,7 +2517,50 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     t.sort_key = makeSortKey(t.title);
     t.album_sort_key = makeSortKey(t.album);
     t.alias_sort_key = makeSortKey(t.alias_title);
+    const alias = this._trackAliasMap().get(t.id);
+    if (alias) {
+      t.title_alias = alias.zh_title || '';
+      t.title_alias_custom = alias.custom || '';
+    }
     return t;
+  }
+
+  _trackAliasMap() {
+    if (this._trackAliasCache) return this._trackAliasCache;
+    const map = new Map();
+    try {
+      const rows = this._db.prepare('SELECT * FROM track_aliases').all();
+      for (const row of rows) map.set(row.track_id, row);
+    } catch {  }
+    this._trackAliasCache = map;
+    return map;
+  }
+
+  getTrackAlias(trackId) {
+    const id = String(trackId || '');
+    if (!id) return null;
+    return this._db.prepare('SELECT * FROM track_aliases WHERE track_id=?').get(id) || null;
+  }
+
+  /**
+   * 写入/更新译名。patch 里出现的键才会被改写：
+   * zh_title / source（自动查到的结果），custom（用户手写，传 null 恢复自动）。
+   */
+  setTrackAlias(trackId, patch) {
+    const id = String(trackId || '');
+    if (!id) throw new Error('track id required');
+    const cur = this.getTrackAlias(id) || { zh_title: null, source: null, custom: null };
+    const next = Object.assign({}, cur, patch || {});
+    const text = (v) => (v == null ? null : String(v));
+    this._db.prepare(
+      `INSERT INTO track_aliases (track_id, zh_title, source, custom, updated_at)
+       VALUES (?,?,?,?,?)
+       ON CONFLICT(track_id) DO UPDATE SET
+         zh_title=excluded.zh_title, source=excluded.source,
+         custom=excluded.custom, updated_at=excluded.updated_at`
+    ).run(id, text(next.zh_title), text(next.source), text(next.custom), Date.now() / 1000);
+    this._trackAliasCache = null;
+    return this.getTrackAlias(id);
   }
 
   clearPlayHistory() {
@@ -3017,6 +3081,204 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     }
 
     return result;
+  }
+
+
+  // ── 漫游的「不喜欢」───────────────────────────────────────────────
+  // 按名字屏蔽：kind ∈ song | artist | album | genre。name 是归一化后的名字
+  // （比较用），display 留着当时给用户看的那一份。
+
+  _roamNameKey(raw) {
+    return this._nfkc(String(raw == null ? '' : raw)).toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
+  _roamArtistKeys(raw) {
+    const keys = this._splitArtistsForMatch(raw);
+    if (keys.length) return keys;
+    const key = this._roamNameKey(raw);
+    return key ? [key] : [];
+  }
+
+  _roamGenreKeys(raw) {
+    return String(raw || '').toLowerCase()
+      .split(/[,;/|、，；]+/).map((s) => s.trim()).filter(Boolean);
+  }
+
+  addRoamDislike(kind, display) {
+    const k = ['song', 'artist', 'album', 'genre'].includes(kind) ? kind : '';
+    const text = String(display == null ? '' : display).trim();
+    if (!k || !text) return false;
+    const name = k === 'artist' ? (this._roamArtistKeys(text)[0] || '') : this._roamNameKey(text);
+    if (!name) return false;
+    this._db.prepare(
+      'INSERT OR REPLACE INTO roam_dislikes (kind, name, display, added_at) VALUES (?,?,?,?)'
+    ).run(k, name, text, Date.now() / 1000);
+    return true;
+  }
+
+  getRoamDislikes() {
+    const out = { song: new Set(), artist: new Set(), album: new Set(), genre: new Set() };
+    for (const r of this._db.prepare('SELECT kind, name FROM roam_dislikes').all()) {
+      if (out[r.kind]) out[r.kind].add(r.name);
+    }
+    return out;
+  }
+
+  // 曲目的名字（歌名 / 专辑 / 流派词 / 艺人，含专辑艺人）有没有哪个被屏蔽了
+  isRoamDisliked(track, dislikes) {
+    if (!track || !dislikes) return false;
+    if (dislikes.song.has(this._roamNameKey(track.title))) return true;
+    if (dislikes.album.has(this._roamNameKey(track.album))) return true;
+    for (const g of this._roamGenreKeys(track.genre)) {
+      if (dislikes.genre.has(g)) return true;
+    }
+    for (const raw of [track.artist, track.album_artist]) {
+      for (const a of this._roamArtistKeys(raw)) {
+        if (dislikes.artist.has(a)) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 漫游队列：把「风格相近」「听过的」「没听过的」混在一起加权随机。
+   *
+   * 权重 = 风格相似度（与种子曲目的流派 / 艺人重合）+ 口味画像（历史里常听的
+   * 流派 / 艺人）+ 新鲜度（没听过的最高；听过的越久没碰越容易再抽到），
+   * 喜爱的曲目再乘一个加成。没听过的与听过的各抽一部分再随机穿插，
+   * 所以结果既不是纯随机，也不是清一色的「相似推荐」。
+   *
+   * opts.seedId  风格种子（一般是正在播的那首）；没给就取最近播放过的一首
+   * opts.limit   返回条数
+   * opts.exclude 已经在队列里的曲目 id，不再重复抽
+   */
+  getRoamTracks(opts = {}) {
+    const db = this._db;
+    const limit = Math.max(1, Math.min(200, parseInt(opts.limit, 10) || 40));
+    const exclude = new Set(Array.isArray(opts.exclude) ? opts.exclude : []);
+    const { clause, params } = this._dedupExcludeClause();
+
+    const rows = db.prepare(
+      `SELECT id, path, title, artist, album, album_artist, track_number, disc_number,
+              year, duration_ms, file_size, has_cover, alias_title, genre, added_at, source
+       FROM tracks WHERE 1=1${clause}`
+    ).all(...params);
+    if (!rows.length) return [];
+
+    // 每首最近一次播放的时间；没出现在表里的就是没听过
+    const plays = new Map();
+    for (const r of db.prepare(
+      'SELECT track_id, MAX(played_at) AS last FROM play_history GROUP BY track_id'
+    ).all()) {
+      plays.set(r.track_id, r.last || 0);
+    }
+
+    const genreTokens = (raw) => this._roamGenreKeys(raw);
+    const artistKeys = (raw) => this._roamArtistKeys(raw);
+
+    // 口味画像：历史里各流派 / 艺人被听过的次数
+    const genreTaste = new Map();
+    const artistTaste = new Map();
+    for (const r of db.prepare(
+      `SELECT t.genre AS genre, t.artist AS artist FROM play_history h
+       INNER JOIN tracks t ON t.id = h.track_id`
+    ).all()) {
+      for (const g of genreTokens(r.genre)) genreTaste.set(g, (genreTaste.get(g) || 0) + 1);
+      for (const a of artistKeys(r.artist)) artistTaste.set(a, (artistTaste.get(a) || 0) + 1);
+    }
+    const maxOf = (map) => {
+      let m = 1;
+      for (const v of map.values()) if (v > m) m = v;
+      return m;
+    };
+    const genreMax = maxOf(genreTaste);
+    const artistMax = maxOf(artistTaste);
+
+    let seed = opts.seedId ? rows.find((r) => r.id === opts.seedId) : null;
+    if (!seed && plays.size) {
+      let latest = -1;
+      for (const r of rows) {
+        const t = plays.get(r.id);
+        if (t !== undefined && t > latest) { latest = t; seed = r; }
+      }
+    }
+    const seedGenres = seed ? genreTokens(seed.genre) : [];
+    const seedArtists = new Set(seed ? artistKeys(seed.artist) : []);
+
+    const liked = this.getLikedTrackIds();
+    const dislikes = this.getRoamDislikes();
+    const now = Date.now() / 1000;
+    const pool = [];
+    for (const r of rows) {
+      if (exclude.has(r.id)) continue;
+      if (seed && r.id === seed.id) continue;
+      if (this.isRoamDisliked(r, dislikes)) continue;
+
+      // 风格相似度：流派词集合的 Jaccard；同艺人至少算半相似
+      const genres = genreTokens(r.genre);
+      const artists = artistKeys(r.artist);
+      let style = 0;
+      if (seedGenres.length && genres.length) {
+        const set = new Set(genres);
+        let inter = 0;
+        for (const t of seedGenres) if (set.has(t)) inter++;
+        style = inter / (seedGenres.length + genres.length - inter);
+      }
+      if (seedArtists.size && artists.some((a) => seedArtists.has(a))) {
+        style = Math.max(style, 0.6);
+      }
+
+      let taste = 0;
+      for (const t of genres) taste = Math.max(taste, (genreTaste.get(t) || 0) / genreMax);
+      for (const a of artists) taste = Math.max(taste, (artistTaste.get(a) || 0) / artistMax);
+
+      const last = plays.get(r.id);
+      const heard = last !== undefined;
+      const fresh = heard
+        ? 0.3 + 0.7 * Math.min(1, Math.max(0, (now - last) / (30 * 86400)))
+        : 1;
+
+      const weight = (0.12 + 0.58 * style + 0.30 * taste)
+        * (0.35 + 0.65 * fresh)
+        * (liked.has(r.id) ? 1.35 : 1);
+      pool.push({ row: r, weight, heard });
+    }
+    if (!pool.length) return [];
+
+    // 按 u^(1/w) 取前 N 个：等价于按权重做无放回抽样
+    const draw = (list, n) => list
+      .map((item) => ({ item, key: Math.pow(Math.random(), 1 / item.weight) }))
+      .sort((a, b) => b.key - a.key)
+      .slice(0, n)
+      .map((e) => e.item);
+
+    const unheard = pool.filter((p) => !p.heard);
+    const heardPool = pool.filter((p) => p.heard);
+    const wantHeard = Math.min(heardPool.length, limit - Math.min(unheard.length, Math.round(limit * 0.55)));
+    const wantNew = Math.min(unheard.length, limit - wantHeard);
+    const pickedNew = draw(unheard, wantNew);
+    const pickedHeard = draw(heardPool, wantHeard);
+
+    // 两类随机穿插：按各自剩余数量掷硬币，比例自然跟着剩余量走
+    const out = [];
+    let i = 0, j = 0;
+    while (i < pickedNew.length || j < pickedHeard.length) {
+      const leftNew = pickedNew.length - i;
+      const leftHeard = pickedHeard.length - j;
+      const takeNew = leftHeard === 0
+        || (leftNew > 0 && Math.random() < leftNew / (leftNew + leftHeard));
+      out.push(takeNew ? pickedNew[i++] : pickedHeard[j++]);
+    }
+
+    const linkMap = this._artistLinkMap();
+    for (const p of out) this._decorateTrack(p.row, linkMap);
+    // 补上内嵌歌词：追加到队列的曲目不会再走一遍歌词注水
+    const lyricsMap = this.getLyricsByIds(out.map((p) => p.row.id));
+    for (const p of out) {
+      const text = lyricsMap.get(p.row.id);
+      if (text) p.row.lyrics = text;
+    }
+    return out.map((p) => p.row);
   }
 
 

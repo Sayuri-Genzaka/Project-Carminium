@@ -157,8 +157,8 @@
     _closing = true;
     // 收起动画一开始就撤压暗层（0.18s 淡出，和壳缩回同时结束），不跟到 _hardHide
     if (scrimEl) scrimEl.classList.remove('open');
-    // FlClash 没有遮罩可淡出：barrierColor 为 null，modal barrier 一直留到路由
-    // 真正弹出为止，所以这里也不摘 .open（收起途中点击仍被吃掉，不会穿透到页面）
+    // 收起途中不摘 .open：遮罩的点击拦截要留到收起结束，
+    // 否则收起途中点按会穿透到页面
     if (_reducedMotion() || !_lastRect) {
       _hardHide();
       return;
@@ -166,23 +166,20 @@
     _closeShell();
   }
 
-  // ── 弹出动画 / 定位：1:1 移植 FlClash ────────────────────────────────
-  // 真源：concord-net/FlClash → 子模块 plugins/prism_ui（chen08209/prism_ui
-  // @cae9a43）→ lib/popup.dart 的 AnchoredPopupRoute + _RenderPopupMorph +
-  // _PopupLayoutDelegate。下面每个常量都对应那边的一个同名常量，**不要再按
-  // 「看着太快」自行调频**——弹簧是按 450ms 标定的，压缩时间轴会把位移挤进
-  // 前几帧，看着像硬切。
+  // ── 弹出动画 / 定位 ──────────────────────────────────────────────────
+  // 弹簧按 450ms 标定，**不要再按「看着太快」自行调频**——压缩时间轴会把位移
+  // 挤进前几帧，看着像硬切。
   //
   // 展开：一条弹簧把壳从锚点处「41% 锚框短边（点按则 0）的小方块」弹到菜单框，
   // 壳的高度先从卡片宽度起步再长到卡片高度；圆角初始是胶囊，由第二条弹簧在
-  // 落位时收成菜单圆角（_cardRadius=24）；内容跟着壳按宽度比一起缩放，被壳的
-  // 圆角裁切，透明度跟着弹簧走，并用 4px → 0 的 blur 由虚到实。
-  var _SCREEN_MARGIN = 16;          // _screenMargin
-  var _ANCHOR_OVERLAP = 8;          // _anchorOverlap
-  var _CARD_INSET = 8;              // _cardInset
-  var _ITEM_RADIUS = 16;            // _itemRadius = AppCorner.md
-  var _CARD_RADIUS = _ITEM_RADIUS + _CARD_INSET;   // _cardRadius = 24
-  var _PLATTER_IN_CONTROL = 0.41;   // _platterInControl
+  // 落位时收成菜单圆角（24）；内容跟着壳按宽度比一起缩放，被壳的圆角裁切，
+  // 透明度跟着弹簧走，并用 4px → 0 的 blur 由虚到实。
+  var _SCREEN_MARGIN = 16;          // 菜单与屏幕边缘的最小间距
+  var _ANCHOR_OVERLAP = 8;          // 压在锚点上的重叠量
+  var _CARD_INSET = 8;              // 卡片内边距
+  var _ITEM_RADIUS = 16;            // 行圆角
+  var _CARD_RADIUS = _ITEM_RADIUS + _CARD_INSET;   // 卡片圆角 = 24
+  var _PLATTER_IN_CONTROL = 0.41;   // 壳的起始尺寸占锚框短边的比例
   var _CORNERS_REACH_PER_WIDTH = 0.48;
   var _CORNERS_DELAY = 0.07;
   var _OPEN_CONTENT_BLUR = 4.0;
@@ -190,27 +187,26 @@
   var _BLUR_BUMP_PEAK = 0.069;
   var _BLUR_BUMP_SHARP = 2.1;
   var _UNSEEN_BLUR = 0.1;
-  var _DISMISS_SCALE = 0.8;         // _dismissScale
-  var _OPEN_SECONDS = 0.45;         // _openDuration
-  var _SHRINK_SECONDS = 0.2;        // _shrinkDuration（无 sourceImage 的收起）
-  // _open = SpringDescription.withDampingRatio(mass: 1, stiffness: 400, ratio: 0.754)
+  var _DISMISS_SCALE = 0.8;         // 无源控件收起时的最小缩放
+  var _OPEN_SECONDS = 0.45;         // 展开时长
+  var _SHRINK_SECONDS = 0.2;        // 无源控件时的收起时长
+  // 展开弹簧：mass 1、stiffness 400、阻尼比 0.754
   var _OPEN_OMEGA = Math.sqrt(400); // ωn = √(k/m) = 20
   var _OPEN_ZETA = 0.754;
-  // _corners = SpringDescription.withDampingRatio(mass: 1, stiffness: 324, ratio: 0.75)
+  // 圆角弹簧：mass 1、stiffness 324、阻尼比 0.75
   var _CORNERS_OMEGA = Math.sqrt(324); // 18
   var _CORNERS_ZETA = 0.75;
-  // 缩回源控件那条路径（_RenderPopupMorph 的 sourceImage != null 分支）
-  // dropletSpring = SpringDescription.withDampingRatio(mass: 1, stiffness: 165, ratio: 0.8)
+  // 缩回源控件那条路径专用的液滴弹簧：mass 1、stiffness 165、阻尼比 0.8
   var _DROPLET_OMEGA = Math.sqrt(165); // 12.845
   var _DROPLET_ZETA = 0.8;
-  var _DROPLET_SHARE = 0.25;        // _dropletShare
-  var _DROPLET_BLEND = 28.0;        // _dropletBlend
-  var _DROPLET_CONTENT_OUT = 0.1;   // _dropletContentOut
-  var _DROPLET_GLYPH_IN = 0.47;     // _dropletGlyphIn
-  var _GLYPH_UNDER_AT = 0.25;       // _glyphUnderAt
-  var _MAX_CONTENT_BLUR = 8.0;      // _maxContentBlur
-  var _RIM_DEPTH = 8.0;             // _rimDepth
-  var _DISMISS_SECONDS = 0.5;       // _dismissDuration（有源控件时的收起）
+  var _DROPLET_SHARE = 0.25;        // 液滴缩到的比例
+  var _DROPLET_BLEND = 28.0;        // 液滴与壳的融合距离
+  var _DROPLET_CONTENT_OUT = 0.1;   // 内容模糊淡出的时长
+  var _DROPLET_GLYPH_IN = 0.47;     // 快照亮起的时长
+  var _GLYPH_UNDER_AT = 0.25;       // 小锚点下快照被吸收的进度
+  var _MAX_CONTENT_BLUR = 8.0;      // 收起时内容最大模糊
+  var _RIM_DEPTH = 8.0;             // 液滴内缩深度
+  var _DISMISS_SECONDS = 0.5;       // 有源控件时的收起时长
 
   var _morphState = null;
   var _lastRect = null;     // 菜单最终框（视口坐标）
@@ -234,7 +230,7 @@
   function _clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
   function _lerp(a, b, t) { return a + (b - a) * t; }
 
-  // Flutter Curves.easeOut = Cubic(0.0, 0.0, 0.58, 1.0)
+  // easeOut = cubic-bezier(0.0, 0.0, 0.58, 1.0)
   function _cubicBezier(x1, y1, x2, y2) {
     var cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx;
     var cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
@@ -264,10 +260,10 @@
     };
   }
   var _easeOut = _cubicBezier(0, 0, 0.58, 1);
-  var _easeIn = _cubicBezier(0.42, 0, 1, 1);          // Flutter Curves.easeIn
-  var _glyphCurve = _cubicBezier(0.25, 0.1, 0.25, 1); // _dropletGlyphCurve
+  var _easeIn = _cubicBezier(0.42, 0, 1, 1);          // easeIn
+  var _glyphCurve = _cubicBezier(0.25, 0.1, 0.25, 1); // 快照亮起曲线
 
-  // 阻尼弹簧的解析解（与 Flutter SpringSimulation 同一公式）
+  // 阻尼弹簧的解析解
   function _springAt(t, w0, zeta) {
     if (t <= 0) return 0;
     var wd = w0 * Math.sqrt(1 - zeta * zeta);
@@ -306,27 +302,27 @@
       cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2,
       ax: source.left + source.width / 2, ay: source.top + source.height / 2,
       aw: source.width, ah: source.height,
-      // 有源控件 → 走 sourceImage 那条（液滴＋缩回按钮）路径
+      // 有源控件 → 走快照那条（液滴＋缩回按钮）路径
       hasSource: !!(source && source.el),
-      // _platterInControl * anchor.shortestSide / card.width（点按锚点为 0）
+      // 起始缩放的壳宽 = 锚框短边 × 0.41，再换算成相对卡片宽度的比例（点按锚点为 0）
       startScale: rect.width
         ? (_PLATTER_IN_CONTROL * Math.min(source.width, source.height)) / rect.width
         : 0,
-      // _beyondRound(anchor)：锚框比正圆多出来的部分，壳与它相接时保持原形
+      // 锚框比正圆多出来的部分，壳与它相接时保持原形
       beyondW: Math.max(0, source.width - source.height),
       beyondH: Math.max(0, source.height - source.width),
       pad: _lastPad,
     };
   }
 
-  // _RenderPopupMorph._openingOf：t 时刻的壳（platter）与液滴（droplet）
+  // t 时刻的壳（platter）与液滴（droplet）
   function _openingAt(t) {
     var g = _card;
     var p = _springAt(t, _OPEN_OMEGA, _OPEN_ZETA);   // 欠阻尼，允许过冲
     var scale = g.startScale + (1 - g.startScale) * p;
-    // 条带形锚点（整行 / hero）从「这条带的厚度」起步：FlClash 的 heightT 以
-    // card.width 起算是给方形小控件的近似，套到 15:1 的整行上会先鼓成一颗比行
-    // 高一倍的胶囊，看着像「一行嵌进一块板」
+    // 条带形锚点（整行 / hero）从「这条带的厚度」起步：以卡片宽度起算只适合
+    // 方形小控件，套到 15:1 的整行上会先鼓成一颗比行高一倍的胶囊，
+    // 看着像「一行嵌进一块板」
     var fromHeight = g.aw > g.ah * 2.5 ? g.ah : g.w;
     var heightT = fromHeight + (g.h - fromHeight) * p;
     var rest = _clamp01(1 - p);
@@ -358,12 +354,12 @@
         h: Math.max(0, g.ah * extent),
       };
     }
-    // 圆角：_cardRadius + card.width × 0.48 × _corners.x(t − 0.07)，1 → 0，
-    // 欠阻尼同样允许下冲（FlClash 不夹，收方即止）
+    // 圆角：卡片圆角 + 卡片宽度 × 0.48 × corners(t − 0.07)，1 → 0，
+    // 欠阻尼同样允许下冲（这里不夹，收方即止）
     var cornerV = 1 - _springAt(Math.max(0, t - _CORNERS_DELAY), _CORNERS_OMEGA, _CORNERS_ZETA);
     var corners = _CARD_RADIUS + g.w * _CORNERS_REACH_PER_WIDTH * cornerV;
-    // 🔴 快照什么时候被壳「吸收」要跟锚点大小走：FlClash 的 _glyphUnderAt = 0.25 是给
-    // 小控件调的，整行这种大锚点若也在 25% 就消失，中段只剩一颗空胶囊 + 被裁的菜单。
+    // 🔴 快照什么时候被壳「吸收」要跟锚点大小走：0.25 这个基准值只适合小控件，
+    // 整行这种大锚点若也在 25% 就消失，中段只剩一颗空胶囊 + 被裁的菜单。
     // 大锚点让快照跟着液滴一路缩到贴近壳边再化掉（上限 0.85，别拖到最后一帧）。
     var underAt = Math.min(0.85, Math.max(_GLYPH_UNDER_AT,
       Math.max(g.aw, g.ah) / (g.w * 1.15)));
@@ -407,8 +403,8 @@
     // 壳的底板/光晕按同一个 settled 由虚到实
     menuContainer.style.setProperty('--cm-shell-alpha', String(settled));
 
-    // 内容按弹簧 scale 等比缩放。FlClash 写的是 platter.width / size.width，对紧凑
-    // 锚点两者恒等（beyond = 0）；但整行这种宽锚点 beyond 会把内容放大好几倍
+    // 内容按弹簧 scale 等比缩放。缩放的基准是壳与内容框的宽度比，对紧凑锚点两者
+    // 恒等（beyond = 0）；但整行这种宽锚点 beyond 会把内容放大好几倍
     var s = o.scale;
     _setContent(o.w, o.h, s, settled, Math.sqrt(
       Math.pow(_OPEN_CONTENT_BLUR * (1 - settled), 2) +
@@ -421,9 +417,9 @@
     }
   }
 
-  // ── 源控件快照（FlClash 的 sourceImage）──────────────────────────────
-  // FlClash 把按钮 toImageSync() 成位图，再画进液滴里；DOM 里等价的做法是克隆
-  // 节点：真控件先 opacity 0（_sourceHidden），快照接管它的位置与外观，
+  // ── 源控件快照 ──────────────────────────────────────────────────────
+  // 把源控件画成位图再塞进液滴里；DOM 里等价的做法是克隆节点：
+  // 真控件先 opacity 0，快照接管它的位置与外观，
   // 最后在路由收起的那一刻交还给真控件。
   function _mountGhost() {
     _dropGhost();
@@ -473,8 +469,8 @@
     }
   }
 
-  // 快照按比例缩放整颗控件（drawImageRect 到液滴框），不是改宽高，
-  // 否则字号/图标不会跟着缩，和 FlClash 的位图缩放长得不一样
+  // 快照按比例缩放整颗控件（缩放到液滴框），不是改宽高，
+  // 否则字号/图标不会跟着缩
   // 快照跟随真控件的展开态（aria-expanded 决定按钮底色）
   function _syncGhostState() {
     if (!_ghostEl || !_sourceEl) return;
@@ -564,10 +560,9 @@
     state.raf = requestAnimationFrame(frame);
   }
 
-  // 收起（_RenderPopupMorph.paint 的 reverse 分支，sourceImage == null）：
-  // 展开帧在开始收起的那一刻**冻结**（不倒放路径），整体朝锚点缩到 _dismissScale
-  // 并淡出；dismissal 线性走满 _shrinkDuration——didPop 用 1/value 抵消了
-  // AnimationController「按已走比例反向」的缩放，所以展开到哪一步收起都是 200ms。
+  // 收起（无源控件快照的路径）：
+  // 展开帧在开始收起的那一刻**冻结**（不倒放路径），整体朝锚点缩到 _DISMISS_SCALE
+  // 并淡出；收起都固定 _SHRINK_SECONDS 走完，与展开到哪一步无关。
   function _closeShell() {
     if (!_lastRect || !_lastSource) { _hardHide(); return; }
     _card = _buildCard(_lastRect, _lastSource);
@@ -580,7 +575,7 @@
       if (_morphState !== state) return;
       var k = _clamp01((now - t0) / duration);
       var shrink = _easeOut(k);
-      // 缩放原点＝锚点中心，夹在当前壳框内（FlClash 夹的是卡片框）
+      // 缩放原点＝锚点中心，夹在当前壳框内
       var ox = _clamp(_lastSource.left + _lastSource.width / 2 - menuContainer.offsetLeft,
         0, menuContainer.offsetWidth);
       var oy = _clamp(_lastSource.top + _lastSource.height / 2 - menuContainer.offsetTop,
@@ -594,9 +589,9 @@
     state.raf = requestAnimationFrame(frame);
   }
 
-  // 缩回源控件（_RenderPopupMorph._paintReturn）：壳带着液滴落回按钮——
+  // 缩回源控件：壳带着液滴落回按钮——
   // 壳先朝控件「让开」再收缩，内容在 0.1s 内模糊淡出，液滴长回控件大小并轻抬，
-  // 快照由 0.2 亮到 1，最后由真控件无缝接管（FlClash 在 dismissed 时才 reveal）。
+  // 快照由 0.2 亮到 1，最后由真控件无缝接管。
   function _closeReturn() {
     var g = _card;
     if (!g || !_lastRect || !_lastSource) { _hardHide(); return; }
@@ -665,7 +660,7 @@
     state.raf = requestAnimationFrame(frame);
   }
 
-  // 锚点：有锚点按钮就用按钮框（FlClash 的 anchorOf），否则是点按处的零尺寸锚点；
+  // 锚点：有锚点按钮就用按钮框，否则是点按处的零尺寸锚点；
   // 带 sourceEl 的走「快照 + 缩回控件」那条路径
   function _sourceRect(x, y, opts) {
     if (opts && opts.anchorRect) {
@@ -685,13 +680,13 @@
     var r = el.getBoundingClientRect();
     if (!r.width || !r.height) return fallback;
     // 有元素就顶替：快照与源控件像素一致，交接看不见；原位留空正是
-    // iOS「把条目抬起来」的语义（不是漏了个洞）
+    // 「把条目抬起来」的语义（不是漏了个洞）
     return { left: r.left, top: r.top, right: r.right, bottom: r.bottom,
              width: r.width, height: r.height, el: el, hide: hide !== false };
   }
 
-  // ── 定位：_PopupLayoutDelegate.getPositionForChild 的 1:1 移植 ────────
-  // insets = safeInsets + _screenMargin（桌面端 safeInsets 为 0）；菜单框被 loose
+  // ── 定位：菜单在视口内的摆放 ─────────────────────────────────────────
+  // insets = 安全区 + 屏幕边距（桌面端安全区为 0）；菜单框被 loose
   // 约束限制在屏幕内（见 CSS 的 max-height），最后再夹一次。
   function _yBelowPoint(height, minY, maxY, anchor) {
     // 放不下且上方有位置 → 翻到锚点上方；否则就贴在锚点下沿
@@ -731,6 +726,7 @@
     _closing = false;
     _card = null;
     _openT = 0;
+    menuContainer.classList.remove('is-compact');
     menuContainer.style.transform = '';
     menuContainer.style.transformOrigin = '';
     menuContainer.style.opacity = '';
@@ -1336,6 +1332,10 @@
       { id: 'explorer', icon: 'folder_open', text: App.i18n.t('cm.showInExplorer') },
     );
 
+    if (!isMulti && !hasExternal && App.titleAlias && App.titleAlias.isActive()) {
+      items.push({ id: 'edit_alias', icon: 'translate', text: App.i18n.t('cm.editAlias') });
+    }
+
     if (App.state && App.state.tagEditorPath) {
       items.push({ id: 'tag_editor', icon: 'edit_note', text: App.i18n.t('cm.editTags') });
     }
@@ -1390,6 +1390,8 @@
           }
         } catch (e) {  }
       });
+    } else if (item.id === 'edit_alias') {
+      App.titleAlias.editDialog(track);
     } else if (item.id === 'info') {
       var _t = App.i18n.t;
       var unknown = _t('common.unknown');
@@ -1519,8 +1521,8 @@
     // 🔴 定位量的是菜单最终框：液滴动画会临时改写宽高，必须用 offset 尺寸做基准。
     const posW = menuContainer.offsetWidth || rect.width;
     const posH = menuContainer.offsetHeight || rect.height;
-    // 定位：有锚点按钮 → overAnchorEnd（PopupAnchor 的默认 placement：右对齐、压在
-    // 按钮上，顶边 = 锚顶 − 8）；右键点按 → belowPoint（FlClash 的 ContextMenuRegion）
+    // 定位：有锚点按钮 → overAnchorEnd（右对齐、压在按钮上，顶边 = 锚顶 − 8）；
+    // 右键点按 → belowPoint
     const placeAnchor = _sourceRect(x, y, opts);
     // 形态锚点：从哪个条目弹出来就用它（隐藏 + 快照 + 缩回它）；拿不到元素时退化成点
     const morphAnchor = _elementRect(opts && opts.sourceEl, placeAnchor,
@@ -1870,8 +1872,60 @@
     _pour({ left: pos.left, top: pos.top, width: posW, height: posH }, list, morphAnchor);
   }
 
+  // 通用操作菜单：条目由调用方传入（标题栏菜单就挂在这里）。
+  // 壳、压暗层与液滴动画和曲目菜单共用，只是没有曲目头图。
+  function showActions(anchorRect, items, opts) {
+    if (!items || !items.length) return;
+    opts = opts || {};
+    _prepareShow();
+    menuContainer.innerHTML = '';
+    _vocalUi = null;
+    _hideSubmenu();
+    if (opts.compact) menuContainer.classList.add('is-compact');
+
+    var list = document.createElement('div');
+    list.className = 'context-menu-list md-seglist';
+
+    items.forEach(function (item) {
+      var el = document.createElement('div');
+      el.className = 'context-menu-item';
+      el.dataset.itemId = item.id || '';
+      el.innerHTML =
+        '<span class="material-symbols-rounded">' + item.icon + '</span>' +
+        '<span class="context-menu-text">' + App.utils.esc(item.text) + '</span>' +
+        (item.checked ? '<span class="material-symbols-rounded context-menu-check">check</span>' : '');
+      el.addEventListener('click', function () {
+        hide();
+        if (item.onSelect) item.onSelect();
+      });
+      list.appendChild(el);
+    });
+
+    menuContainer.appendChild(list);
+    _menuTint(menuContainer, '');
+
+    overlayEl.style.display = 'block';
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        overlayEl.classList.add('open');
+        if (scrimEl) scrimEl.classList.add('open');
+      });
+    });
+
+    var posW = menuContainer.offsetWidth;
+    var posH = menuContainer.offsetHeight;
+    var placeAnchor = _sourceRect(0, 0, { anchorRect: anchorRect });
+    var morphAnchor = _elementRect(opts.sourceEl || null, placeAnchor, opts.sourceHide);
+    var pos = _placeMenu(posW, posH, placeAnchor, 'overAnchorEnd');
+
+    menuContainer.style.left = pos.left + 'px';
+    menuContainer.style.top = pos.top + 'px';
+    _pour({ left: pos.left, top: pos.top, width: posW, height: posH }, list, morphAnchor);
+  }
+
   cm.init = init;
   cm.hide = hide;
+  cm.showActions = showActions;
   cm.showAlbum = showAlbum;
   cm.showArtist = showArtist;
   cm.showArtistActions = showArtistActions;
@@ -1896,7 +1950,7 @@
     show(0, 0, track, {
       mode: 'nowPlaying', anchorRect: anchorRect,
       sourceEl: sourceEl || null,
-      // 紧凑控件（⋯ 按钮）被菜单整体盖住 → 像 FlClash 一样把真控件换成快照
+      // 紧凑控件（⋯ 按钮）被菜单整体盖住 → 把真控件换成快照
       sourceHide: !!sourceEl,
     });
   };

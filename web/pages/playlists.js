@@ -9,6 +9,22 @@
   let tracks = [];
   let filterStr = '';
   let searchText = '';
+  let _vl = null;
+
+  // 长歌单只渲染可视区：节点复用 + 只保留可见行，滚动时释放离屏封面。
+  const ROW_HEIGHT = 60;
+
+  function _destroyVirtualList() {
+    if (_vl) { _vl.destroy(); _vl = null; }
+  }
+
+  page.releaseMemory = function () {
+    _destroyVirtualList();
+    if (window.CoverCache && window.CoverCache.releaseElement) {
+      // 页面离开时把仍在 DOM 外持有的封面引用放掉
+      window.CoverCache.clearViewport && window.CoverCache.clearViewport();
+    }
+  };
 
   page.render = function (container, params) {
     if (!params || !params.playlist_id) {
@@ -129,6 +145,7 @@ owner_email: params.owner_email || null,
   }
 
   function _renderDetail(container, playlist) {
+    _destroyVirtualList();
     const isRemote = playlist.source === 'subsonic';
 
     let coverUrl = null;
@@ -359,7 +376,6 @@ owner_email: params.owner_email || null,
   function _renderList() {
     const ul = document.getElementById('playlist-track-list');
     if (!ul) return;
-    ul.innerHTML = '';
 
     const list = filterStr ? tracks.filter(t => App.utils.matchTrack(filterStr, t)) : tracks;
 
@@ -371,6 +387,8 @@ owner_email: params.owner_email || null,
     }
 
     if (list.length === 0) {
+      _destroyVirtualList();
+      ul.classList.remove('az-list');
       ul.innerHTML = `
         <div class="empty-state">
           <span class="material-symbols-rounded empty-icon">queue_music</span>
@@ -380,39 +398,77 @@ owner_email: params.owner_email || null,
       return;
     }
 
-    const frag = document.createDocumentFragment();
-    list.forEach((track, i) => {
-      const li = App.utils.trackRow(track, i + 1, function (clickedTrack, idx) {
-        App.backend.play_from_list(JSON.stringify(list), list.indexOf(clickedTrack));
+    const renderRow = function (track, index, el) {
+      const li = App.utils.trackRow(track, index + 1, function () {
+        App.backend.play_from_list(JSON.stringify(list), index);
       }, true);
-      const removeBtn = document.createElement('button');
-      removeBtn.className = 'track-action-btn';
-removeBtn.title = App.i18n.t('playlist.removeFromPlaylist');
-        removeBtn.setAttribute('aria-label', App.i18n.t('playlist.removeFromPlaylist'));
-      removeBtn.innerHTML = '<span class="material-symbols-rounded">playlist_remove</span>';
-      removeBtn.addEventListener('click', function (e) {
-        e.stopPropagation();
-        App.utils.call('remove_from_playlist', currentPlaylist.id, track.id).then(function () {
-          _loadTracks(currentPlaylist.id);
-        });
-      });
       if (!currentPlaylist || currentPlaylist.source !== 'subsonic') {
-      li.appendChild(removeBtn);
+        const removeBtn = document.createElement('button');
+        removeBtn.className = 'track-action-btn';
+        removeBtn.title = App.i18n.t('playlist.removeFromPlaylist');
+        removeBtn.setAttribute('aria-label', App.i18n.t('playlist.removeFromPlaylist'));
+        removeBtn.innerHTML = '<span class="material-symbols-rounded">playlist_remove</span>';
+        removeBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          App.utils.call('remove_from_playlist', currentPlaylist.id, track.id).then(function () {
+            _loadTracks(currentPlaylist.id);
+          });
+        });
+        li.appendChild(removeBtn);
+      }
+      el.className = 'vl-track-row-wrapper';
+      el.innerHTML = '';
+      el.appendChild(li);
+      el.dataset.trackId = track.id;
+      if (App.state.currentTrack && App.state.currentTrack.id === track.id) {
+        el.classList.add('playing');
+      } else {
+        el.classList.remove('playing');
+      }
+    };
+
+    if (_vl && _vl.container === ul) {
+      ul.classList.add('az-list');
+      _vl.setItems(list);
+      return;
     }
-      frag.appendChild(li);
+
+    _destroyVirtualList();
+    ul.classList.add('az-list');
+    ul.innerHTML = '';
+
+    _vl = new window.VirtualList({
+      container: ul,
+      scrollContainer: document.getElementById('content-pane'),
+      items: list,
+      itemHeight: ROW_HEIGHT,
+      estimatedItemHeight: ROW_HEIGHT,
+      bufferSize: 8,
+      renderItem: renderRow,
+      onRangeChange: function (items, startIndex, endIndex, direction) {
+        if (!window.CoverCache || !window.CoverCache.updateViewport) return;
+        var view = [];
+        for (var i = startIndex; i < endIndex; i++) view.push({ track: items[i] });
+        window.CoverCache.updateViewport(view, 0, view.length, direction, 128);
+      },
+      onRecycle: function (el) {
+        if (window.CoverCache && window.CoverCache.releaseElement) {
+          window.CoverCache.releaseElement(el);
+        }
+        el.classList.remove('playing');
+      },
     });
-    ul.appendChild(frag);
   }
 
   page.updatePlayState = function () {
     const list = document.getElementById('playlist-track-list');
     if (!list) return;
     const currentId = App.state.currentTrack ? App.state.currentTrack.id : null;
-    Array.from(list.children).forEach(li => {
-      if (li.dataset.trackId === currentId) {
-        li.classList.add('playing');
+    list.querySelectorAll('.vl-track-row-wrapper, [data-track-id]').forEach(function (el) {
+      if (el.dataset.trackId === currentId) {
+        el.classList.add('playing');
       } else {
-        li.classList.remove('playing');
+        el.classList.remove('playing');
       }
     });
   };

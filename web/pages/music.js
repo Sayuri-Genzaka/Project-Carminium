@@ -715,6 +715,9 @@
     _renderedTracks = [];
   };
 
+  // 统一给路由用：离开页面就放掉虚拟列表和封面引用
+  page.releaseMemory = page.releaseLibraryViewMemory;
+
   page.onPlaylistsChanged = function () {
     _playlistTrackMap = null;
     if (_hasExclusions()) {

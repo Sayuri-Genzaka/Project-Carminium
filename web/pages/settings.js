@@ -10,6 +10,16 @@
 
   function _t(key) { return window.App && App.i18n ? App.i18n.t(key) : key; }
 
+  // 随包分发的字体与版权（名称与版权分两列展示在「自定义字体」总开关下方）。
+  var EMBEDDED_FONTS = [
+    { name: 'Google Sans Flex', copyright: 'Copyright 2015 Google LLC. All Rights Reserved.' },
+    { name: 'Google Sans', copyright: 'Copyright 2025 The Google Sans Project Authors.' },
+    { name: 'Google Sans Flex Rounded', copyright: 'Copyright 2015 Google LLC. All Rights Reserved.' },
+    { name: 'MiSans VF', copyright: 'Copyright © 2020-2025 Beijing Xiaomi Mobile Software Co.,Ltd.' },
+    { name: 'MiSans Japanese VF', copyright: 'Copyright © Beijing Xiaomi Mobile Software Co.,Ltd.' },
+    { name: 'MiSans Korean VF', copyright: 'Copyright © Beijing Xiaomi Mobile Software Co.,Ltd.' },
+  ];
+
   // 正在播放布局选项的抽象缩略图：方块代表专辑图，横线代表歌曲信息
   function _npLayoutThumbHtml(value) {
     var cover = '<rect class="settings-np-layout-thumb-cover" x="3" y="2" width="12" height="9.5" rx="2"/>';
@@ -101,6 +111,15 @@
               sub: _t('settings.albumSmartGrouping.sub'),
               onChange: function () { App.refreshLibraryCache(); },
             },
+            {
+              type: 'toggle',
+              bind: 'title_translation',
+              label: _t('settings.titleTranslation.label'),
+              sub: _t('settings.titleTranslation.sub'),
+              onChange: function (checked) {
+                if (App.titleAlias) App.titleAlias.setEnabled(checked);
+              },
+            },
           ],
         },
       ],
@@ -175,6 +194,25 @@
               sub: _t('settings.acrylic.sub'),
               visible: function () { return !!App.state.acrylicSupported; },
               onChange: function (checked) { App.applyAcrylicBackground(checked); },
+            },
+            {
+              // 仅 Win11 出现：允许用户自定义窗口三大键使用 Segoe 图标还是 Material 图标
+              type: 'select',
+              bind: 'titlebar_icon_style',
+              label: _t('settings.titlebarIconStyle.label'),
+              sub: _t('settings.titlebarIconStyle.sub'),
+              visible: function () {
+                return !!(window.__electronAPI && window.__electronAPI.isWin11);
+              },
+              options: [
+                { value: 'segoe', label: _t('settings.titlebarIconStyle.segoe') },
+                { value: 'material', label: _t('settings.titlebarIconStyle.material') },
+              ],
+              onApply: function (val) {
+                if (App.titlebar && App.titlebar.setWindowIconStyle) {
+                  App.titlebar.setWindowIconStyle(val);
+                }
+              },
             },
           ],
         },
@@ -281,6 +319,19 @@
       icon: 'text_fields',
       groups: [
         {
+          titleKey: 'settings.group.fontCustom',
+          rows: [
+            {
+              type: 'toggle',
+              bind: 'custom_font_enabled',
+              label: _t('settings.customFont.label'),
+              sub: _t('settings.customFont.sub'),
+              onChange: function (checked) { _applyCustomFont(checked); },
+            },
+            { type: 'font_credits' },
+          ],
+        },
+        {
           titleKey: 'settings.group.fontUi',
           rows: [
             {
@@ -288,7 +339,7 @@
               bind: 'ui_font',
               label: _t('settings.uiFont.label'),
               sub: _t('settings.uiFont.sub'),
-              placeholder: 'Google Sans Flex, Noto Sans SC, sans-serif',
+              placeholder: 'Google Sans Flex, Google Sans, MiSans VF, sans-serif',
               onApply: function (val) { _applyUiFont(val); },
             },
             {
@@ -308,7 +359,7 @@
               bind: 'lyrics_font',
               label: _t('settings.lyricsFont.label'),
               sub: _t('settings.lyricsFont.sub'),
-              placeholder: 'Google Sans Flex, Noto Sans SC, sans-serif',
+              placeholder: 'Google Sans Flex, Google Sans, MiSans VF, sans-serif',
               onApply: function (val) { _applyLyricsFont(val); },
             },
             {
@@ -316,7 +367,7 @@
               bind: 'lyrics_jp_font',
               label: _t('settings.lyricsJpFont.label'),
               sub: _t('settings.lyricsJpFont.sub'),
-              placeholder: 'Yu Gothic UI, Hiragino Kaku Gothic ProN, Meiryo, sans-serif',
+              placeholder: 'Google Sans Flex, MiSans Japanese VF, MiSans VF, sans-serif',
               onApply: function (val) { _applyLyricsJpFont(val); },
             },
             {
@@ -758,7 +809,7 @@
               bind: 'lyrics_credit_filters',
               label: _t('settings.lyricsCreditFilters.label'),
               sub: _t('settings.lyricsCreditFilters.sub'),
-              placeholder: '作词,作曲,编曲,制作人,混音,母带,录音',
+              placeholder: '作词,作曲,制作人 Producer,混音,母带,录音',
               onApply: function (val) { _applyLyricsCreditFilters(val); },
             },
           ],
@@ -1433,6 +1484,7 @@
     color_spec: 'science',
     monet_source: 'wallpaper',
     acrylic_background: 'blur_on',
+    titlebar_icon_style: 'tune',
     ui_font: 'text_fields',
     ui_jp_font: 'translate',
     circular_cover: 'album',
@@ -1539,6 +1591,23 @@
   }
 
   function _renderRow(row) {
+    if (row.type === 'font_credits') {
+      var creditRows = EMBEDDED_FONTS.map(function (f) {
+        return '<div class="settings-font-credits-name">' + f.name + '</div>' +
+          '<div class="settings-font-credits-copy">' + f.copyright + '</div>';
+      }).join('');
+      return `
+        <div class="settings-row settings-font-credits">
+          <div class="settings-row-body">
+            <div class="settings-font-credits-grid">
+              <div class="settings-font-credits-head">${_t('settings.fontCredits.name')}</div>
+              <div class="settings-font-credits-head">${_t('settings.fontCredits.copyright')}</div>
+              ${creditRows}
+            </div>
+          </div>
+        </div>
+      `;
+    }
     if (row.type === 'notice') {
       var itemsHtml = (row.items || []).map(function (it) {
         return '<li class="settings-notice-item">' + it + '</li>';
@@ -1905,6 +1974,10 @@
       _applySpatialDependents(!!settings.spatial_audio);
     }
 
+    if (typeof settings.custom_font_enabled !== 'undefined') {
+      _applyCustomFontDependents(settings.custom_font_enabled !== false);
+    }
+
     if (typeof settings.automix !== 'undefined') {
       _applyAutomixDependents(!!settings.automix);
     }
@@ -2119,7 +2192,7 @@
           '<span class="np-actions-editor-count" id="np-actions-editor-count"></span>' +
           '<button class="cmd-dialog-btn np-actions-editor-reset" type="button" id="np-actions-editor-reset">' +
             _t('settings.npSecondary.reset') + '</button>' +
-          '<button class="cmd-dialog-btn np-actions-editor-cancel" type="button" id="np-actions-editor-cancel">' +
+          '<button class="cmd-dialog-btn cmd-dialog-btn--cancel np-actions-editor-cancel" type="button" id="np-actions-editor-cancel">' +
             _t('common.cancel') + '</button>' +
           '<button class="cmd-dialog-btn cmd-dialog-btn--confirm" type="button" id="np-actions-editor-save">' +
             _t('common.save') + '</button>' +
@@ -2900,7 +2973,42 @@
   function _applyUiJpFont(enabled) {
     if (window.App && App.utils && App.utils.applyJpUiFont) {
       var jpFont = (_lastSettings && _lastSettings.lyrics_jp_font) || '';
+      if (_lastSettings && _lastSettings.custom_font_enabled === false) {
+        jpFont = App.utils.DEFAULT_JP_FONT_STACK || '';
+      }
       App.utils.applyJpUiFont(!!enabled, jpFont);
+    }
+  }
+
+  // 自定义字体总开关：关闭时把下方字体行置灰，并让所有字体立即回到内置规则集。
+  function _applyCustomFontDependents(on) {
+    var binds = ['ui_font', 'ui_jp_font', 'lyrics_font', 'lyrics_jp_font', 'lyrics_jp_use_distinct'];
+    binds.forEach(function (b) {
+      var row = document.querySelector('.settings-row[data-bind="' + b + '"]');
+      if (!row) return;
+      row.classList.toggle('settings-row-disabled', !on);
+      var inputs = row.querySelectorAll('input');
+      for (var i = 0; i < inputs.length; i++) inputs[i].disabled = !on;
+    });
+  }
+
+  function _applyCustomFont(checked) {
+    var on = checked !== false;
+    _applyCustomFontDependents(on);
+    if (!window.App || !App.utils || !App.utils.resolveFontSettings) return;
+    var snapshot = {};
+    if (_lastSettings) {
+      Object.keys(_lastSettings).forEach(function (k) { snapshot[k] = _lastSettings[k]; });
+    }
+    snapshot.custom_font_enabled = on;
+    var r = App.utils.resolveFontSettings(snapshot);
+    _applyUiFont(r.uiFont);
+    if (App.utils.applyJpUiFont) App.utils.applyJpUiFont(r.jpEnabled, r.jpFont);
+    if (window.App.nowPlaying && App.nowPlaying.refreshLyricsFont) {
+      App.nowPlaying.refreshLyricsFont(r.lyricsFont, r.jpFont);
+    }
+    if (window.App.nowPlaying && App.nowPlaying.refreshLyricsJpDistinct) {
+      App.nowPlaying.refreshLyricsJpDistinct(r.jpDistinct);
     }
   }
 
@@ -3078,6 +3186,7 @@
         setValueDisplay(val);
         closeMenu();
         _refreshSelectedItem(menu, val);
+        if (_lastSettings) _lastSettings[row.bind] = val;
         App.utils.call('save_settings', JSON.stringify({ [row.bind]: val }));
         if (row.onApply) row.onApply(val);
       };

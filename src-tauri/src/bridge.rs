@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_carminium_audio::CarminiumAudioExt;
 
 pub struct AppPaths {
@@ -373,6 +373,41 @@ pub async fn dispatch_bridge<R: Runtime>(
                 player.append_queue(&app, track);
             }
             Value::Null
+        }
+        "append_queue_many" => {
+            let raw = arg_str(&args, 0);
+            if let Ok(tracks) = serde_json::from_str::<Vec<Track>>(&raw) {
+                player.append_queue_many(&app, &db, tracks);
+            }
+            Value::Null
+        }
+        "get_roam_tracks" => {
+            let raw = arg_str(&args, 0);
+            let opts: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+            dump(&db.get_roam_tracks(&opts, &sep).unwrap_or_default())
+        }
+        "add_roam_dislike" => {
+            let kind = arg_str(&args, 0);
+            let name = arg_str(&args, 1);
+            if !db.add_roam_dislike(&kind, &name, &sep) {
+                dump(&json!({ "ok": false, "removed": 0 }))
+            } else {
+                let dislikes = db.get_roam_dislikes();
+                let queue: Vec<Track> = serde_json::from_value(player.queue_snapshot()).unwrap_or_default();
+                let snap = player.snapshot();
+                let cur = snap.get("current_index").and_then(|v| v.as_i64()).unwrap_or(-1);
+                let mut removed = 0usize;
+                for i in (0..queue.len()).rev() {
+                    if (i as i64) <= cur {
+                        break;
+                    }
+                    if LibraryDb::is_roam_disliked(&queue[i], &dislikes, &sep) {
+                        player.remove_from_queue(&app, i);
+                        removed += 1;
+                    }
+                }
+                dump(&json!({ "ok": true, "removed": removed }))
+            }
         }
         "remove_from_queue" => {
             let idx = arg_i64(&args, 0, -1);
@@ -818,6 +853,61 @@ pub async fn dispatch_bridge<R: Runtime>(
                 }
             }
             dump(&json!({ "ok": true, "stored": stored }))
+        }
+        "set_track_alias" => {
+            let tid = arg_str(&args, 0);
+            let patch_raw = arg_str(&args, 1);
+            let patch: Value = serde_json::from_str(&patch_raw).unwrap_or_else(|_| json!({}));
+            match db.set_track_alias(&tid, &patch) {
+                Ok(row) => {
+                    let _ = app.emit("track_aliases_updated", dump(&json!({ tid: row })));
+                    dump(&json!({ "ok": true, "alias": row }))
+                }
+                Err(e) => dump(&json!({ "ok": false, "error": e.to_string() })),
+            }
+        }
+        "fetch_track_aliases" => dump(&json!({ "queued": 0 })),
+        "get_contributors" => {
+            let headers = [("Accept", "application/vnd.github+json")];
+            match lyrics::fetch_text_native(
+                &app,
+                "GET",
+                "https://api.github.com/repos/Seirai-Haraguchi/Project-Carminium/contributors?per_page=100&anon=true",
+                &headers,
+                None,
+            )
+            .await
+            {
+                Ok((_, body)) => {
+                    if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&body) {
+                        let list: Vec<Value> = arr
+                            .into_iter()
+                            .filter_map(|item| {
+                                if item.get("type").and_then(|v| v.as_str()) == Some("Bot") {
+                                    return None;
+                                }
+                                let login = item.get("login").and_then(|v| v.as_str()).unwrap_or("");
+                                let name_alt = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if (login.is_empty() && name_alt.is_empty()) || login.to_lowercase().ends_with("[bot]") {
+                                    return None;
+                                }
+                                let display = if !login.is_empty() { login } else { name_alt };
+                                let role = if login == "Seirai-Haraguchi" { "owner" } else { "contributor" };
+                                Some(json!({
+                                    "name": display,
+                                    "role": role,
+                                    "url": item.get("html_url").and_then(|v| v.as_str()).unwrap_or(""),
+                                    "avatar": item.get("avatar_url").and_then(|v| v.as_str()).unwrap_or(""),
+                                }))
+                            })
+                            .collect();
+                        dump(&json!({ "ok": true, "list": list }))
+                    } else {
+                        dump(&json!({ "ok": false, "list": [], "error": "parse" }))
+                    }
+                }
+                Err(e) => dump(&json!({ "ok": false, "list": [], "error": e })),
+            }
         }
         "get_cover_colors" => {
             let raw = arg_str(&args, 0);

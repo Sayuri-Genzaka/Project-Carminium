@@ -57,6 +57,7 @@ async function _handle(msg) {
         daily_mixes: 'getDailyMixes',
         explore_tracks: 'getExploreTracks',
         similar_recommendations: 'getSimilarRecommendations',
+        roam_tracks: 'getRoamTracks',
       };
       const method = methods[msg.what];
       if (!method || typeof lib[method] !== 'function') {

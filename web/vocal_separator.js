@@ -132,17 +132,6 @@
     });
   }
 
-  function _remember(filePath, stems) {
-    if (CACHE_MAX === 0) return;
-    // Map 的插入顺序当 LRU：重复写入前先删，保证最近使用排在最后
-    _cache.delete(filePath);
-    _cache.set(filePath, stems);
-    while (_cache.size > CACHE_MAX) {
-      var oldest = _cache.keys().next().value;
-      _cache.delete(oldest);
-    }
-  }
-
   function getCached(filePath) {
     if (!filePath) return null;
     return _cache.get(filePath) || null;
@@ -175,11 +164,14 @@
    * 分离一首本地曲目。
    * @param {string} filePath 本地文件路径（当缓存键用）
    * @param {string} mediaUrl 可被 fetch 的完整 URL（媒体服务器的 /media/<id>）
-   * @param {(url:string)=>Promise<AudioBuffer>} decode 用播放引擎的 AudioContext 解码
    * @param {(stage:string, fraction:number)=>void} onProgress
-   * @returns {Promise<{vocals: AudioBuffer, instrumental: AudioBuffer}|null>} 切歌后返回 null
+   * @returns {Promise<{vocalsUrl:string, instrumentalUrl:string}|null>} 切歌后返回 null
+   *
+   * 只返回两个 stem 的 WAV blob URL，不在分离器里解码：解码成整轨 AudioBuffer
+   * 会让播放侧长期持有两份整轨 PCM。调用方按自己的播放方式消费——
+   * 缓冲路径整轨解码，流式路径按块读。
    */
-  function separate(filePath, mediaUrl, decode, onProgress) {
+  function separate(filePath, mediaUrl, onProgress) {
     var cached = getCached(filePath);
     if (cached) return Promise.resolve(cached);
 
@@ -223,16 +215,14 @@
         if (urls.length < 2) throw new Error('分离结果不完整');
         if (mySeq !== _seq) return null;
         progress('writing-output', 1);
-        return Promise.all([decode(urls[0]), decode(urls[1])]);
-      }).then(function (buffers) {
-        if (!buffers) return null;
-        var stems = { vocals: buffers[0], instrumental: buffers[1] };
-        _remember(filePath, stems);
+        return { vocalsUrl: urls[0], instrumentalUrl: urls[1] };
+      }).then(function (result) {
+        if (!result) return null;
         // 模型权重和 WebGPU/WASM 工作区只用于这一次离线分离。播放阶段
         // 只保留当前歌曲的 stem，立刻回收运行时，避免模型常驻数百 MB。
         return releaseRuntime().catch(function (e) {
           console.warn('[vocal] 分离运行时释放失败:', e && e.message);
-        }).then(function () { return stems; });
+        }).then(function () { return result; });
       });
     }
 

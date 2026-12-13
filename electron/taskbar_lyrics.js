@@ -5,6 +5,7 @@ const { BrowserWindow, nativeTheme, ipcMain } = require('electron');
 const taskbarUia = require('./taskbar_uia');
 // 解析器与桌面歌词共用（electron/lyrics_parse.js 是唯一实现）。
 const { parseLyricLines, buildLineItems } = require('./lyrics_parse');
+const { DEFAULT_FONT_STACK_CN } = require('./settings');
 
 const IS_WIN = process.platform === 'win32';
 
@@ -299,7 +300,9 @@ class TaskbarLyricsController {
       wordByWord: s.get('taskbar_lyrics_word_by_word', true) !== false,
       doubleLine: s.get('taskbar_lyrics_double_line', true) !== false,
       showTranslation: s.get('taskbar_lyrics_show_translation', true) !== false,
-      fontFamily: String(s.get('ui_font', '') || '').trim(),
+      fontFamily: s.get('custom_font_enabled', true) !== false
+        ? String(s.get('ui_font', '') || '').trim()
+        : DEFAULT_FONT_STACK_CN,
     };
   }
 
@@ -310,7 +313,7 @@ class TaskbarLyricsController {
     } catch {
       return;
     }
-    if (!Object.keys(data).some((k) => k.startsWith('taskbar_lyrics') || k === 'ui_font')) return;
+    if (!Object.keys(data).some((k) => k.startsWith('taskbar_lyrics') || k === 'ui_font' || k === 'custom_font_enabled')) return;
 
     this._cfg = this._readConfig();
     if (!this._cfg.enabled) {

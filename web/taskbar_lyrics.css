@@ -1,22 +1,51 @@
 @font-face {
-  font-family: 'Roboto';
+  font-family: 'Google Sans Flex';
   font-style: normal;
-  font-weight: 400;
-  src: url(fonts/Roboto-Regular.woff2) format('woff2');
+  font-weight: 1 1000;
+  font-stretch: 25% 151%;
+  font-display: swap;
+  src: url(fonts/GoogleSansFlex-VF.woff2) format('woff2');
 }
 
 @font-face {
-  font-family: 'Roboto';
+  font-family: 'Google Sans';
   font-style: normal;
-  font-weight: 500;
-  src: url(fonts/Roboto-Medium.woff2) format('woff2');
+  font-weight: 400 700;
+  font-display: swap;
+  src: url(fonts/GoogleSans-VF.woff2) format('woff2');
 }
 
 @font-face {
-  font-family: 'Roboto';
+  font-family: 'Google Sans Flex Rounded';
   font-style: normal;
-  font-weight: 700;
-  src: url(fonts/Roboto-Bold.woff2) format('woff2');
+  font-weight: 1 1000;
+  font-stretch: 25% 151%;
+  font-display: swap;
+  src: url(fonts/GoogleSansFlexRounded-VF.woff2) format('woff2');
+}
+
+@font-face {
+  font-family: 'MiSans VF';
+  font-style: normal;
+  font-weight: 150 700;
+  font-display: swap;
+  src: url(fonts/MiSans-VF.woff2) format('woff2');
+}
+
+@font-face {
+  font-family: 'MiSans Japanese VF';
+  font-style: normal;
+  font-weight: 150 700;
+  font-display: swap;
+  src: url(fonts/MiSansJapanese-VF.woff2) format('woff2');
+}
+
+@font-face {
+  font-family: 'MiSans Korean VF';
+  font-style: normal;
+  font-weight: 150 700;
+  font-display: swap;
+  src: url(fonts/MiSansKorean-VF.woff2) format('woff2');
 }
 
 @font-face {
@@ -43,7 +72,7 @@ html, body {
 }
 
 body {
-  font-family: 'Roboto', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
+  font-family: 'Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans VF', 'MiSans Japanese VF', 'MiSans Korean VF', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   user-select: none;
   cursor: default;

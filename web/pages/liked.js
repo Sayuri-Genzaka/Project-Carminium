@@ -18,7 +18,20 @@
   let searchText = '';
   let activeTab = 'tracks';
 
+  // 喜爱曲目可能上千首，只渲染可视区
+  let _vl = null;
+  const ROW_HEIGHT = 60;
+
+  function _destroyVirtualList() {
+    if (_vl) { _vl.destroy(); _vl = null; }
+  }
+
+  page.releaseMemory = function () {
+    _destroyVirtualList();
+  };
+
   page.render = function (container) {
+    _destroyVirtualList();
     container.innerHTML = `
       <div class="page-top">
         <div class="page-header">
@@ -171,8 +184,8 @@
     Array.prototype.forEach.call(panels, function (p) {
       p.hidden = p.dataset.panel !== activeTab;
     });
-    if (activeTab === 'albums') _renderAlbums();
-    else if (activeTab === 'artists') _renderArtists();
+    if (activeTab === 'albums') { _destroyVirtualList(); _renderAlbums(); }
+    else if (activeTab === 'artists') { _destroyVirtualList(); _renderArtists(); }
     else _renderTracks();
   }
 
@@ -211,24 +224,63 @@
   function _renderTracks() {
     const ul = document.getElementById('liked-list');
     if (!ul) return;
-    ul.innerHTML = '';
 
     const list = filterStr ? allLiked.filter(function (t) { return App.utils.matchTrack(filterStr, t); }) : allLiked;
     _renderCount();
 
     if (list.length === 0) {
+      _destroyVirtualList();
+      ul.innerHTML = '';
       _renderEmpty(ul, 'favorite_border');
       return;
     }
 
-    const frag = document.createDocumentFragment();
-    list.forEach(function (track, i) {
-      const li = App.utils.trackRow(track, i + 1, function (clickedTrack) {
-        App.backend.play_from_list(JSON.stringify(list), list.indexOf(clickedTrack));
+    const renderRow = function (track, index, el) {
+      const li = App.utils.trackRow(track, index + 1, function () {
+        App.backend.play_from_list(JSON.stringify(list), index);
       }, true);
-      frag.appendChild(li);
+      el.className = 'vl-track-row-wrapper';
+      el.innerHTML = '';
+      el.appendChild(li);
+      el.dataset.trackId = track.id;
+      if (App.state.currentTrack && App.state.currentTrack.id === track.id) {
+        el.classList.add('playing');
+      } else {
+        el.classList.remove('playing');
+      }
+    };
+
+    if (_vl && _vl.container === ul) {
+      ul.classList.add('az-list');
+      _vl.setItems(list);
+      return;
+    }
+
+    _destroyVirtualList();
+    ul.classList.add('az-list');
+    ul.innerHTML = '';
+
+    _vl = new window.VirtualList({
+      container: ul,
+      scrollContainer: document.getElementById('content-pane'),
+      items: list,
+      itemHeight: ROW_HEIGHT,
+      estimatedItemHeight: ROW_HEIGHT,
+      bufferSize: 8,
+      renderItem: renderRow,
+      onRangeChange: function (items, startIndex, endIndex, direction) {
+        if (!window.CoverCache || !window.CoverCache.updateViewport) return;
+        var view = [];
+        for (var i = startIndex; i < endIndex; i++) view.push({ track: items[i] });
+        window.CoverCache.updateViewport(view, 0, view.length, direction, 128);
+      },
+      onRecycle: function (el) {
+        if (window.CoverCache && window.CoverCache.releaseElement) {
+          window.CoverCache.releaseElement(el);
+        }
+        el.classList.remove('playing');
+      },
     });
-    ul.appendChild(frag);
   }
 
   function _renderAlbums() {
@@ -260,7 +312,7 @@
 
       let coverHtml;
       if (album.cover_track_id) {
-        coverHtml = `<img src="${window.coverUrl(album.cover_track_id, 512)}" alt="" loading="lazy">`;
+        coverHtml = `<img src="${window.coverUrl(album.cover_track_id, 256)}" alt="" loading="lazy">`;
       } else {
         const bg = App.utils.hashColor(album.album);
         coverHtml = `
@@ -365,9 +417,9 @@
     const list = document.getElementById('liked-list');
     if (!list) return;
     const currentId = App.state.currentTrack ? App.state.currentTrack.id : null;
-    Array.from(list.children).forEach(function (li) {
-      if (li.dataset.trackId === currentId) li.classList.add('playing');
-      else li.classList.remove('playing');
+    list.querySelectorAll('.vl-track-row-wrapper, [data-track-id]').forEach(function (el) {
+      if (el.dataset.trackId === currentId) el.classList.add('playing');
+      else el.classList.remove('playing');
     });
   };
 

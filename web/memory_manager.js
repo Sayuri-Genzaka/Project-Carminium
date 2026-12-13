@@ -224,6 +224,12 @@
       stats.audioBufferCache = cStats;
     }
 
+    // 流式解码的内存概览：环形缓冲容量、待推送 PCM、当前模式。
+    // 只读统计，不触发任何分配，方便定位"buffer 模式又回来了"这类回归。
+    if (window.__audioEngine && window.__audioEngine.getMemoryStats) {
+      try { stats.audio = window.__audioEngine.getMemoryStats(); } catch (e) {  }
+    }
+
     if (window.CoverCache && window.CoverCache.getStatus) {
       stats.coverCache = window.CoverCache.getStatus();
     }

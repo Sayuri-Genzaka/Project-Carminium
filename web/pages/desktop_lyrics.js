@@ -177,12 +177,12 @@
   }
 
   // 照抄主窗 `.np-lyrics.jp .np-lyrics-line` 那条 CSS 兜底栈。
-  var JP_STACK = '"Yu Gothic UI", "Yu Gothic", "Hiragino Kaku Gothic ProN", "Meiryo", "MS PGothic", sans-serif';
+  var JP_STACK = "'Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans Japanese VF', 'MiSans VF', 'MiSans Korean VF', 'Yu Gothic UI', 'Yu Gothic', 'Hiragino Kaku Gothic ProN', 'Meiryo', 'MS PGothic', 'Noto Sans SC', 'Noto Sans', sans-serif";
 
   // 字体解析顺序严格等于主窗「inline _applyLineFont + .np-lyrics.jp 类」的合成结果：
   //   ① 该行含かな且有 lyrics_jp_font → 用它
   //   ② 否则有 lyrics_font → 用它（主窗也是裸值，不拼回退栈）
-  //   ③ 否则若整首是日语且开着独立字体 → Yu Gothic 栈（主窗由 CSS 类给出）
+  //   ③ 否则若整首是日语且开着独立字体 → 内置日文规则集（主窗由 CSS 类给出）
   //   ④ 都没有 → ''，继承 --ui-font（＝主窗 font-family: inherit 的同一结果）
   function fontForText(text) {
     if (isJpText(text) && config.jpFontFamily) return config.jpFontFamily;
