@@ -41,12 +41,12 @@ Project Carminium は、デザインと使いやすさを最優先にした音�
 ほとんどの形式、というかほぼ全部再生できます。（どうしても再生できないものがあれば、Issue を立ててください）
 
 ## スクリーンショット
-_このスクリーンショットは 2026 年 8 月 22 日に撮影したもので、最新の Release とは少し異なる場合があります。_
-| 探す画面 | 再生中画面 |
+_このスクリーンショットは 2026 年 12 月 13 日に撮影したもので、最新の Release とは少し異なる場合があります。_
+| おすすめ画面 | 再生中画面 |
 |---|---|
-| ![](docs/discover.png) | ![](docs/nowplaying.png) |
+| ![](docs/discover.ja.png) | ![](docs/nowplaying.ja.png) |
 | アーティスト画面 | アルバム画面 |
-| ![](docs/artist.png) | ![](docs/album.png) |
+| ![](docs/artist.ja.png) | ![](docs/album.ja.png) |
 
 ## ライセンス
 

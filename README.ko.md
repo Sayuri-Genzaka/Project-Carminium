@@ -41,12 +41,12 @@ Project Carminium 은 디자인과 사용성을 최우선으로 만든 음악 �
 거의 모든 형식을 재생합니다. 정말 재생이 안 되는 파일이 있다면 Issue 를 올려주세요.
 
 ## 스크린샷
-_이 스크린샷은 2026년 8월 22일에 촬영한 것으로, 최신 Release 와 조금 다를 수 있습니다._
+_이 스크린샷은 2026년 12월 13일에 촬영한 것으로, 최신 Release 와 조금 다를 수 있습니다. 앱 UI 에 한국어가 아직 없어서 영어 UI 로 찍었습니다._
 | 둘러보기 화면 | 재생 중 화면 |
 |---|---|
-| ![](docs/discover.png) | ![](docs/nowplaying.png) |
+| ![](docs/discover.en.png) | ![](docs/nowplaying.en.png) |
 | 아티스트 화면 | 앨범 화면 |
-| ![](docs/artist.png) | ![](docs/album.png) |
+| ![](docs/artist.en.png) | ![](docs/album.en.png) |
 
 ## 라이선스
 

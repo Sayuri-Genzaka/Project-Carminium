@@ -41,12 +41,12 @@ Project Carminium is a music player that puts design and usability first. The lo
 Pretty much everything plays. If you really hit one that doesn't, just open an issue.
 
 ## Screenshots
-_These screenshots were taken on August 22, 2026 and may differ slightly from the latest release._
+_These screenshots were taken on December 13, 2026 and may differ slightly from the latest release._
 | Discover | Now Playing |
 |---|---|
-| ![](docs/discover.png) | ![](docs/nowplaying.png) |
+| ![](docs/discover.en.png) | ![](docs/nowplaying.en.png) |
 | Artists | Albums |
-| ![](docs/artist.png) | ![](docs/album.png) |
+| ![](docs/artist.en.png) | ![](docs/album.en.png) |
 
 ## License
 
