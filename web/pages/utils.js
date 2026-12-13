@@ -185,6 +185,40 @@
     }
   }
 
+  // ── 内置字体规则集 ──────────────────────────────────────────────
+  // 与 electron/settings.js 的默认值、style.css 的 --ui-font 保持一致。
+  // 中文字体：Google 三款负责拉丁，MiSans 三款逐字回退中日韩；
+  // 日文字体：MiSans Japanese 排在 MiSans 之前，日文汉字不会落到中文字形。
+  var FONT_STACK_CN = "'Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans VF', 'MiSans Japanese VF', 'MiSans Korean VF', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable', 'Segoe UI', system-ui, 'Noto Color Emoji Flags', sans-serif";
+  var FONT_STACK_JP = "'Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans Japanese VF', 'MiSans VF', 'MiSans Korean VF', 'Yu Gothic UI', 'Yu Gothic', 'Hiragino Kaku Gothic ProN', 'Meiryo', 'MS PGothic', 'Noto Sans SC', 'Noto Sans', sans-serif";
+  utils.DEFAULT_FONT_STACK = FONT_STACK_CN;
+  utils.DEFAULT_JP_FONT_STACK = FONT_STACK_JP;
+
+  // 把设置解析成实际生效的字体。关闭「自定义字体」时一律用内置规则集，
+  // 打开时才采用用户填写的字体族（空值＝交给 CSS 默认栈）。
+  utils.resolveFontSettings = function (s) {
+    s = s || {};
+    var custom = s.custom_font_enabled !== false;
+    if (!custom) {
+      return {
+        custom: false,
+        uiFont: FONT_STACK_CN,
+        lyricsFont: FONT_STACK_CN,
+        jpFont: FONT_STACK_JP,
+        jpEnabled: true,
+        jpDistinct: true,
+      };
+    }
+    return {
+      custom: true,
+      uiFont: String(s.ui_font || '').trim(),
+      lyricsFont: String(s.lyrics_font || '').trim(),
+      jpFont: String(s.lyrics_jp_font || '').trim(),
+      jpEnabled: s.ui_jp_font !== false,
+      jpDistinct: s.lyrics_jp_use_distinct !== false,
+    };
+  };
+
   // ── 日语字段字体 ──────────────────────────────────────────────
   // 规则与「日语歌词字体」一致：字段里出现假名 → 整个字段换成日文字体。
   // 不能靠「@font-face + 假名 unicode-range」：那样只替换假名字形，日文歌名
@@ -196,7 +230,7 @@
   var JP_KANA_RE = /[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\uFF66-\uFF9D]/;
   var JP_KANA_CLASS = 'jp-ui-kana';
   var JP_KANA_SKIP = '.np-lyrics, .mini-lrc, script, style, textarea';
-  var JP_UI_DEFAULT_STACK = ['Yu Gothic UI', 'Yu Gothic', 'Hiragino Kaku Gothic ProN', 'Meiryo', 'MS PGothic', 'sans-serif'];
+  var JP_UI_DEFAULT_STACK = ['Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans Japanese VF', 'MiSans VF', 'MiSans Korean VF', 'Yu Gothic UI', 'Yu Gothic', 'Hiragino Kaku Gothic ProN', 'Meiryo', 'MS PGothic', 'Noto Sans SC', 'Noto Sans', 'sans-serif'];
   var _jpUiEnabled = false;
   var _jpUiFont = '';
   var _jpKanaObserver = null;
@@ -611,6 +645,8 @@
       { text: 'member_names', textVal: (track.artist_link_members || []).join(' ') },
       { text: 'album',  key: 'album_sort_key',   textVal: track.album,  keyVal: track.album_sort_key },
       { text: 'alias_title', key: 'alias_sort_key', textVal: track.alias_title, keyVal: track.alias_sort_key },
+      { textVal: track.title_alias },
+      { textVal: track.title_alias_custom },
     ];
 
     for (var i = 0; i < fields.length; i++) {
@@ -722,8 +758,11 @@
     const firstArtist = artists[0];
     const album  = track.album  || '';
     const albumArtist = track.album_artist || artist;
+    const titleHtml = (App.titleAlias && App.titleAlias.titleHtml)
+      ? App.titleAlias.titleHtml(track)
+      : _esc(track.title || track.path || App.i18n.t('common.unknownTrack'));
     body.innerHTML = `
-      <p class="track-title">${_esc(track.title || track.path || App.i18n.t('common.unknownTrack'))}</p>
+      <p class="track-title">${titleHtml}</p>
       <p class="track-artist-album">
         <span class="track-link track-artist-link" data-artist="${_esc(firstArtist)}">${_esc(artist)}</span>
         ${album ? '<span class="track-link-sep"> · </span><span class="track-link track-album-link" data-album="' + _esc(album) + '" data-album-artist="' + _esc(albumArtist) + '">' + _esc(album) + '</span>' : ''}
@@ -920,101 +959,295 @@
   };
 
 
+  // 制作信息关键词 → 角色分类。同一角色的繁简/中英/日文写法归为一组，
+  // 展示时用歌词里第一次出现的写法作为组名，避免硬编码多语言文案。
+  var CREDIT_ROLE_DEFS = [
+    { key: 'lyrics', aliases: ['作词', '作詞', '作词人', '作詞人', '填词', '填詞', '词作者', '詞作者', '词', '詞', '歌詞', 'lyrics', 'lyricist', 'songwriter', 'writer', 'words', 'written', 'text'] },
+    { key: 'wordsMusic', aliases: ['词曲', '詞曲', '作词作曲', '作詞作曲', '词曲创作', '詞曲創作', 'words & music', 'music & lyrics', 'lyrics & music', 'words and music'] },
+    { key: 'music', aliases: ['作曲', '作曲人', '曲作者', '曲', 'composer', 'composition', 'music', 'composed', 'melody'] },
+    { key: 'originalSinger', aliases: ['演唱', '原唱', '主唱', '歌手', '领唱', '唱', 'singer', 'lead vocal', 'main vocal', 'vocalist', 'performer', 'performed', 'artist'] },
+    { key: 'arrangement', aliases: ['编曲', '編曲', '编曲人', '编曲制作', '配器', 'arranger', 'arrangement', 'arranged', 'instrumentation'] },
+    { key: 'producer', aliases: ['制作人', '製作人', '制作', '製作', '监制', '監製', '总监制', '出品人', '出品', '制作助理', '助理制作人', '执行制作', '执行制作人', '音乐制作', '音乐总监', '制作团队', '制作公司', 'producer', 'produced', 'co-producer', 'executive producer', 'assistant producer', 'production', 'production company', 'music director', 'presented', 'beat', 'beatmaker'] },
+    { key: 'vocalProducer', aliases: ['配唱制作人', '配唱製作人', 'vocal producer', 'vocal production'] },
+    { key: 'vocals', aliases: ['和声', '和聲', '和音', '和声编写', '和声演唱', '伴唱', '对唱', '對唱', '合唱', '童声', '念白', '朗诵', '歌', '唄', 'vocals', 'vocal', 'background vocals', 'backing vocals', 'harmony', 'chorus', 'choir', 'adlibs', 'コーラス', 'ボーカル'] },
+    { key: 'mixing', aliases: ['混音', '混音师', '混音師', '混音室', '混音工程师', '混音助理', '混缩', '缩混', 'mixing', 'mixer', 'mixed', 'mix', 'mixing engineer', 'mix engineer'] },
+    { key: 'mastering', aliases: ['母带', '母帶', '母带师', '母帶師', '母带工程师', '母带处理', 'mastering', 'mastered', 'master', 'mastering engineer'] },
+    { key: 'recording', aliases: ['录音', '錄音', '录音师', '錄音師', '录音室', '錄音室', '录音棚', '錄音棚', '录音助理', '录音工程师', '録音', 'recording', 'recorded', 'recording engineer', 'audio engineer', 'engineer'] },
+    { key: 'editing', aliases: ['音频编辑', '剪辑', '修音', '调音', '人声编辑', 'editing', 'editor', 'vocal editing', 'pitch correction', 'tuning'] },
+    { key: 'piano', aliases: ['钢琴', '鋼琴', 'piano', 'pf', 'pianist'] },
+    { key: 'keyboard', aliases: ['键盘', '鍵盤', 'keyboard', 'keys', 'キーボード'] },
+    { key: 'guitar', aliases: ['吉他', '木吉他', '电吉他', '電吉他', 'guitar', 'acoustic guitar', 'electric guitar', 'gt', 'guitarist'] },
+    { key: 'bass', aliases: ['贝斯', '貝斯', '低音吉他', 'bass', 'bass guitar', 'ba', 'bassist'] },
+    { key: 'drums', aliases: ['鼓', '架子鼓', 'drums', 'drum', 'drummer'] },
+    { key: 'percussion', aliases: ['打击乐', '打擊樂', 'percussion', 'パーカッション'] },
+    { key: 'strings', aliases: ['弦乐', '弦樂', 'strings', 'ストリングス'] },
+    { key: 'violin', aliases: ['小提琴', 'violin', 'バイオリン'] },
+    { key: 'cello', aliases: ['大提琴', 'cello', 'チェロ'] },
+    { key: 'viola', aliases: ['中提琴', 'viola', 'ヴィオラ'] },
+    { key: 'flute', aliases: ['长笛', '長笛', 'flute', 'フルート'] },
+    { key: 'saxophone', aliases: ['萨克斯', '萨克斯风', 'saxophone', 'sax', 'サックス'] },
+    { key: 'trumpet', aliases: ['小号', '小號', 'trumpet', 'トランペット'] },
+    { key: 'trombone', aliases: ['长号', '長號', 'trombone', 'トロンボーン'] },
+    { key: 'erhu', aliases: ['二胡', 'erhu'] },
+    { key: 'guzheng', aliases: ['古筝', '古箏', 'guzheng'] },
+    { key: 'pipa', aliases: ['琵琶', 'pipa'] },
+    { key: 'dizi', aliases: ['笛子', 'dizi'] },
+    { key: 'xiao', aliases: ['箫', '簫', 'xiao'] },
+    { key: 'synth', aliases: ['合成器', '合成', '音色设计', 'synthesizer', 'synth', 'programming', 'program'] },
+    { key: 'conductor', aliases: ['指挥', '指揮', 'conductor'] },
+    { key: 'planning', aliases: ['策划', '策劃', '企划', '企劃', '统筹', '統籌', '宣传', '宣傳', 'marketing', 'promotion', 'planning', 'planner', 'coordination'] },
+    { key: 'distribution', aliases: ['发行', '發行', '发行公司', '發行公司', '発売', '販売', 'distribution', 'distributed', 'release'] },
+    { key: 'label', aliases: ['唱片公司', '厂牌', '廠牌', '音乐厂牌', 'label', 'record label', 'レーベル'] },
+    { key: 'rights', aliases: ['op', 'ed', 'sp', '版权', '版權', '出版', 'publishing', 'publisher', '著作権'] },
+    { key: 'design', aliases: ['美术', '美術', '设计', '設計', '封面设计', '封面設計', '封面', '视觉', '視覺', '插画', '插畫', '摄影', '攝影', '艺术指导', '藝術指導', 'art direction', 'art director', 'design', 'designer', 'cover art', 'cover design', 'illustration', 'illustrator', 'photography', 'photographer', 'visual', 'デザイン', 'イラスト', '写真', 'アートディレクション'] },
+    { key: 'director', aliases: ['导演', '導演', 'mv导演', 'mv導演', 'director', 'video director', 'mv director', 'ディレクター'] },
+  ];
+
+  var CREDIT_ROLE_LOOKUP = {};
+  var CREDIT_ROLE_ORDER = {};
+  (function () {
+    for (var i = 0; i < CREDIT_ROLE_DEFS.length; i++) {
+      var def = CREDIT_ROLE_DEFS[i];
+      CREDIT_ROLE_ORDER[def.key] = i;
+      for (var a = 0; a < def.aliases.length; a++) {
+        CREDIT_ROLE_LOOKUP[def.aliases[a].toLowerCase()] = def.key;
+      }
+    }
+  })();
+
+  function _creditRoleKey(keyword) {
+    var k = keyword.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (CREDIT_ROLE_LOOKUP[k]) return CREDIT_ROLE_LOOKUP[k];
+    // 组合关键词（制作人 Producer、作词/作曲）按其中的角色归类；
+    // 同时包含作词与作曲时归到「词曲」，其余取第一个已知角色。
+    var parts = k.split(/[\s\/&+·・,，、]+/);
+    var found = [];
+    for (var i = 0; i < parts.length; i++) {
+      var key = parts[i] && CREDIT_ROLE_LOOKUP[parts[i]];
+      if (key && found.indexOf(key) < 0) found.push(key);
+    }
+    if (found.indexOf('lyrics') >= 0 && found.indexOf('music') >= 0) return 'wordsMusic';
+    return found.length > 0 ? found[0] : ('kw:' + k);
+  }
+
+  var _CREDIT_SEP_RE = /[\s\u3000、,，;；\/|\[\]【】]/;
+
+  function _creditSkipSeparators(str, pos) {
+    while (pos < str.length && _CREDIT_SEP_RE.test(str.charAt(pos))) pos++;
+    return pos;
+  }
+
+  // 去掉行首时间戳、逐字时间标签、[s:歌手]/[bg] 标记，得到纯文本，
+  // 否则逐字歌词的标签会把关键词挤出“行首”，导致识别不到。
+  function _stripLyricLineTags(line) {
+    var s = line;
+    for (;;) {
+      var tm = /^\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/.exec(s);
+      if (!tm) break;
+      s = s.substring(tm[0].length);
+    }
+    s = s.replace(/^\s*\[(?:s:[^\]]*|bg)\]\s*/i, '');
+    s = s.replace(/<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>/g, '');
+    return s.trim();
+  }
+
+  // 关键词按首字符建索引，避免每行对上百个关键词做全量扫描
+  function _buildKeywordIndex(words) {
+    var index = {};
+    for (var i = 0; i < words.length; i++) {
+      var w = words[i];
+      var ch = w.toLowerCase().charAt(0);
+      if (!index[ch]) index[ch] = [];
+      index[ch].push({
+        text: w,
+        lower: w.toLowerCase(),
+        latin: /^[\x00-\x7F]+$/.test(w),
+      });
+    }
+    return index;
+  }
+
+  function _matchKeywordPart(str, pos, index) {
+    var bucket = index[str.charAt(pos).toLowerCase()];
+    if (!bucket) return null;
+    for (var i = 0; i < bucket.length; i++) {
+      var kw = bucket[i];
+      if (str.substr(pos, kw.text.length).toLowerCase() !== kw.lower) continue;
+      return kw;
+    }
+    return null;
+  }
+
+  var _CREDIT_CHAIN_SEP_RE = /[\/&+·・,，、]/;
+
+  // 识别由多个关键词拼成的标签：如「制作人 Producer」「作词/作曲」「Lyrics & Music」。
+  // 只有整段拼接后紧跟冒号/破折号才成立，避免把普通正文当成组合标签。
+  function _matchCreditChain(str, pos, index) {
+    var cur = pos;
+    var guard = 0;
+    for (;;) {
+      if (guard++ > 8) return null;
+      var kw = _matchKeywordPart(str, cur, index);
+      if (!kw) return null;
+      var end = cur + kw.text.length;
+      var j = end;
+      while (j < str.length && /[\s\u3000]/.test(str.charAt(j))) j++;
+      var c = str.charAt(j);
+      if (c === '：' || c === ':' || c === '-' || c === '–' || c === '—' || c === ']' || c === '】') {
+        return {
+          keyword: str.substring(pos, j).trim(),
+          valueStart: _creditSkipSeparators(str, j + 1),
+          strong: true,
+        };
+      }
+      if (_CREDIT_CHAIN_SEP_RE.test(c)) {
+        cur = _creditSkipSeparators(str, j + 1);
+        continue;
+      }
+      if (j > end) {
+        cur = _creditSkipSeparators(str, j);
+        continue;
+      }
+      return null;
+    }
+  }
+
+  // 关键词必须处在行首（或分隔符之后）；纯空格分隔仅对中文、日文等非拉丁关键词放行，
+  // 英文要求后接 by，避免把 “Music is my life” 这类歌词误判成制作信息。
+  function _matchCreditKeyword(str, pos, index) {
+    var chain = _matchCreditChain(str, pos, index);
+    if (chain) return chain;
+
+    var kw = _matchKeywordPart(str, pos, index);
+    if (!kw) return null;
+    var after = pos + kw.text.length;
+    var j = after;
+    while (j < str.length && /[\s\u3000]/.test(str.charAt(j))) j++;
+    var hadSpace = j > after;
+    var valueStart = -1;
+    if (hadSpace && kw.latin && /\bby$/i.test(kw.text)) {
+      valueStart = j;
+    } else if (hadSpace && kw.latin) {
+      var byMatch = /^by(?:\s+|$)/i.exec(str.substring(j));
+      if (!byMatch) return null;
+      valueStart = j + byMatch[0].length;
+    } else if (hadSpace && kw.text.length >= 2) {
+      valueStart = j;
+    } else {
+      return null;
+    }
+    return { keyword: kw.text, valueStart: _creditSkipSeparators(str, valueStart), strong: false };
+  }
+
+  function _findCreditKeyword(str, from, keywords) {
+    for (var pos = from; pos < str.length; pos++) {
+      var m = _matchCreditKeyword(str, pos, keywords);
+      if (!m) continue;
+      var boundary = pos === 0 || _CREDIT_SEP_RE.test(str.charAt(pos - 1));
+      // 逐字歌词去掉时间标签后，两组关键词可能直接相连（张三作曲：李四）；
+      // 冒号是最强的制作信息特征，允许无分隔符也切分，其余情况要求分隔符。
+      if (!boundary && !m.strong) continue;
+      return { start: pos, match: m };
+    }
+    return null;
+  }
+
+  function _extractCreditLine(content, keywords) {
+    var pos = _creditSkipSeparators(content, 0);
+    if (pos >= content.length) return null;
+    var pairs = [];
+    while (pos < content.length) {
+      var m = _matchCreditKeyword(content, pos, keywords);
+      if (!m) return null;
+      var next = _findCreditKeyword(content, m.valueStart, keywords);
+      var valueEnd = next ? next.start : content.length;
+      pairs.push({ keyword: m.keyword, value: content.substring(m.valueStart, valueEnd) });
+      if (!next) break;
+      pos = next.start;
+    }
+    return pairs.length > 0 ? pairs : null;
+  }
+
+  function _cleanCreditValue(value) {
+    var v = value
+      .replace(/^[\s\u3000、,，;；\/|]+/, '')
+      .replace(/[\s\u3000、,，;；\/|]+$/, '');
+    v = v.replace(/^[\[【]+/, '').replace(/[\]】]+$/, '').trim();
+    v = v.replace(/^by\s+/i, '').trim();
+    return v;
+  }
+
+  function _pushCredits(groups, keyword, rawValue) {
+    var value = _cleanCreditValue(rawValue);
+    if (!value) return;
+    var roleKey = _creditRoleKey(keyword);
+    var group = null;
+    for (var i = 0; i < groups.length; i++) {
+      if (groups[i].key === roleKey) { group = groups[i]; break; }
+    }
+    if (!group) {
+      group = { key: roleKey, label: keyword, names: [] };
+      groups.push(group);
+    }
+    var names = value.split(/[、,，\/|；;]/);
+    for (var n = 0; n < names.length; n++) {
+      var name = names[n].trim();
+      if (name && group.names.indexOf(name) < 0) group.names.push(name);
+    }
+  }
+
+  var DEFAULT_CREDIT_FILTERS = '作词,作詞,作词人,作詞人,填词,填詞,词作者,詞作者,词,詞,歌詞,词曲,詞曲,作词作曲,作詞作曲,词曲创作,詞曲創作,作曲,作曲人,曲作者,曲,编曲,編曲,编曲人,编曲制作,配器,演唱,原唱,主唱,歌手,领唱,和声,和聲,和音,和声编写,和声演唱,伴唱,对唱,對唱,合唱,童声,念白,朗诵,配唱制作人,配唱製作人,钢琴,鋼琴,键盘,鍵盤,吉他,木吉他,电吉他,電吉他,贝斯,貝斯,低音吉他,鼓,架子鼓,打击乐,打擊樂,弦乐,弦樂,小提琴,大提琴,中提琴,长笛,長笛,萨克斯,萨克斯风,小号,小號,长号,長號,二胡,古筝,古箏,琵琶,笛子,箫,簫,合成器,音色设计,指挥,指揮,制作人,製作人,制作,製作,监制,監製,总监制,出品人,出品,制作助理,助理制作人,执行制作,音乐制作,音乐总监,制作团队,制作公司,混音,混音师,混音師,混音室,混音工程师,混音助理,混缩,缩混,母带,母帶,母带师,母帶師,母带工程师,母带处理,录音,錄音,录音师,錄音師,录音室,錄音室,录音棚,錄音棚,录音助理,录音工程师,音频编辑,剪辑,修音,调音,人声编辑,策划,策劃,企划,企劃,统筹,統籌,宣传,宣傳,发行,發行,发行公司,唱片公司,厂牌,廠牌,版权,版權,出版,OP,SP,ED,美术,美術,设计,設計,封面设计,封面設計,封面,视觉,視覺,插画,插畫,摄影,攝影,艺术指导,藝術指導,导演,導演,MV导演,MV導演,Lyrics,Lyricist,Songwriter,Writer,Words,Written,Text,Music,Composer,Composition,Composed,Melody,Arrangement,Arranger,Arranged,Instrumentation,Singer,Lead Vocal,Main Vocal,Vocalist,Performer,Artist,Vocals,Vocal,Background Vocals,Backing Vocals,Harmony,Chorus,Choir,Adlibs,Producer,Produced,Co-Producer,Executive Producer,Assistant Producer,Vocal Producer,Production,Music Director,Presented,Beat,Beatmaker,Mixing,Mixer,Mixed,Mix,Mixing Engineer,Mix Engineer,Mastering,Mastered,Master,Mastering Engineer,Recording,Recorded,Recording Engineer,Audio Engineer,Engineer,Editing,Editor,Vocal Editing,Pitch Correction,Tuning,Piano,Pianist,Keyboard,Keys,Guitar,Acoustic Guitar,Electric Guitar,Guitarist,Bass,Bass Guitar,Bassist,Drums,Drum,Drummer,Percussion,Strings,Violin,Cello,Viola,Flute,Saxophone,Sax,Trumpet,Trombone,Conductor,Synthesizer,Synth,Programming,Distribution,Distributed,Release,Label,Publishing,Publisher,Design,Designer,Art Direction,Art Director,Cover Art,Cover Design,Illustration,Illustrator,Photography,Photographer,Visual,Director,Video Director,Marketing,Promotion,Planning,Coordination,作詞,作曲,編曲,歌,唄,ボーカル,コーラス,ギター,ベース,ドラム,ピアノ,キーボード,シンセサイザー,ストリングス,バイオリン,チェロ,ヴィオラ,フルート,サックス,トランペット,トロンボーン,パーカッション,ミックス,ミキシング,マスタリング,レコーディング,録音,サウンドプロデュース,プロデュース,プロデューサー,ディレクター,アートディレクション,デザイン,イラスト,写真,発売,販売,レーベル,著作権';
+
   utils.processLyricsCredits = function (lyricsText, filterWordsStr) {
-    var empty = { lyrics: lyricsText || '', credits: '' };
+    var empty = { lyrics: lyricsText || '', creditGroups: [] };
     if (!lyricsText) return empty;
 
-    if (!filterWordsStr) {
-      filterWordsStr = '作词,作曲,编曲,和声,对唱,配唱制作人,钢琴,吉他,鼓,贝斯,制作人,制作,混音,混音师,混音室,母带,录音,录音师,录音室,监制,策划,发行,词曲,填词,谱曲,OP,ED,SP';
-    }
+    if (!filterWordsStr) filterWordsStr = DEFAULT_CREDIT_FILTERS;
 
+    var seenWords = {};
     var words = filterWordsStr
       .split(/[,，]/)
       .map(function (w) { return w.trim(); })
-      .filter(function (w) { return w.length > 0; })
+      .filter(function (w) {
+        if (!w || seenWords[w.toLowerCase()]) return false;
+        seenWords[w.toLowerCase()] = true;
+        return true;
+      })
       .sort(function (a, b) { return b.length - a.length; });
 
     if (words.length === 0) return empty;
 
-    var escaped = words.map(function (w) {
-      return w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    });
-    var creditRegex = new RegExp('^\\s*(' + escaped.join('|') + ')\\s*[：:]', 'g');
+    var keywords = _buildKeywordIndex(words);
 
     var lines = lyricsText.split('\n');
-    var creditNames = [];
-    var normalLines = [];
-    var creditPhase = true;
+    var kept = [];
+    var groups = [];
 
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i];
-      var trimmed = line.trim();
-
-      if (!trimmed) {
-        if (!creditPhase) normalLines.push(line);
-        continue;
-      }
-
-      var timeMatch = trimmed.match(/\[(\d{2}):(\d{2})(?:[\.:](\d{2,3}))?\]/);
-      var textContent = trimmed;
-      if (timeMatch) {
-        textContent = trimmed.substring(timeMatch.index + timeMatch[0].length).trim();
-      }
-
-      var plainContent = textContent.replace(/<\d{2}:\d{2}[\.:]\d{2,3}>/g, '');
-
-      if (!timeMatch && /^\[[a-zA-Z]+:/.test(trimmed)) {
-        if (!creditPhase) normalLines.push(line);
-        continue;
-      }
-
-      if (!plainContent) {
-        if (!creditPhase) normalLines.push(line);
-        continue;
-      }
-
-      creditRegex.lastIndex = 0;
-      var matches = [];
-      var cm;
-      while ((cm = creditRegex.exec(plainContent)) !== null) {
-        matches.push({ index: cm.index, end: cm.index + cm[0].length });
-      }
-
-      if (matches.length > 0 && creditPhase) {
-        for (var j = 0; j < matches.length; j++) {
-          var valStart = matches[j].end;
-          var valEnd = (j + 1 < matches.length) ? matches[j + 1].index : plainContent.length;
-          var value = plainContent.substring(valStart, valEnd).trim();
-          value = value.replace(/[、,，\/\s]+$/, '');
-          if (value) {
-            var nameList = value
-              .split(/[、,，\/]/)
-              .map(function (n) { return n.trim(); })
-              .filter(function (n) { return n.length > 0; });
-            creditNames = creditNames.concat(nameList);
-          }
+      var content = _stripLyricLineTags(line);
+      var pairs = content ? _extractCreditLine(content, keywords) : null;
+      if (pairs && pairs.length) {
+        for (var p = 0; p < pairs.length; p++) {
+          _pushCredits(groups, pairs[p].keyword, pairs[p].value);
         }
         continue;
       }
-
-      creditPhase = false;
-      normalLines.push(line);
+      kept.push(line);
     }
 
-    if (creditNames.length === 0) return empty;
+    groups = groups.filter(function (g) { return g.names.length > 0; });
+    if (groups.length === 0) return empty;
 
-    var seen = {};
-    var uniqueNames = [];
-    for (var k = 0; k < creditNames.length; k++) {
-      if (!seen[creditNames[k]]) {
-        seen[creditNames[k]] = true;
-        uniqueNames.push(creditNames[k]);
-      }
-    }
+    groups.sort(function (a, b) {
+      var oa = Object.prototype.hasOwnProperty.call(CREDIT_ROLE_ORDER, a.key) ? CREDIT_ROLE_ORDER[a.key] : 999;
+      var ob = Object.prototype.hasOwnProperty.call(CREDIT_ROLE_ORDER, b.key) ? CREDIT_ROLE_ORDER[b.key] : 999;
+      return oa - ob;
+    });
 
     return {
-      lyrics: normalLines.join('\n'),
-      credits: 'Written By：' + uniqueNames.join('、'),
+      lyrics: kept.join('\n'),
+      creditGroups: groups,
     };
   };
 
@@ -1087,7 +1320,7 @@
 
       if (times.length > 0) {
         var rawText = line.substring(lastIdx).trim();
-        // 行首标记：[s:歌手名]（对唱）、[bg]（和声）——AMLL TTML 转换产物
+        // 行首标记：[s:歌手名]（对唱）、[bg]（和声）——TTML 歌词转换产物
         var singer = '';
         var isBg = false;
         var tagM;
@@ -1434,172 +1667,355 @@
   };
 
 
-  // ══ 歌词纵向滚动控制器 ══════════════════════════════════════════════
-  // 一个容器同一时刻只允许一条 rAF 写 scrollTop（WeakMap 里存的那条）。
+  // ══ 歌词行演出：错位滚动 + 逐差 + 微缩放 + 弹力 ═══════════════════════
+  // 曲线形状：阻尼弹簧的闭式解，位置和速度都是解析的，不做逐帧积分，与刷新率无关：
+  //     m·x'' + c·x' + k·(x - target) = 0
+  //   · c ≥ 2√(k·m)：p(t) = target - (D + t·(ω₀·D - v₀))·e^(-ω₀·t)，ω₀ = √(k/m)
+  //   · c <  2√(k·m)：p(t) = target - (cos(ω_d·t)·D + sin(ω_d·t)·L)·e^(-c·t/(2m))
+  // 质量、阻尼比、"间隔越短越硬"、"过了焦点行逐差收紧"也都由同一套弹簧推出来；只有快慢改用 M3 的时长档：
+  // 位置和缩放收到 1% 用 medium-1（250ms），间奏/首行用 medium-2（300ms），
+  // 逐差每行 10ms、整体封顶 80ms —— 整场演出在 fast-spatial（350ms）里收完。
   //
-  // 曲线族（三次 Hermite，端点速度 = alpha·D/T 与 0）：
-  //     p(t) = (3-2t)t² + alpha·t(1-t)²
-  //     v(t) = [6t(1-t) + alpha(1-t)(1-3t)]·D/T
-  //   · alpha = 3 → p(t) = 1-(1-t)³，即 easeOutCubic：起手即峰值速度、单调减速、终点速度 0。
-  //   · alpha = 2 → p(t) = 2t-t²，初速为峰值的 2/3，仍是纯减速。
-  //   · alpha ∈ [2,3] 全族都严格单调、无过冲（f' 在 (0,1) 无极值点），所以永远不会回弹。
-  //   冷启动一律 alpha = 3；只有"打断一次正在跑的动画"才降到 [2,3)，用来把初速度接上。
+  // 位置：容器的 scrollTop 直接落到目标（布局、遮罩、视口都不动），每一行各自拿一个纵向
+  //       偏移弹簧，从"旧位置"滚到"新位置"，所以各行是错开起跑的。
+  // 缩放：非当前行 97%、背景人声 75%，当前行 100%（暂停时全部 100%）。
+  // 逐差：同一份延迟同时喂给偏移弹簧、缩放弹簧和透明度/颜色/模糊的 CSS transition。
   //
-  // 时长只看"还要走多远"：T = clamp(Tmin + k·|D|, Tmin, Tmax)。
-  // 不用歌词时间差定速 —— 那会让所有换行共享同一个速度，长跳转被压成暴力甩动。
-  //
-  // 打断：新目标到来时读"当前渲染位置"当起点，t0 接在上一帧的时刻上（不丢一帧位移），
-  // 并根据旧动画此刻的速度决定 alpha / T，使位置与速度都连续。
-  //
-  // 帧循环内零布局读取（只写 scrollTop，走合成器滚动偏移），不触碰任何其它歌词状态。
-  var LYRICS_SCROLL_MIN_MS = 220;      // 冷启动最短时长：短距离不拖沓
-  var LYRICS_SCROLL_MAX_MS = 480;      // 最长时长：超长位移不失控
-  var LYRICS_SCROLL_MS_PER_PX = 0.18;  // 距离系数（ms/dp，此处 dp = CSS px）
-  var LYRICS_SCROLL_CARRY_MIN_MS = 90; // 带惯性接续时允许短于此前的下限（否则必然速度陡降）
+  // 帧循环内只写 transform（合成层），不读布局。
+  var LYRIC_MASS_Y = 0.9;                                   // 纵向弹簧的质量
+  var LYRIC_ZETA_Y = 2.2 / (2 * Math.sqrt(0.9));            // 正常换行：c = 2.2·√k
+  var LYRIC_ZETA_Y_SLOW = 15 / (2 * Math.sqrt(90 * 0.9));   // 间奏 / 首行：k=90、c=15
+  var LYRIC_MASS_SCALE = 2;
+  var LYRIC_ZETA_SCALE = 25 / (2 * Math.sqrt(100 * 2));     // 主行缩放：m=2、c=25、k=100
+  var LYRIC_MASS_SCALE_BG = 1;
+  var LYRIC_ZETA_SCALE_BG = 20 / (2 * Math.sqrt(50));       // 背景人声缩放：m=1、c=20、k=50
+  var LYRIC_SETTLE_Y_MS = 250;          // M3 medium-1
+  var LYRIC_SETTLE_Y_SLOW_MS = 300;     // M3 medium-2
+  var LYRIC_SETTLE_SCALE_MS = 250;      // M3 medium-1
+  var LYRIC_INTERVAL_MIN_MS = 100;      // 行间隔下限：再短也按这个算
+  var LYRIC_INTERVAL_MAX_MS = 800;      // 行间隔上限：再长也按这个算
+  var LYRIC_INTERVAL_EXPONENT = 0.2;    // 开五次方根：尽量保持较大的比例，偏向更快
+  var LYRIC_INTERVAL_SPAN = Math.sqrt(220 / 170) - 1;   // 两端刚度差，换算成时长差
+  var LYRIC_STAGGER_STEP_MS = 10;       // 逐差步长
+  var LYRIC_STAGGER_SHRINK = 1.05;      // 过了焦点行后每步 ÷1.05
+  var LYRIC_STAGGER_MAX_MS = 80;        // 逐差总延迟封顶
+  var LYRIC_SCALE_INACTIVE = 97;
+  var LYRIC_SCALE_BG_INACTIVE = 75;
+  var LYRIC_SPRING_EPS = 0.01;          // 到位判定：位置 / 速度 / 加速度都小于它
+  var LYRIC_MOVING_CLASS = 'np-lyrics-moving';   // 动画期间提升为独立合成层
 
-  var _lyricsScroll = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
+  var LYRIC_SCALE_PARAMS = _lyricSpring(LYRIC_MASS_SCALE, LYRIC_ZETA_SCALE, LYRIC_SETTLE_SCALE_MS);
+  var LYRIC_SCALE_BG_PARAMS = _lyricSpring(LYRIC_MASS_SCALE_BG, LYRIC_ZETA_SCALE_BG, LYRIC_SETTLE_SCALE_MS);
 
-  function _lyricsCurve(t, alpha) {
-    var u = 1 - t, t2 = t * t;
-    return (3 - 2 * t) * t2 + alpha * t * u * u;
+  // 由"质量 + 阻尼比 + 收到 1% 的时间"反推刚度和阻尼
+  function _lyricSpring(mass, zeta, settleMs) {
+    // ζ ≥ 1 走临界形式，包络 (1+ω₀t)·e^(-ω₀t) 收到 1% 要 ω₀t ≈ 6.64；
+    // ζ < 1 包络 e^(-ζω₀t) 收到 1% 要 ζω₀t ≈ 4.6
+    var w0 = (zeta >= 1 ? 6.64 : 4.605 / zeta) / (settleMs / 1000);
+    var stiffness = mass * w0 * w0;
+    return { mass: mass, stiffness: stiffness, damping: 2 * zeta * Math.sqrt(stiffness * mass) };
   }
 
-  // dp/dt（未乘 D/T），用于时刻反查"当前速度"
-  function _lyricsSlope(t, alpha) {
-    var u = 1 - t;
-    return 6 * t * u + alpha * u * (1 - 3 * t);
-  }
-
-  function _lyricsBaseDuration(absDist) {
-    var d = LYRICS_SCROLL_MIN_MS + absDist * LYRICS_SCROLL_MS_PER_PX;
-    return Math.max(LYRICS_SCROLL_MIN_MS, Math.min(LYRICS_SCROLL_MAX_MS, d));
-  }
-
-  // 上一次动画在"上次渲染帧"那一刻的瞬时速度（px/ms，带符号）。曲线是解析的，不存帧历史。
-  function _lyricsLiveVelocity(st) {
-    if (!st || !st.lastT) return 0;
-    var t = (st.lastT - st.t0) / st.dur;
-    if (t >= 1) return 0;
-    if (t <= 0) return st.dist * st.alpha / st.dur;
-    return st.dist * _lyricsSlope(t, st.alpha) / st.dur;
-  }
-
-  // opts.instant === true 时直接定位（Seek / 非连续跳转用），不参与动画。
-  utils.animateLyricsScroll = function (wrapEl, targetTop, opts) {
-    if (!wrapEl) return;
-
-    var now = performance.now();
-    var prev = _lyricsScroll ? _lyricsScroll.get(wrapEl) : null;
-    var carryV = _lyricsLiveVelocity(prev);        // 旧动画上次渲染时的速度
-
-    // 起点＝上一次真正写进 DOM 的位置；t0 也接在那一帧的时刻上，
-    // 这样"上一帧 → 现在"的空档会被算进新动画，不丢位移、不产生步进感。
-    var start = wrapEl.scrollTop;
-    var t0 = now;
-    if (prev && prev.lastT && now - prev.lastT >= 0 && now - prev.lastT <= 40) {
-      t0 = prev.lastT;
+  // 纵向弹簧参数：行间隔越短越硬（跟得紧）；拿不到间隔（间奏 / 首行）用慢速参数
+  function _lyricYParams(intervalMs) {
+    if (typeof intervalMs !== 'number' || !isFinite(intervalMs)) {
+      return _lyricSpring(LYRIC_MASS_Y, LYRIC_ZETA_Y_SLOW, LYRIC_SETTLE_Y_SLOW_MS);
     }
+    var clamped = Math.min(Math.max(intervalMs, LYRIC_INTERVAL_MIN_MS), LYRIC_INTERVAL_MAX_MS);
+    var ratio = Math.pow(1 - (clamped - LYRIC_INTERVAL_MIN_MS) /
+      (LYRIC_INTERVAL_MAX_MS - LYRIC_INTERVAL_MIN_MS), LYRIC_INTERVAL_EXPONENT);
+    return _lyricSpring(LYRIC_MASS_Y, LYRIC_ZETA_Y,
+      LYRIC_SETTLE_Y_MS * (1 + (1 - ratio) * LYRIC_INTERVAL_SPAN));
+  }
 
-    utils.cancelLyricsScroll(wrapEl);              // 旧动画交出写入权
+  function _lyricReducedMotion() {
+    return !!(window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
 
-    var dist = targetTop - start;
-    var absDist = Math.abs(dist);
-    var reduced = window.matchMedia &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // t 为秒；返回从 from 以 velocity 初速收敛到 to 的位置函数
+  function _lyricsSolveSpring(from, velocity, to, stiffness, damping, mass) {
+    var delta = to - from;
+    if (damping / (2 * Math.sqrt(stiffness * mass)) >= 1) {
+      var w = -Math.sqrt(stiffness / mass);
+      var leftover = -w * delta - velocity;
+      return function (t) { return to - (delta + t * leftover) * Math.exp(t * w); };
+    }
+    var dampingFrequency = Math.sqrt(4 * mass * stiffness - damping * damping);
+    var dampedLeftover = (damping * delta - 2 * mass * velocity) / dampingFrequency;
+    var dfm = 0.5 * dampingFrequency / mass;
+    var dm = -0.5 * damping / mass;
+    return function (t) {
+      return to - (Math.cos(t * dfm) * delta + Math.sin(t * dfm) * dampedLeftover) * Math.exp(t * dm);
+    };
+  }
 
-    if (absDist < 2 || reduced || (opts && opts.instant)) {
+  // 中心差分求导（h = 1ms），用来反查速度 / 加速度
+  function _lyricsDerivative(f) {
+    var h = 0.001;
+    return function (t) { return (f(t + h) - f(t - h)) / (2 * h); };
+  }
+
+  // 一个弹簧通道：pos / vel 是此刻的状态，solve 是解析曲线，pending 是排队中的目标
+  function _lyricChannel(params, pos) {
+    return { params: params, pos: pos, vel: 0, target: pos, t0: 0,
+             solve: null, getV: null, getA: null, pending: null, pendingAt: 0 };
+  }
+
+  // 每个元素两条通道：y = 纵向错位偏移（px，目标恒为 0），s = 缩放（百分比）
+  function _lyricState(el) {
+    var st = el._lyricSpring;
+    if (!st) {
+      st = el._lyricSpring = { el: el, y: _lyricChannel(null, 0), s: _lyricChannel(null, 100), written: '' };
+    }
+    return st;
+  }
+
+  // 从此刻的位置和速度重新解一条曲线
+  function _lyricResolve(ch, target, now) {
+    if (ch.solve) {
+      var t = Math.max(0, (now - ch.t0) / 1000);
+      ch.pos = ch.solve(t);
+      ch.vel = ch.getV(t);
+    }
+    ch.target = target;
+    ch.t0 = now;
+    ch.solve = _lyricsSolveSpring(ch.pos, ch.vel, target,
+      ch.params.stiffness, ch.params.damping, ch.params.mass);
+    ch.getV = _lyricsDerivative(ch.solve);
+    ch.getA = _lyricsDerivative(ch.getV);
+  }
+
+  function _lyricSnap(ch, target) {
+    ch.pending = null;
+    ch.pos = target;
+    ch.vel = 0;
+    ch.target = target;
+    ch.solve = null;
+    ch.getV = null;
+    ch.getA = null;
+  }
+
+  function _lyricActive(ch) { return !!ch.solve || ch.pending !== null; }
+
+  // 换目标：delayMs > 0 时先排队（正在跑的曲线不打断，到点再重新解）
+  function _lyricAim(ch, target, delayMs, now, snap) {
+    if (snap) { _lyricSnap(ch, target); return; }
+    if (!_lyricActive(ch) && Math.abs(ch.target - target) < 0.001) return;   // 已经在终态
+    if (delayMs > 0) {
+      ch.pending = target;
+      ch.pendingAt = now + delayMs;
+    } else {
+      ch.pending = null;
+      _lyricResolve(ch, target, now);
+    }
+  }
+
+  // 纵向偏移被新的一次滚动顶开：立刻补偿 delta（行的视觉位置不跳），再按延迟朝 0 收敛
+  function _lyricBump(ch, delta, delayMs, now) {
+    if (ch.solve) {
+      var t = Math.max(0, (now - ch.t0) / 1000);
+      ch.pos = ch.solve(t);
+      ch.vel = ch.getV(t);
+      ch.solve = null;
+      ch.getV = null;
+      ch.getA = null;
+    }
+    ch.pos += delta;
+    if (delayMs > 0) {
+      ch.vel = 0;                    // 等待期间原地不动
+      ch.pending = 0;
+      ch.pendingAt = now + delayMs;
+    } else {
+      ch.pending = null;
+      _lyricResolve(ch, 0, now);     // 立刻收敛，带着当前速度
+    }
+  }
+
+  // 推进一帧；返回这个通道是否还需要下一帧
+  function _lyricAdvance(ch, nowFrame) {
+    if (ch.pending !== null && nowFrame >= ch.pendingAt) {
+      var target = ch.pending;
+      ch.pending = null;
+      _lyricResolve(ch, target, nowFrame);
+    }
+    if (!ch.solve) return ch.pending !== null;
+    var t = Math.max(0, (nowFrame - ch.t0) / 1000);
+    ch.pos = ch.solve(t);
+    ch.vel = ch.getV(t);
+    if (Math.abs(ch.target - ch.pos) < LYRIC_SPRING_EPS &&
+        Math.abs(ch.vel) < LYRIC_SPRING_EPS &&
+        Math.abs(ch.getA(t)) < LYRIC_SPRING_EPS) {
+      _lyricSnap(ch, ch.target);     // 终态显式落点
+      return ch.pending !== null;
+    }
+    return true;
+  }
+
+  // 两条通道合成一个 transform；都回到原状就清掉，行上不留常驻 transform
+  function _lyricWrite(st) {
+    var y = st.y.pos;
+    var s = st.s.pos / 100;
+    var str = (Math.abs(y) < 0.005 && Math.abs(s - 1) < 0.00005)
+      ? ''
+      : 'translateY(' + y.toFixed(2) + 'px) scale(' + s.toFixed(4) + ')';
+    if (str === st.written) return;
+    st.written = str;
+    st.el.style.transform = str;
+  }
+
+  var _lyricQueue = [];              // 正在跑或正在等延迟的元素
+  var _lyricRaf = 0;
+
+  function _lyricEnqueue(st) {
+    if (_lyricQueue.indexOf(st) < 0) {
+      _lyricQueue.push(st);
+      st.el.classList.add(LYRIC_MOVING_CLASS);
+    }
+    if (!_lyricRaf) _lyricRaf = requestAnimationFrame(_lyricTick);
+  }
+
+  function _lyricTick(nowFrame) {
+    _lyricRaf = 0;
+    var queue = _lyricQueue;
+    for (var i = queue.length - 1; i >= 0; i--) {
+      var st = queue[i];
+      if (!st.el.isConnected) { queue.splice(i, 1); continue; }   // 元素已随歌词重建被丢掉
+      var a = _lyricAdvance(st.y, nowFrame);
+      var b = _lyricAdvance(st.s, nowFrame);
+      _lyricWrite(st);
+      if (!a && !b) {
+        queue.splice(i, 1);
+        st.el.classList.remove(LYRIC_MOVING_CLASS);
+      }
+    }
+    if (queue.length) _lyricRaf = requestAnimationFrame(_lyricTick);
+  }
+
+  // 逐差：延迟从视口顶部那一行起逐行累加，过了焦点行后步长逐步收紧；整体封顶。
+  // 一遍读布局，返回每个元素的延迟（ms）和"是否需要动画"：
+  // 滚动前后只要有一刻在视口里就算 —— 否则滚进来的那一行会直接出现在终态。
+  function _lyricStagger(els, wrapEl, focusIdx, fromScrollTop, toScrollTop) {
+    var viewH = wrapEl ? wrapEl.clientHeight : Infinity;
+    var delays = [];
+    var near = [];
+    var delay = 0;
+    var step = LYRIC_STAGGER_STEP_MS;
+    for (var i = 0; i < els.length; i++) {
+      var top = els[i].offsetTop;
+      var bottom = top + els[i].offsetHeight;
+      delays.push(Math.min(delay, LYRIC_STAGGER_MAX_MS));
+      near.push((bottom - fromScrollTop > 0 && top - fromScrollTop < viewH) ||
+                (bottom - toScrollTop > 0 && top - toScrollTop < viewH));
+      if (bottom - toScrollTop >= 0) {
+        delay += step;
+        if (i >= focusIdx) step /= LYRIC_STAGGER_SHRINK;
+      }
+    }
+    return { delays: delays, near: near };
+  }
+
+  // 逐差 + 微缩放 + 弹力。els：歌词容器里按顺序排好的子元素（行、间奏、静态行）。
+  // opts.wrap：滚动容器；opts.focusEl：焦点元素；opts.playing === false：暂停，全 100%。
+  utils.cascadeLyricLines = function (els, focusEl, opts) {
+    if (!els || !els.length) return;
+    var playing = !(opts && opts.playing === false);
+    var reduced = _lyricReducedMotion();
+    var focusIdx = focusEl ? Array.prototype.indexOf.call(els, focusEl) : -1;
+    var wrap = opts && opts.wrap;
+    var scrollTop = wrap ? wrap.scrollTop : 0;
+    var stg = _lyricStagger(els, wrap, focusIdx, scrollTop, scrollTop);
+    var now = performance.now();
+
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      var d = reduced ? 0 : Math.round(stg.delays[i]);
+      if (el._cascDelay !== d) { el._cascDelay = d; el.style.transitionDelay = d + 'ms'; }
+      if (!el.classList.contains('np-lyrics-line') ||
+          el.classList.contains('np-lyrics-static')) continue;
+
+      var isActive = el.classList.contains('active');
+      var isBgLine = el.classList.contains('np-lyrics-bg-line');
+      var snap = reduced || !stg.near[i];
+      var st = _lyricState(el);
+      st.s.params = isBgLine ? LYRIC_SCALE_BG_PARAMS : LYRIC_SCALE_PARAMS;
+      _lyricAim(st.s, (isActive || !playing) ? 100
+        : (isBgLine ? LYRIC_SCALE_BG_INACTIVE : LYRIC_SCALE_INACTIVE), d, now, snap);
+      _lyricWrite(st);
+      if (_lyricActive(st.y) || _lyricActive(st.s)) _lyricEnqueue(st);
+
+      var bgEls = el._bgScaleEls || (el._bgScaleEls = el.querySelectorAll('.np-lyrics-bg'));
+      for (var b = 0; b < bgEls.length; b++) {
+        var bst = _lyricState(bgEls[b]);
+        bst.s.params = LYRIC_SCALE_BG_PARAMS;
+        _lyricAim(bst.s, (isActive || !playing) ? 100 : LYRIC_SCALE_BG_INACTIVE, d, now, snap);
+        _lyricWrite(bst);
+        if (_lyricActive(bst.y) || _lyricActive(bst.s)) _lyricEnqueue(bst);
+      }
+    }
+  };
+
+  // 错位滚动：容器直接落到 targetTop，每一行各自用弹簧从旧位置滚到新位置。
+  // opts.focusEl：焦点元素；opts.intervalMs：这一行与上一行的时间差（决定弹簧软硬）；
+  // opts.instant：直接落点（Seek / 超过一屏的跳转）。
+  utils.staggerLyricScroll = function (els, wrapEl, targetTop, opts) {
+    if (!wrapEl) return;
+    var from = wrapEl.scrollTop;
+    if ((opts && opts.instant) || Math.abs(targetTop - from) < 2 || _lyricReducedMotion()) {
       wrapEl.scrollTop = targetTop;
+      for (var k = 0; k < els.length; k++) {
+        var kst = _lyricState(els[k]);
+        _lyricSnap(kst.y, 0);
+        _lyricWrite(kst);
+      }
       return;
     }
 
-    var dur = _lyricsBaseDuration(absDist);
-    var alpha = 3;
+    wrapEl.scrollTop = targetTop;                   // 容器先落位，布局、遮罩、视口都不再动
+    var to = wrapEl.scrollTop;                      // 浏览器可能按可滚动范围钳制，按实际落点算
+    var delta = to - from;
+    var focusIdx = opts && opts.focusEl ? Array.prototype.indexOf.call(els, opts.focusEl) : -1;
+    var stg = _lyricStagger(els, wrapEl, focusIdx, from, to);
+    var params = _lyricYParams(opts && opts.intervalMs);
+    var now = performance.now();
 
-    // 同向惯性接续：让新曲线的初速度等于旧动画此刻的速度。
-    //   raw = T·v / D 就是"若保持 T 不变时的归一化初速"。
-    //   raw ≥ 3：来速太高 → 缩短 T 把初速压到峰值（alpha 仍为 3，形状最像 easeOutCubic）。
-    //   2 ≤ raw < 3：直接用 alpha = raw，速度完全接上。
-    //   raw < 2：来速太低 → alpha 取 2，只接一部分（再低就必须拉长时长，会变成拖沓/追不上新目标）。
-    if (carryV * dist > 0 && Math.abs(carryV) > 0.001) {
-      var raw = dur * Math.abs(carryV) / absDist;
-      if (raw >= 3) {
-        var matchDur = 3 * absDist / Math.abs(carryV);
-        dur = Math.max(LYRICS_SCROLL_CARRY_MIN_MS, matchDur);
-      } else {
-        alpha = Math.max(2, raw);
-      }
-    }
-
-    var st = { t0: t0, dur: dur, start: start, dist: dist, target: targetTop,
-               alpha: alpha, raf: 0, lastT: 0 };
-
-    var frame = function (nowFrame) {
-      var t = (nowFrame - st.t0) / st.dur;   // 真实时间驱动，与刷新率无关
-      st.lastT = nowFrame;
-      if (t >= 1) {
-        // 终态显式落点：取整/掉帧误差都被这一步吃掉，结束后不需要任何二次校正。
-        wrapEl.scrollTop = st.target;
-        if (_lyricsScroll) _lyricsScroll.delete(wrapEl);
-        return;
-      }
-      if (t < 0) t = 0;                      // rAF 时间戳可能早于调度时刻
-      wrapEl.scrollTop = st.start + st.dist * _lyricsCurve(t, st.alpha);
-      st.raf = requestAnimationFrame(frame);
-    };
-    st.raf = requestAnimationFrame(frame);
-    if (_lyricsScroll) _lyricsScroll.set(wrapEl, st);
-  };
-
-  utils.cancelLyricsScroll = function (wrapEl) {
-    if (!wrapEl || !_lyricsScroll) return;
-    var st = _lyricsScroll.get(wrapEl);
-    if (!st) return;
-    if (st.raf) cancelAnimationFrame(st.raf);
-    _lyricsScroll.delete(wrapEl);
-  };
-
-  // 探针/自检用：读出当前动画的曲线参数（不在动画里时返回 null）
-  utils.lyricsScrollState = function (wrapEl) {
-    var st = _lyricsScroll && wrapEl ? _lyricsScroll.get(wrapEl) : null;
-    if (!st) return null;
-    return { t0: st.t0, dur: st.dur, alpha: st.alpha, start: st.start,
-             dist: st.dist, target: st.target, lastT: st.lastT };
-  };
-
-  // 逐行「上浮 5px」改用 WAAPI 直接驱动 transform：
-  // 旧写法是 class 摘除 → void offsetWidth 强制回流 → 重新加 class 重启 CSS 关键帧，
-  // 每个转句要逼出 7 次同步布局；WAAPI 只在合成层上跑 transform，不参与布局。
-  // fill 用 backwards（延迟期保持首帧）而不是 both —— 终帧不再残留 translateY(0)，
-  // 行元素才不会长期变成 fixed 后代的包含块。
-  var LIFT_FRAMES = [{ transform: 'translateY(5px)' }, { transform: 'translateY(0)' }];
-  var LIFT_EASING = 'cubic-bezier(0.2, 0, 0, 1)';
-
-  utils.cascadeLyricLines = function (lines, activeIdx, prevIdx) {
-    if (!lines || !lines.length) return;
-    var canAnimate = typeof Element !== 'undefined' &&
-      typeof Element.prototype.animate === 'function';
-    for (var i = 0; i < lines.length; i++) {
-      var line = lines[i];
-      if (line.classList.contains('np-lyrics-static')) continue;
-      var d = Math.abs(i - activeIdx);
-      var delay = Math.min(d * 18, 90);
-      if (line._cascDelay !== delay) {
-        line._cascDelay = delay;
-        line.style.transitionDelay = delay + 'ms';
-      }
-      if (d > 3) {
-        if (line._liftAnim) { line._liftAnim.cancel(); line._liftAnim = null; }
+    for (var i = 0; i < els.length; i++) {
+      var st = _lyricState(els[i]);
+      st.y.params = params;
+      if (!stg.near[i]) {
+        _lyricSnap(st.y, 0);
+        _lyricWrite(st);
         continue;
       }
-      if (!canAnimate) continue;
-      if (line._liftAnim) line._liftAnim.cancel();
-      line._liftAnim = line.animate(LIFT_FRAMES, {
-        duration: 180,
-        delay: delay,
-        easing: LIFT_EASING,
-        fill: 'backwards'
-      });
+      _lyricBump(st.y, delta, Math.round(stg.delays[i]), now);
+      _lyricWrite(st);                              // 立刻补偿：行的视觉位置不跳
+      _lyricEnqueue(st);
     }
+  };
+
+  // 按下准备点击时：把各行的纵向偏移冻结在当前位置，否则待点击的那一行会滑走。
+  // 容器 scrollTop 不会被动画改写，所以滚轮 / 触摸滚动不用管，弹簧自己会收敛完。
+  utils.freezeLyricLines = function (els) {
+    if (!els) return;
+    var now = performance.now();
+    for (var i = 0; i < els.length; i++) {
+      var st = _lyricState(els[i]);
+      var ch = st.y;
+      if (!ch.solve && ch.pending === null) continue;
+      if (ch.solve) ch.pos = ch.solve(Math.max(0, (now - ch.t0) / 1000));
+      ch.vel = 0;
+      ch.pending = null;
+      ch.solve = null;
+      ch.getV = null;
+      ch.getA = null;
+      _lyricWrite(st);
+    }
+  };
+
+  // 歌词重建：丢掉所有还在跑的弹簧
+  utils.resetLyricLines = function () {
+    _lyricQueue.length = 0;
+    if (_lyricRaf) { cancelAnimationFrame(_lyricRaf); _lyricRaf = 0; }
   };
 
   utils.toast = function (msg) {

@@ -20,6 +20,12 @@
   let _flatList = [];
   const ROW_HEIGHT = 64;
 
+  // 离开页面时释放虚拟列表与行节点，避免离屏艺术家行常驻。
+  page.releaseMemory = function () {
+    if (_vl) { _vl.destroy(); _vl = null; }
+    _flatList = [];
+  };
+
   const _avatarProbeCache = new Map();
 
   /**
@@ -1944,7 +1950,7 @@
 
       var coverHtml = '';
       if (album.cover_track_id) {
-        coverHtml = '<img src="' + window.coverUrl(album.cover_track_id, 512) + '" alt="" loading="lazy">';
+        coverHtml = '<img src="' + window.coverUrl(album.cover_track_id, 256) + '" alt="" loading="lazy">';
       } else {
         var bg = App.utils.hashColor(album.name);
         coverHtml =

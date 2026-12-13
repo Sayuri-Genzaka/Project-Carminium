@@ -119,6 +119,24 @@
     else el.textContent = text == null ? '' : text;
   }
 
+  // 标题 + 中文译名标注（译名功能关闭或非简体中文时就是纯标题）
+  function _titleText(track) {
+    var base = (track && track.title) || App.i18n.t('common.unknownTrack');
+    if (App.titleAlias && App.titleAlias.isActive()) {
+      var alias = App.titleAlias.aliasOf(track);
+      if (alias) return base + '（' + alias + '）';
+    }
+    return base;
+  }
+
+  np.refreshTitle = function () {
+    var track = App.state.currentTrack;
+    if (!track) return;
+    _setTitle(els.title, _titleText(track));
+    _setTitle(els.miniTitle, _titleText(track));
+    if (els.miniInfo) _setTitle(els.miniInfoTitle, _titleText(track));
+  };
+
   const NP_SECONDARY_MAX = 5;
   const NP_SECONDARY_DEFAULT = ['shuffle', 'repeat', 'like', 'audio_mode'];
 
@@ -205,6 +223,10 @@ let lastGroupIdx = -1;
 let _lyricsTrackId = null;
 let _lastKnownPositionMs = 0;
 let _lyricLineEls = null;
+// 歌词容器里按顺序排好的子元素（行、间奏、静态行），错位滚动和逐差都按这个顺序算
+let _lyricScrollEls = null;
+// 上一次行演出（逐差/缩放）是在播还是暂停，用来判断状态事件要不要重算
+let _lyricsCascadePlaying = false;
   let lyricsRaf = null;
 
   const INTERLUDE_MIN_GAP = 4000;
@@ -511,6 +533,12 @@ let _lyricLineEls = null;
       return;
     }
 
+    // 窗口被隐藏时不做包络与频谱计算，回到前台再继续
+    if (document.hidden) {
+      _beatRafId = requestAnimationFrame(_beatLoopTick);
+      return;
+    }
+
     if (pane.classList.contains('video-active') && !_eggActive) {
       _beatRafId = requestAnimationFrame(_beatLoopTick);
       return;
@@ -624,10 +652,14 @@ let _lyricLineEls = null;
     App.utils.call('get_settings').then(function (res) {
       try {
         const s = JSON.parse(res);
+        // 「自定义字体」总开关关闭时，歌词字体也回到内置规则集。
+        const rf = App.utils.resolveFontSettings
+          ? App.utils.resolveFontSettings(s)
+          : { lyricsFont: s.lyrics_font || '', jpFont: s.lyrics_jp_font || '', jpDistinct: s.lyrics_jp_use_distinct !== false };
         lyricFontSettings = {
-          lyrics_font: s.lyrics_font || "",
-          lyrics_jp_font: s.lyrics_jp_font || "",
-          lyrics_jp_use_distinct: s.lyrics_jp_use_distinct !== false,
+          lyrics_font: rf.lyricsFont || "",
+          lyrics_jp_font: rf.jpFont || "",
+          lyrics_jp_use_distinct: rf.jpDistinct !== false,
         };
         np.refreshProgressiveBlur(!!s.lyrics_progressive_blur);
         lyricsCentered = !!s.lyrics_center;
@@ -673,9 +705,9 @@ let _lyricLineEls = null;
     _bgBlurSourceCache.clear();
   }
 
-  // ── 背景流体的运行时状态与循环（参考 AMLL 的 bg-render 思路）────────────
-  // AMLL 用 WebGL：调色板 + mesh 控制点位移 + 音量推拉 + 周边暗角。这里等价地用
-  // 一块 canvas 每帧重绘几个色团，好处是色团真的在游动，而不是整张静态图平移/旋转。
+  // ── 背景流体的运行时状态与循环 ───────────────────────────────────────
+  // 调色板 + 控制点位移 + 音量推拉 + 周边暗角，用一块 canvas 每帧重绘几个色团，
+  // 好处是色团真的在游动，而不是整张静态图平移/旋转。
   // 画布按显示尺寸的约三分之一分辨率分配（上限 720）：原先固定 120×72 放大到全屏后
   // 色团边界被抹成一片雾，看起来像蒙了一层模糊；现在边界和层次都能看清，软件渲染时
   // 每帧的填充量也还在可接受范围。
@@ -701,6 +733,11 @@ let _lyricLineEls = null;
       _fluidRafId = 0;
       var pane = document.getElementById('now-playing-pane');
       if (!pane || !pane.classList.contains('fullscreen')) return;
+      // 隐藏窗口不绘制：rAF 本身会被节流，这里再挡掉一次绘制与尺寸读取
+      if (document.hidden) {
+        _fluidRafId = requestAnimationFrame(loop);
+        return;
+      }
       // 视频背景期间不画流体（画了也被 CSS 隐藏，白烧 CPU；视频解码本来就吃资源）
       // 亚克力模式同理：整组背景层已 display:none
       if (!_fluidHostEl || !_fluidHostEl.isConnected) _fluidHostEl = pane.querySelector('.np-bg');
@@ -1023,8 +1060,8 @@ let _lyricLineEls = null;
     if (_fluidCtx) _fluidCtx.clearRect(0, 0, _fluidCanvasEl.width, _fluidCanvasEl.height);
   }
 
-  // energy: 0..1（低频相对强度，dB 域）。AMLL 用 u_volume 缩放整体 UV，
-  // 这里让色团在鼓点上同时"变大 + 变亮"：只涨半径的话软渐变边缘肉眼不可辨，
+  // energy: 0..1（低频相对强度，dB 域）。让色团在鼓点上同时"变大 + 变亮"：
+  // 只涨半径的话软渐变边缘肉眼不可辨，
   // 两者都画在同一张 canvas 里，不新增任何图层或样式失效。
   function _drawFluid(t, energy) {
     if (!_fluidCtx || !_fluidBlobs.length) return;
@@ -1073,7 +1110,7 @@ let _lyricLineEls = null;
     }
     ctx.globalAlpha = 1;
 
-    // 周边压暗（AMLL mesh.frag 里的 vignette），让颜色往中心聚
+    // 周边压暗（vignette），让颜色往中心聚
     ctx.globalCompositeOperation = 'multiply';
     var vg = ctx.createRadialGradient(w * 0.5, h * 0.45, 0, w * 0.5, h * 0.45, Math.max(w, h) * 0.72);
     vg.addColorStop(0, 'rgb(255,255,255)');
@@ -1257,6 +1294,9 @@ let _lyricLineEls = null;
   np.setPlaybackRate = function (rate) { return _applyPlaybackRate(rate); };
   // 全窗口律动循环算出的鼓点包络（0..1，已按输出延迟对齐），Logo 彩蛋直接消费
   np.getBeatPulse = function () { return _beatPulse; };
+  // 鼓点检测包络（0..1，鼓点在渲染时刻的读数，未按输出延迟推迟）：
+  // 排声音要用它——现在排的音会和鼓点走同一段输出延迟
+  np.getBeatPulseRaw = function () { return _beatPulseRaw; };
   np.isLiked = function () { return !!_isLiked; };
 
   function _initCoverRateControl() {
@@ -1318,7 +1358,11 @@ let _lyricLineEls = null;
       }
     });
 
-    els.btnPrev.addEventListener('click', () => App.backend.prev_track());
+    els.btnPrev.addEventListener('click', () => {
+      // 漫游里这颗键是「不喜欢」
+      if (App.roam && App.roam.isActive()) App.roam.askDislike();
+      else App.backend.prev_track();
+    });
     els.btnNext.addEventListener('click', () => App.backend.next_track());
 
     _bindSecondaryControls();
@@ -1490,10 +1534,6 @@ let _lyricLineEls = null;
       els.lyricsWrap.addEventListener('mousedown', _onLyricsPress);
       els.lyricsWrap.addEventListener('touchstart', _onLyricsPress, { passive: true });
       els.lyricsWrap.addEventListener('click', _onLyricsClick);
-      // 用户自己想滚动（滚轮 / 触摸拖动）时立刻停掉自动滚动，否则 raf 每帧覆写
-      // scrollTop，手感和位置都会被抢回去。
-      els.lyricsWrap.addEventListener('wheel', _cancelLyricsScrollAnim, { passive: true });
-      els.lyricsWrap.addEventListener('touchmove', _cancelLyricsScrollAnim, { passive: true });
     }
     if (els.lyricsSettingsBtn) {
       els.lyricsSettingsBtn.addEventListener('click', function () {
@@ -1779,7 +1819,7 @@ let _lyricLineEls = null;
     if (!isSameTrack && els.miniProgressThumb) els.miniProgressThumb.style.left = '0%';
     if (!isSameTrack && els.miniProgressBar) els.miniProgressBar.style.setProperty('--progress-val', '0%');
 
-    _setTitle(els.title, track.title || App.i18n.t('common.unknownTrack'));
+    _setTitle(els.title, _titleText(track));
     els.artist.textContent = track.artist || App.i18n.t('common.unknownArtist');
     els.album.textContent = track.album || '';
     
@@ -1826,7 +1866,7 @@ let _lyricLineEls = null;
       els.miniCoverImg.style.display = 'none';
       els.miniCoverIcon.style.display = '';
     } else {
-      _setTitle(els.miniTitle, track.title || App.i18n.t('common.unknownTrack'));
+      _setTitle(els.miniTitle, _titleText(track));
       els.miniArtist.textContent = track.artist || App.i18n.t('common.unknownArtist');
       if (track.has_cover) {
         if (!isSameTrack || els.miniCoverImg.style.display === 'none') {
@@ -1853,7 +1893,7 @@ let _lyricLineEls = null;
       }
     } else {
       if (els.miniInfo) {
-        _setTitle(els.miniInfoTitle, track.title || App.i18n.t('common.unknownTrack'));
+        _setTitle(els.miniInfoTitle, _titleText(track));
         els.miniInfoArtist.textContent = track.artist || App.i18n.t('common.unknownArtist');
         if (track.has_cover) {
           if (!isSameTrack || els.miniInfoCoverImg.style.display === 'none') {
@@ -1935,11 +1975,19 @@ let _lyricLineEls = null;
     return _lyricLineEls;
   }
 
+  function _getLyricScrollEls() {
+    if (!_lyricScrollEls) {
+      _lyricScrollEls = els.lyrics ? Array.prototype.slice.call(els.lyrics.children) : [];
+    }
+    return _lyricScrollEls;
+  }
+
   function _renderLyrics(track) {
     lyricsData = [];
     lastLyricsIdx = -1;
     lastGroupIdx = -1;
     _lyricLineEls = null;
+    _lyricScrollEls = null;
     _miniLrcClear();
     lyricsTimeOffset = 0;
     _lyricsTrackId = track ? track.id : null;
@@ -1960,7 +2008,7 @@ let _lyricLineEls = null;
 
     if (!els.lyrics) return;
     els.lyrics.innerHTML = '';
-    App.utils.cancelLyricsScroll(els.lyricsWrap);
+    App.utils.resetLyricLines();
     els.lyricsWrap.scrollTop = 0;
 
     if (!track || !track.lyrics) {
@@ -1998,7 +2046,7 @@ let _lyricLineEls = null;
 
     var result = App.utils.processLyricsCredits(track.lyrics, lyricsCreditFilters);
     var processedLyrics = result.lyrics;
-    var creditsText = result.credits;
+    var creditGroups = result.creditGroups;
 
     if (App.utils.isLRC(track.lyrics)) {
       lyricsData = App.utils.parseLRC(processedLyrics);
@@ -2142,8 +2190,8 @@ let _lyricLineEls = null;
       els.lyrics.appendChild(frag);
       _applyLyricsLayout();
 
-      if (creditsText) {
-        els.lyrics.appendChild(_buildCreditsElement(creditsText));
+      if (creditGroups.length) {
+        els.lyrics.appendChild(_buildCreditsElement(creditGroups));
       }
     } else {
       var staticLines = App.utils.parseStaticLyrics(processedLyrics);
@@ -2167,8 +2215,8 @@ let _lyricLineEls = null;
       }
       els.lyrics.appendChild(frag);
 
-      if (creditsText) {
-        els.lyrics.appendChild(_buildCreditsElement(creditsText));
+      if (creditGroups.length) {
+        els.lyrics.appendChild(_buildCreditsElement(creditGroups));
       }
     }
 
@@ -2184,10 +2232,26 @@ let _lyricLineEls = null;
     }
   }
 
-  function _buildCreditsElement(text) {
+  function _buildCreditsElement(groups) {
     var el = document.createElement('div');
     el.className = 'np-lyrics-credits';
-    el.textContent = text;
+    for (var i = 0; i < groups.length; i++) {
+      var group = groups[i];
+      var row = document.createElement('div');
+      row.className = 'np-credit-row';
+
+      var role = document.createElement('span');
+      role.className = 'np-credit-role';
+      role.textContent = group.label + (/[\u3400-\u9fff\u3040-\u30ff]/.test(group.label) ? '：' : ': ');
+
+      var names = document.createElement('span');
+      names.className = 'np-credit-names';
+      names.textContent = group.names.join('、');
+
+      row.appendChild(role);
+      row.appendChild(names);
+      el.appendChild(row);
+    }
     return el;
   }
 
@@ -3350,12 +3414,16 @@ let _lyricLineEls = null;
 
     var focusIdx = Math.max(0, Math.min(il.lineIdx + 1, lines.length - 1));
     _applyProgressiveBlurToLines(focusIdx);
-    App.utils.cascadeLyricLines(lines, focusIdx, lastLyricsIdx);
+    _cascadeLyricLines(il.el);
 
     var pane = document.getElementById('now-playing-pane');
     var factor = (pane && pane.classList.contains('fullscreen')) ? 0.23 : 0.22;
     var target = il.el.offsetTop - els.lyricsWrap.clientHeight * factor + il.el.clientHeight / 2;
-    App.utils.animateLyricsScroll(els.lyricsWrap, target, { instant: _lyricsIsDiscontinuousJump(target) });
+    // 间奏不传 intervalMs：行演出走慢速参数
+    App.utils.staggerLyricScroll(_getLyricScrollEls(), els.lyricsWrap, target, {
+      focusEl: il.el,
+      instant: _lyricsIsDiscontinuousJump(target)
+    });
   }
 
   function _ilEaseOutExpo(p) {
@@ -3433,6 +3501,15 @@ let _lyricLineEls = null;
     if (_ilRafId) { cancelAnimationFrame(_ilRafId); _ilRafId = 0; }
   }
 
+  // 行演出（逐差 / 微缩放 / 弹力）的统一入口：焦点元素 + 滚动容器 + 是否在播
+  function _cascadeLyricLines(focusEl) {
+    _lyricsCascadePlaying = App.state.playbackState === 'playing';
+    App.utils.cascadeLyricLines(_getLyricScrollEls(), focusEl, {
+      wrap: els.lyricsWrap,
+      playing: _lyricsCascadePlaying
+    });
+  }
+
   function _doActivationScroll(lineEl, lineIdx, prevIdx, lineTopOverride) {
     if (!lineEl) return;
     var pane = document.getElementById('now-playing-pane');
@@ -3441,7 +3518,16 @@ let _lyricLineEls = null;
     // 目标位置取真实布局（offsetTop），不是"索引 × 固定行高" —— 换行/多行/不同间距都算得准。
     // 每次切换只测一次，动画期间目标固定不变，不会因重新测量而抖动。
     var target = lineTop - els.lyricsWrap.clientHeight * factor + lineEl.clientHeight / 2;
-    App.utils.animateLyricsScroll(els.lyricsWrap, target, { instant: _lyricsIsDiscontinuousJump(target) });
+    // 这一行与上一行的时间差决定弹簧软硬：间隔越短滚得越急。
+    // 首行、间奏之后没有上一行可比，不传，滚动控制器会走慢速参数。
+    var intervalMs = (prevIdx >= 0 && lyricsData[lineIdx] && lyricsData[prevIdx])
+      ? lyricsData[lineIdx].time - lyricsData[prevIdx].time
+      : undefined;
+    App.utils.staggerLyricScroll(_getLyricScrollEls(), els.lyricsWrap, target, {
+      focusEl: lineEl,
+      instant: _lyricsIsDiscontinuousJump(target),
+      intervalMs: intervalMs
+    });
   }
 
   // Seek / 跳转 / 手动滚远后重新对齐：位移超过一屏就属于"非连续定位"，
@@ -3556,7 +3642,7 @@ let _lyricLineEls = null;
     if (groupChanged) {
       // 滚动以组为单位：高亮在组内推进时不滚动，整组结束后一次性滚到下一组锚点（组首行）
       lastGroupIdx = groupIdx;
-      App.utils.cascadeLyricLines(lines, groupAnchor, -1);
+      _cascadeLyricLines(anchorLine);
       var anchorLine = lines[groupAnchor];
       if (anchorLine) {
         var prevAnchor = (prevGroupIdx >= 0 && lineGroups[prevGroupIdx])
@@ -3652,6 +3738,12 @@ let _lyricLineEls = null;
       _setBgMotionPlaying(false);
     }
     if (_videoBg) _videoBg.setPlaying(state === 'playing');
+    // 暂停时所有行回到 100%，恢复播放后非当前行再缩回去。
+    // 只在"是否在播"真的翻转时重算，状态事件再密也不会每次都去读一遍布局。
+    if (els.lyricsWrap && lyricsData.length && (state === 'playing') !== _lyricsCascadePlaying) {
+      var stateLines = _getLyricLineEls();
+      _cascadeLyricLines(lastLyricsIdx >= 0 && stateLines[lastLyricsIdx] ? stateLines[lastLyricsIdx] : null);
+    }
   };
 
   np.updateDuration = function (ms) {
@@ -4073,12 +4165,12 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   }
 
   let _lyricPress = null;
-  function _cancelLyricsScrollAnim() {
-    if (els.lyricsWrap) App.utils.cancelLyricsScroll(els.lyricsWrap);
+  function _freezeLyricLines() {
+    if (els.lyricsWrap) App.utils.freezeLyricLines(_getLyricScrollEls());
   }
   function _onLyricsPress(e) {
     // 按下即冻结：否则待点击的那一行会在动画里继续移动，click 落点会漂到别的行上。
-    _cancelLyricsScrollAnim();
+    _freezeLyricLines();
     _lyricPress = { x: e.clientX, y: e.clientY };
   }
   function _formatSeekTarget(lyricMs) {
@@ -4258,7 +4350,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       </button>
       <div class="np-queue-cover-wrap">${coverHtml}</div>
       <div class="np-queue-info">
-        <div class="np-queue-title">${App.utils.esc(track.title || App.i18n.t('common.unknownTrack'))}</div>
+        <div class="np-queue-title">${App.titleAlias && App.titleAlias.titleHtml ? App.titleAlias.titleHtml(track) : App.utils.esc(track.title || App.i18n.t('common.unknownTrack'))}</div>
         <div class="np-queue-artist">${App.utils.esc(track.artist || App.i18n.t('common.unknownArtist'))}</div>
       </div>
       <div class="np-queue-duration">${App.utils.formatDuration(track.duration_ms)}</div>
@@ -4415,6 +4507,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   // 中央是真实品牌 SVG。外圈频谱和按拍回缩照搬 osu! 的开源实现（ppy/osu，MIT）：
   // OsuLogo.cs、LogoVisualisation.cs。鼓点包络直接读全窗口律动循环算好的
   // _beatPulse（已按输出延迟对齐），所以"看到的跳"和"听到的鼓点"在同一时刻。
+  // 鼠标停在圆饼上时每拍打一声心跳（osu 的 osu-logo-heartbeat）。
   // 点画面任意处或 Esc 退出。
   var EGG_ENTER_MS = 520;                        // 从标题栏 Logo 长到中央圆盘的时长
   // osu 的设计空间是 1366×768：标志贴图 1024px 按 2× 存储，显示为 512px；
@@ -4430,9 +4523,17 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   // osu 读的是 BASS FFT512 的线性幅度（满幅正弦 ≈ 1.0）；WebAudio 的 AnalyserNode
   // 把满幅正弦读成 −13.56 dB（0.21），乘回 4.76 才是同一把尺子
   var EGG_AMP_GAIN = 4.76;
+  // 鼠标停在圆饼上时打心跳声：osu 是按谱面拍点播 osu-logo-heartbeat。
+  // AutoMix 的档案里有 BPM 和整段拍点网格，这里就按它打——每拍一声、小节头一记重音；
+  // 拿不到档案时退回鼓点检测（包络冲高算一拍）。
+  var EGG_TICK_LEVEL = 0.3;                       // 检测包络冲过这个高度算一拍（一记清楚的底鼓）
+  var EGG_TICK_REARM = 0.15;                      // 落回这个高度以下才允许打下一拍
+  var EGG_TICK_GAP_MS = 220;                      // 两拍之间的最小间隔，防一记鼓打两次
+  var EGG_METRO_LOOKAHEAD_MS = 180;               // 提前这么多排一声，排下就交给音频时钟（不受帧率影响）
 
   var _eggActive = false;
   var _eggForcedFullscreen = false;
+  var _eggFromRoam = false;
   var _eggWasCollapsed = false;
   var _eggRafId = 0;
   var _eggStageEl = null;
@@ -4450,6 +4551,17 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var _eggVisAcc = 0;
   var _eggSpec = null;          // 线性频点读数（dB），按 analyser 的频点数分配
   var _eggBeat = 0;
+  var _eggHover = false;         // 鼠标是否停在圆饼上（悬停时打心跳声）
+  var _eggTickArmed = true;      // 没有 BPM 时退回鼓点检测：包络落回低位后重新上膛
+  var _eggLastTickAt = 0;        // 上一声心跳的时刻（鼓点回退用）
+  var _eggTempo = null;          // AutoMix 档案里的 BPM / 拍点网格
+  var _eggTempoTrackId = '';     // 已经发起过取档案的曲目，避免重复触发分析
+  var _eggNextBeatIdx = -1;      // 下一拍在拍点网格里的下标
+  var _eggFreeNextAt = 0;        // 没有网格时按 BPM 自由跑：下一声的 performance.now 时刻
+  var _eggFreeBeat = 0;          // 自由跑的拍号计数（小节头加重音）
+  var _eggTicks = [];            // 已排进音频时钟、还没响的心跳（移开圆饼时要掐掉）
+  var _eggNoiseCtx = null;       // 拍手声用的噪声缓冲（按 AudioContext 缓存）
+  var _eggNoiseBuf = null;
   var _eggDiaAcc = 0;           // 菱形线纹上浮累计位移（viewBox 单位）
   var _eggEnterAt = 0;
   var _eggLastT = 0;
@@ -4486,6 +4598,9 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     if (_eggWasCollapsed) pane.classList.remove('collapsed');
 
     _eggActive = true;
+    // 漫游里开圆饼：先收起漫游，回到正常的全窗口视图来展示；关掉时再回漫游
+    _eggFromRoam = !!(App.roam && App.roam.isActive());
+    if (_eggFromRoam) App.roam.exit();
     _eggForcedFullscreen = !pane.classList.contains('fullscreen');
     if (_eggForcedFullscreen) _toggleFullscreen();
     // 视频背景 / 亚克力模式下律动循环本来会自己停，这里显式拉起（彩蛋要读包络）
@@ -4510,13 +4625,237 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _eggVisOffset = 0;
     _eggVisAcc = 0;
     _eggBeat = 0;
+    _eggHover = false;
+    _eggMetroReset();
     _eggDiaAcc = 0;
     _eggLastT = 0;
     _eggEnterAt = performance.now();
 
     stage.addEventListener('click', _eggOnStageClick);
     document.addEventListener('keydown', _eggOnKeyDown, true);
+    if (_eggDiscEl) {
+      _eggDiscEl.addEventListener('mouseenter', _eggOnDiscEnter);
+      _eggDiscEl.addEventListener('mouseleave', _eggOnDiscLeave);
+    }
     _eggRafId = requestAnimationFrame(_eggTick);
+  }
+
+  // 鼠标停在圆饼上：每拍打一声心跳（osu 是 IsHovered 时按拍播 osu-logo-heartbeat）
+  function _eggOnDiscEnter() {
+    _eggHover = true;
+    _eggMetroReset();
+    _eggLoadTempo();
+  }
+
+  function _eggOnDiscLeave() {
+    _eggHover = false;
+    _eggMetroReset();
+  }
+
+  function _eggMetroReset() {
+    _eggTickArmed = true;
+    _eggNextBeatIdx = -1;
+    _eggFreeNextAt = 0;
+    _eggFreeBeat = 0;
+    _eggCancelPendingTicks();
+  }
+
+  // 提前排进音频时钟的那一拍还可能没响：移开圆饼 / 退出彩蛋时立刻掐掉，
+  // 免得鼠标已经移开了还漏一声
+  function _eggCancelPendingTicks() {
+    if (!_eggTicks.length) return;
+    var engine = App.audioEngine;
+    var ctx = engine && engine._ctx;
+    var now = ctx ? ctx.currentTime : 0;
+    for (var i = 0; i < _eggTicks.length; i++) {
+      var e = _eggTicks[i];
+      if (!ctx || e.at > now) {
+        try { e.src.stop(now); } catch (err) { }
+        if (e.lo) { try { e.lo.stop(now); } catch (err) { } }
+      }
+      try { e.src.disconnect(); } catch (err) { }
+      if (e.lo) { try { e.lo.disconnect(); } catch (err) { } }
+    }
+    _eggTicks.length = 0;
+  }
+
+  // 当前曲的 BPM / 拍点网格：AutoMix 已经分析好就直接用，
+  // 没有档案就向档案客户端要一份（命中缓存时几乎立即返回）。拿不到就退回鼓点检测。
+  function _eggLoadTempo() {
+    var track = App.state && App.state.currentTrack;
+    var id = (track && track.id) || '';
+    if (_eggTempo && _eggTempo.trackId === id) return;
+
+    var direct = App.getCurrentTempo ? App.getCurrentTempo() : null;
+    if (direct && direct.trackId === id) {
+      _eggTempo = direct;
+      _eggNextBeatIdx = -1;
+      return;
+    }
+    _eggTempo = null;                     // 换歌了：旧网格立刻作废，下一帧退回鼓点检测
+    _eggNextBeatIdx = -1;
+    if (!id || id === _eggTempoTrackId || !App.ensureCurrentTempo) return;
+    _eggTempoTrackId = id;
+    App.ensureCurrentTempo().then(function (tempo) {
+      var cur = App.state && App.state.currentTrack;
+      if (!tempo || !_eggActive || !cur || cur.id !== tempo.trackId) return;
+      _eggTempo = tempo;
+      _eggNextBeatIdx = -1;
+    }).catch(function () { });
+  }
+
+  // 悬停时的节拍器：有拍点网格就按网格打，没有网格但有 BPM 就自由跑，都没有才退回鼓点检测。
+  // 每一拍都在音频时钟上排一个绝对时刻，所以打击点不受帧率抖动影响。
+  function _eggScheduleTicks(now) {
+    var engine = App.audioEngine;
+    var ctx = engine && engine._ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    var tempo = _eggTempo;
+
+    if (tempo && tempo.times && tempo.times.length) {
+      // 排进音频时钟要用未扣输出延迟的时间轴：声音排下去之后还要再走一遍输出延迟
+      var pos = engine.getRenderPositionMs ? engine.getRenderPositionMs()
+        : (engine.getCurrentPositionMs ? engine.getCurrentPositionMs() : 0);
+      if (!(_eggNextBeatIdx >= 0)) _eggNextBeatIdx = _eggLowerBound(tempo.times, pos);
+      // 落后超过半拍（拖动进度、换歌）就直接跳过，不补打一串过期拍
+      var behind = 30000 / tempo.bpm;
+      while (_eggNextBeatIdx < tempo.times.length &&
+             tempo.times[_eggNextBeatIdx] < pos - behind) _eggNextBeatIdx++;
+      if (_eggNextBeatIdx < tempo.times.length) {
+        var delayMs = tempo.times[_eggNextBeatIdx] - pos;
+        if (delayMs <= EGG_METRO_LOOKAHEAD_MS) {
+          var idx = _eggNextBeatIdx++;
+          _eggPlayTick(_eggIsDownbeat(tempo, idx), ctx.currentTime + Math.max(0, delayMs) / 1000);
+        }
+        return;
+      }
+      // 网格走到头（超出分析范围）：退成按 BPM 自由跑
+    }
+
+    if (tempo && tempo.bpm > 0) {
+      var period = 60000 / tempo.bpm;
+      if (!_eggFreeNextAt) {
+        _eggFreeNextAt = now + 20;
+        _eggFreeBeat = 0;
+      }
+      while (_eggFreeNextAt - now <= EGG_METRO_LOOKAHEAD_MS) {
+        var when = Math.max(0, _eggFreeNextAt - now) / 1000;
+        var bpb = tempo.beatsPerBar || 4;
+        _eggPlayTick((_eggFreeBeat % bpb) === 0, ctx.currentTime + when);
+        _eggFreeBeat++;
+        _eggFreeNextAt += period;
+      }
+      return;
+    }
+
+    // 没有 BPM：退回鼓点检测（包络冲高算一拍，落回去才允许打下一拍）
+    var raw = np.getBeatPulseRaw ? (np.getBeatPulseRaw() || 0) : 0;
+    if (_eggTickArmed && raw > EGG_TICK_LEVEL && now - _eggLastTickAt > EGG_TICK_GAP_MS) {
+      _eggTickArmed = false;
+      _eggLastTickAt = now;
+      _eggPlayTick(false, ctx.currentTime);
+    }
+    if (raw < EGG_TICK_REARM) _eggTickArmed = true;
+  }
+
+  // 拍点下标 → 二分查找第一个不早于 pos 的拍点
+  function _eggLowerBound(times, pos) {
+    var lo = 0, hi = times.length;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if (times[mid] < pos) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  // 小节头：AutoMix 档案里的拍点按 meterPhase 起算每 beatsPerBar 拍一个强拍
+  function _eggIsDownbeat(tempo, idx) {
+    var bpb = tempo.beatsPerBar || 4;
+    var phase = tempo.meterPhase || 0;
+    return (((idx - phase) % bpb) + bpb) % bpb === 0;
+  }
+
+  // 拍手声：osu 彩蛋里那记短促的"啪"就是拍手/军鼓。白噪声过带通，
+  // 叠 4 段 ~10ms 间隔的快速重击（经典 clap 的颗粒感），小节头再垫一记低频。
+  function _eggNoiseBuffer(ctx) {
+    if (_eggNoiseCtx === ctx && _eggNoiseBuf) return _eggNoiseBuf;
+    var len = Math.max(1, Math.round(ctx.sampleRate * 0.4));
+    var buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    var data = buf.getChannelData(0);
+    for (var i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    _eggNoiseCtx = ctx;
+    _eggNoiseBuf = buf;
+    return buf;
+  }
+
+  function _eggPlayTick(accent, when) {
+    var engine = App.audioEngine;
+    var ctx = engine && engine._ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    var vol = engine._effectiveVolume ? engine._effectiveVolume() : 1;
+    if (!(vol > 0.001)) return;
+
+    var t = Math.max(ctx.currentTime, Number(when) || 0);
+    var pitch = 0.96 + Math.random() * 0.08;
+
+    var out = ctx.createGain();
+    out.gain.value = (accent ? 0.40 : 0.30) * vol;
+    out.connect(engine._fadeGain || ctx.destination);
+
+    // 噪声 → 带通 → 高通：clap 的主体在 1.5~2.5kHz
+    var src = ctx.createBufferSource();
+    src.buffer = _eggNoiseBuffer(ctx);
+    src.playbackRate.value = pitch;
+    var bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = (accent ? 1600 : 2000) * pitch;
+    bp.Q.value = 1.2;
+    var hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 600;
+
+    var env = ctx.createGain();
+    var peak = accent ? 1.0 : 0.85;
+    var taps = [0, 0.010, 0.021, 0.033];
+    env.gain.setValueAtTime(0.0001, t);
+    for (var i = 0; i < taps.length; i++) {
+      env.gain.setValueAtTime(0.0001, t + taps[i]);
+      env.gain.exponentialRampToValueAtTime(peak * (i ? 0.85 : 1), t + taps[i] + 0.0015);
+      env.gain.exponentialRampToValueAtTime(0.0001, t + taps[i] + 0.008);
+    }
+    env.gain.exponentialRampToValueAtTime(0.0001, t + (accent ? 0.13 : 0.10));
+
+    src.connect(bp);
+    bp.connect(hp);
+    hp.connect(env);
+    env.connect(out);
+    // 每声从噪声的不同位置起播：拍手声不会每拍都一模一样
+    src.start(t, Math.random() * 0.2);
+    src.stop(t + 0.2);
+
+    // 小节头垫一记低频，和 osu 的 downbeat 一样更"重"
+    var lo = null;
+    if (accent) {
+      lo = ctx.createOscillator();
+      var loGain = ctx.createGain();
+      lo.type = 'sine';
+      lo.frequency.setValueAtTime(120, t);
+      lo.frequency.exponentialRampToValueAtTime(58, t + 0.09);
+      loGain.gain.setValueAtTime(0.0001, t);
+      loGain.gain.exponentialRampToValueAtTime(0.5, t + 0.004);
+      loGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+      lo.connect(loGain);
+      loGain.connect(out);
+      lo.start(t);
+      lo.stop(t + 0.18);
+    }
+
+    // 已经开响的不用再留着（撤不回来了），只留还没响的
+    for (var k = _eggTicks.length - 1; k >= 0; k--) {
+      if (_eggTicks[k].at <= t) _eggTicks.splice(k, 1);
+    }
+    _eggTicks.push({ src: src, lo: lo, at: t });
   }
 
   function _stopLogoEgg() {
@@ -4544,7 +4883,13 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       _eggCtx.clearRect(0, 0, _eggCanvasEl.width, _eggCanvasEl.height);
       _eggCanvasEl.style.transform = '';
     }
-    if (_eggDiscEl) _eggDiscEl.style.transform = '';
+    if (_eggDiscEl) {
+      _eggDiscEl.removeEventListener('mouseenter', _eggOnDiscEnter);
+      _eggDiscEl.removeEventListener('mouseleave', _eggOnDiscLeave);
+      _eggDiscEl.style.transform = '';
+    }
+    _eggHover = false;
+    _eggMetroReset();
     if (_eggRippleEl) {
       _eggRippleEl.style.transform = '';
       _eggRippleEl.style.opacity = '0';
@@ -4552,8 +4897,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
     var restoreCollapsed = _eggWasCollapsed;
     var wasForced = _eggForcedFullscreen;
+    var fromRoam = _eggFromRoam;
     _eggForcedFullscreen = false;
     _eggWasCollapsed = false;
+    _eggFromRoam = false;
     _eggSrcRect = null;
     _eggSrcOffset = null;
     _eggDiscEl = null;
@@ -4567,6 +4914,11 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
     if (wasForced && pane && pane.classList.contains('fullscreen')) _toggleFullscreen();
     if (restoreCollapsed && pane) pane.classList.add('collapsed');
+    // 圆饼是从漫游里打开的：关掉后回到漫游（队列还在就只是换界面，不换歌）。
+    // 期间已经翻到设置页就不回去了，那里的侧栏是收起来的。
+    if (fromRoam && App.roam && !document.body.classList.contains('settings-active')) {
+      App.roam.enter();
+    }
   }
 
   function _eggOnStageClick(e) {
@@ -4720,6 +5072,14 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     if (playing && np.getBeatPulse) pulse = np.getBeatPulse() || 0;
     _eggBeat += (pulse - _eggBeat) * (1 - Math.exp(-dt / (pulse > _eggBeat ? 18 : 170)));
 
+    // 悬停圆饼时的节拍器：按 AutoMix 的 BPM / 拍点网格打；没有档案才退回鼓点检测
+    if (_eggHover && playing) {
+      _eggLoadTempo();
+      _eggScheduleTicks(now);
+    } else {
+      _eggMetroReset();
+    }
+
     _eggSyncCover();
     _eggUpdateVisualisation(playing, dt);
 
@@ -4812,6 +5172,8 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   function _toggleFullscreen() {
     const pane = document.getElementById('now-playing-pane');
     if (!pane) return;
+    // 漫游时面板已经带着全窗口视图的布局：先收起漫游，再按普通路径进出全窗口
+    if (App.roam && App.roam.isActive()) App.roam.exit();
     const enteringFullscreen = !pane.classList.contains('fullscreen');
 
     if (!enteringFullscreen && _npDefaultView === 'fullscreen') {
@@ -4860,6 +5222,71 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       _resyncLyricsScroll();
     }, 320);
   }
+
+  // 漫游：面板以全窗口视图的布局住进内容区，侧栏与标题栏留在它上面。
+  // prev 记着进漫游前的形态（是否全窗口 / 是否收起），退出时照原样还回去。
+  var _roamPrevTab = 'info';
+
+  // 「上一首」键在漫游里换成「不喜欢」；data-i18n-* 一起换，语言切换时跟着走
+  function _setPrevButtonMode(roam) {
+    var btn = els.btnPrev;
+    if (!btn) return;
+    var icon = btn.querySelector('.material-symbols-rounded');
+    if (icon) {
+      if (roam) icon.textContent = 'thumb_down';
+      else icon.textContent = 'skip_previous';
+    }
+    btn.setAttribute('data-i18n-title', roam ? 'roam.dislike' : 'np.prev');
+    btn.setAttribute('data-i18n-aria-label', roam ? 'roam.dislike' : 'np.prev');
+    if (App.i18n && App.i18n.applyToDOM) App.i18n.applyToDOM(btn);
+  }
+
+  np.setRoamView = function (on, prev) {
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    _setPrevButtonMode(!!on);
+
+    if (on) {
+      var tab = _activePivotTab();
+      _roamPrevTab = tab ? tab.getAttribute('data-tab') : 'info';
+      _clearExpandTimers();
+      if (pane.classList.contains('theater')) _exitTheater();
+      pane.classList.remove('collapsed', 'expanding', 'collapsing', 'fs-transitioning');
+      document.body.classList.remove('player-collapsed', 'player-expanding', 'player-collapsing', 'np-fullscreen');
+      document.body.classList.add('roam-active');
+      pane.classList.add('fs-transitioning', 'fullscreen');
+      _applyContentModePanels(true);
+      _startBeatLoop();
+      _startFluidLoop();
+      if (_videoBg) _videoBg.onFullscreenChange();
+      requestAnimationFrame(function () {
+        _applyContentModePanels(true);
+      });
+      setTimeout(function () {
+        pane.classList.remove('fs-transitioning');
+        _applyContentModePanels(true);
+        _resyncLyricsScroll();
+      }, 320);
+      return;
+    }
+
+    if (pane.classList.contains('theater')) _exitTheater();
+    document.body.classList.remove('roam-active');
+    if (prev && prev.fullscreen) {
+      document.body.classList.add('np-fullscreen');
+    } else {
+      pane.classList.remove('fullscreen');
+      _stopBeatLoop();
+      // 漫游期间右栏被钉在歌词上，退出时把进漫游前的标签还回去
+      switchTab(_roamPrevTab, false);
+    }
+    if (prev && prev.collapsed) {
+      pane.classList.add('collapsed');
+      document.body.classList.add('player-collapsed');
+    }
+    if (_videoBg) _videoBg.onFullscreenChange();
+    _resyncLyricsScroll();
+  };
 
   var _theaterIdleTimer = null;
   var _theaterIdleDelay = 10000;
@@ -4957,6 +5384,11 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   function _toggleCollapse() {
     const pane = document.getElementById('now-playing-pane');
     if (!pane) return;
+    // 漫游时收起按钮只负责退出漫游（回到内容区），面板本身保持展开
+    if (App.roam && App.roam.isActive()) {
+      App.roam.exit();
+      return;
+    }
     if (document.body.classList.contains('settings-active')) return;
     if (pane.classList.contains('theater')) {
       _exitTheater();
@@ -5154,6 +5586,8 @@ if (_videoBg) _videoBg.onFullscreenChange();
   }
 
   function switchTab(tabName, forceFullscreen) {
+    // 漫游里右栏只放歌词：播放队列不开放
+    if (tabName === 'queue' && App.roam && App.roam.isActive()) tabName = 'lyrics';
     // 只接受本组真实存在的标签，其余（脏值 / 别处标签名）一律回落到音乐信息，
     // 保证任何一条路径都不会把三块面板全部关掉。
     var known = false;
@@ -5290,6 +5724,7 @@ function _updateLyricsSourceBadge() {
     'embedded': 'EMBEDDED',
     'ncm': 'NETEASE CLOUD MUSIC',
     'qqmusic': 'QQ MUSIC',
+    'kugou': 'KUGOU MUSIC',
     'lrclib': 'LRCLIB',
     'amll': 'AMLL TTML DB',
     'subsonic': 'EMBEDDED(SUBSONIC)',
@@ -5441,7 +5876,7 @@ function _updateLyricsSourceBadge() {
         '</div>' +
         '<div class="np-lyrics-search-list" id="np-lyrics-search-results"></div>' +
         '<div class="cmd-dialog-actions">' +
-          '<button type="button" class="cmd-dialog-btn" id="np-lyrics-search-cancel">' + esc(t('common.close')) + '</button>' +
+          '<button type="button" class="cmd-dialog-btn cmd-dialog-btn--cancel" id="np-lyrics-search-cancel">' + esc(t('common.close')) + '</button>' +
         '</div>' +
       '</div>';
     document.body.appendChild(overlay);
@@ -5805,12 +6240,12 @@ function _updateLyricsSourceBadge() {
       _setTitle(els.miniTitle, App.i18n.t('common.notPlaying'));
       if (els.miniInfo) _setTitle(els.miniInfoTitle, App.i18n.t('common.notPlaying'));
     } else {
-      _setTitle(els.title, track.title || App.i18n.t('common.unknownTrack'));
+      _setTitle(els.title, _titleText(track));
       els.artist.textContent = track.artist || App.i18n.t('common.unknownArtist');
-      _setTitle(els.miniTitle, track.title || App.i18n.t('common.unknownTrack'));
+      _setTitle(els.miniTitle, _titleText(track));
       els.miniArtist.textContent = track.artist || App.i18n.t('common.unknownArtist');
       if (els.miniInfo) {
-        _setTitle(els.miniInfoTitle, track.title || App.i18n.t('common.unknownTrack'));
+        _setTitle(els.miniInfoTitle, _titleText(track));
         els.miniInfoArtist.textContent = track.artist || App.i18n.t('common.unknownArtist');
       }
     }

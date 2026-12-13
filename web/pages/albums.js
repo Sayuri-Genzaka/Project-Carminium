@@ -13,6 +13,12 @@
   let _vl = null;
   let _albumCoverObserver = null;
 
+  // 离开页面时释放虚拟列表与懒加载观察器，避免离屏卡片和封面引用常驻。
+  page.releaseMemory = function () {
+    if (_vl) { _vl.destroy(); _vl = null; }
+    _resetAlbumCoverObserver();
+  };
+
   // Album cards can be numerous. Keep cover URLs out of <img src> until the
   // card is close to the viewport, and release the decoded image when it is
   // far away again. This avoids decoding hundreds of full-size covers while

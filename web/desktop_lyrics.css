@@ -1,6 +1,6 @@
 /* 字体声明必须与主窗 style.css 逐条一致（「严格一致」的另一半是设置项来源，
-   见 desktop_lyrics.js）。字重落哪个文件由 @font-face 集合决定：少一条
-   Roboto 700，900 字重的歌词就会掉到 500 上再合成加粗，看起来比主窗更胖。 */
+   见 desktop_lyrics.js）。可变字体的字重范围已经覆盖歌词用到的全部字重，
+   不再需要按权重拆多个 @font-face。 */
 @font-face {
   font-family: 'Noto Sans SC';
   font-style: normal;
@@ -25,91 +25,53 @@
 }
 
 @font-face {
-  font-family: 'Roboto';
+  font-family: 'Google Sans Flex';
   font-style: normal;
-  font-weight: 100;
+  font-weight: 1 1000;
+  font-stretch: 25% 151%;
   font-display: swap;
-  src: url(fonts/Roboto-Thin.woff2) format('woff2');
+  src: url(fonts/GoogleSansFlex-VF.woff2) format('woff2');
 }
 
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 100;
-  font-display: swap;
-  src: url(fonts/Roboto-ThinItalic.woff2) format('woff2');
-}
-
-@font-face {
-  font-family: 'Roboto';
+  font-family: 'Google Sans';
   font-style: normal;
-  font-weight: 300;
+  font-weight: 400 700;
   font-display: swap;
-  src: url(fonts/Roboto-Light.woff2) format('woff2');
+  src: url(fonts/GoogleSans-VF.woff2) format('woff2');
 }
 
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 300;
-  font-display: swap;
-  src: url(fonts/Roboto-LightItalic.woff2) format('woff2');
-}
-
-@font-face {
-  font-family: 'Roboto';
+  font-family: 'Google Sans Flex Rounded';
   font-style: normal;
-  font-weight: 400;
+  font-weight: 1 1000;
+  font-stretch: 25% 151%;
   font-display: swap;
-  src: url(fonts/Roboto-Regular.woff2) format('woff2');
+  src: url(fonts/GoogleSansFlexRounded-VF.woff2) format('woff2');
 }
 
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 400;
-  font-display: swap;
-  src: url(fonts/Roboto-Italic.woff2) format('woff2');
-}
-
-@font-face {
-  font-family: 'Roboto';
+  font-family: 'MiSans VF';
   font-style: normal;
-  font-weight: 500;
+  font-weight: 150 700;
   font-display: swap;
-  src: url(fonts/Roboto-Medium.woff2) format('woff2');
+  src: url(fonts/MiSans-VF.woff2) format('woff2');
 }
 
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 500;
-  font-display: swap;
-  src: url(fonts/Roboto-MediumItalic.woff2) format('woff2');
-}
-
-@font-face {
-  font-family: 'Roboto';
+  font-family: 'MiSans Japanese VF';
   font-style: normal;
-  font-weight: 700;
+  font-weight: 150 700;
   font-display: swap;
-  src: url(fonts/Roboto-Bold.woff2) format('woff2');
+  src: url(fonts/MiSansJapanese-VF.woff2) format('woff2');
 }
 
 @font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 700;
+  font-family: 'MiSans Korean VF';
+  font-style: normal;
+  font-weight: 150 700;
   font-display: swap;
-  src: url(fonts/Roboto-BoldItalic.woff2) format('woff2');
-}
-
-@font-face {
-  font-family: 'Roboto';
-  font-style: italic;
-  font-weight: 900;
-  font-display: swap;
-  src: url(fonts/Roboto-BlackItalic.woff2) format('woff2');
+  src: url(fonts/MiSansKorean-VF.woff2) format('woff2');
 }
 
 /* 兜底令牌：取自主窗 style.css 的基线值。
@@ -118,7 +80,7 @@
 :root {
   /* 与 style.css 的 :root --ui-font 逐字一致（含末尾 emoji flags 那族）：
      ui_font 为空时主窗就是靠这条栈，桌面歌词不能是另一条。 */
-  --ui-font: 'Roboto', 'Google Sans Flex', 'Google Sans', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable', 'Segoe UI', system-ui, 'Noto Color Emoji Flags', sans-serif;
+  --ui-font: 'Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans VF', 'MiSans Japanese VF', 'MiSans Korean VF', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable', 'Segoe UI', system-ui, 'Noto Color Emoji Flags', sans-serif;
   --md-primary: #9ECAFF;
   --md-primary-container: #00497D;
   --md-secondary-container: #4A4458;

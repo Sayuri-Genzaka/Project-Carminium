@@ -218,6 +218,9 @@ const UPDATE_SOURCE_TIMEOUT_MS = 8000;
 const UPDATE_SOURCE_COOLDOWN_MS = 10 * 60 * 1000;
 const _updateCooldown = { github: 0, gitlab: 0 };
 
+const CONTRIBUTORS_CACHE_MS = 10 * 60 * 1000;
+let _contributorsCache = { at: 0, list: [] };
+
 function _childSignal(parent, ms) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
@@ -274,6 +277,29 @@ async function _collectUpdateCandidates(signal) {
 
   found.sort((a, b) => (_isNewerVersion(a.version, b.version) ? -1 : (_isNewerVersion(b.version, a.version) ? 1 : 0)));
   return found[0];
+}
+
+// 贡献者：匿名贡献者只有 name、没有 login / 头像，role 由前端按 key 翻译。
+async function _githubContributors(signal) {
+  const data = await _getJson(UPDATE_GH_API + '/contributors?per_page=100&anon=true', signal, {
+    Accept: 'application/vnd.github+json',
+  });
+  if (!Array.isArray(data)) return [];
+  const owner = UPDATE_GH_SLUG.split('/')[0];
+  const list = [];
+  for (const item of data) {
+    if (!item || item.type === 'Bot') continue;
+    const login = String(item.login || '');
+    if (!login && !item.name) continue;
+    if (/\[bot\]$/i.test(login)) continue;
+    list.push({
+      name: login || String(item.name),
+      role: login === owner ? 'owner' : 'contributor',
+      url: String(item.html_url || ''),
+      avatar: String(item.avatar_url || ''),
+    });
+  }
+  return list;
 }
 
 const FLOATING_EVENTS = new Set([
@@ -441,6 +467,36 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       renderer.sendFfmpegState = (channel, finished) => {
         this._sendFfmpegState(channel, finished);
       };
+      // 预载路晋升为主路：在途窗口与暂停状态跟着槽位一起交接。
+      // 只有解码槽位真的从 next 迁到 main 时才交接：过渡到本地 buffer 曲目
+      // （next 没有解码槽）或预载已被取消时，next 的账本与主路无关，
+      // 照搬过去会让主路窗口被高估、ffmpeg 永久停在暂停状态。
+      const promote = renderer.promoteNextToCurrent;
+      if (typeof promote === 'function') {
+        renderer.promoteNextToCurrent = (...args) => {
+          const decoder = renderer._decoder;
+          const hadNextSlot = !!(decoder && decoder.isSlotActive && decoder.isSlotActive('next'));
+          const result = promote.apply(renderer, args);
+          if (hadNextSlot) this._promotePcmWindow();
+          // 告诉渲染侧：主进程的旧曲解码器已经处理完，之后的 main PCM 属于新曲。
+          // 渲染侧在收到之前必须丢弃 main PCM，否则旧曲在途的 PCM 会被推进
+          // 已经切换好的新曲节点，听起来就是上一首突然正常音量冒出来一段。
+          if (this._mainWindow && !this._mainWindow.isDestroyed()) {
+            this._mainWindow.webContents.send('audio_promoted');
+          }
+          return result;
+        };
+      }
+      // 取消预载：next 槽位已死，它的在途量与暂停标志必须一起清掉，
+      // 否则残留会被下一次晋升搬进主路。
+      const cancelPreload = renderer.cancelPreloadNext;
+      if (typeof cancelPreload === 'function') {
+        renderer.cancelPreloadNext = (...args) => {
+          const result = cancelPreload.apply(renderer, args);
+          this._resetPcmWindow('next');
+          return result;
+        };
+      }
     }
 
     player.on('audio_control', (json) => {
@@ -677,16 +733,91 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     if (this._libraryUpdatedTimer.unref) this._libraryUpdatedTimer.unref();
   }
 
+  /**
+   * 流式背压窗口（采样数）：按"已发送 - 已确认消费"控制在途 PCM。
+   * 高水位 3 秒、低水位 1 秒；渲染侧 worklet 环形缓冲最多 8 秒，
+   * 所以即使渲染主线程卡顿、flow_pause 指令迟到，也不会顶爆缓冲、不会丢音频。
+   *
+   * 窗口必须按各槽位自己的声道数换算：过渡时主路与预载路的声道数经常不同
+   * （立体声 → 多声道），借主路的声道数会让预载路的窗口只剩 1 秒（欠载）
+   * 或放大到 9 秒（超出渲染侧环形缓冲硬上限而丢数据）。
+   *
+   * @param {number} sec 秒数
+   * @param {string} [k] 槽位：'main' 或 'next'
+   * @returns {number} 对应的交织采样数
+   */
+  _pcmWindow(sec, k) {
+    const r = this._player && this._player._renderer;
+    const sr = (r && r._sampleRate) || 44100;
+    const fmt = (k === 'next' && r && r._nextFormat && r._nextFormat.channels > 0)
+      ? r._nextFormat
+      : (r && r._currentFormat);
+    const ch = (fmt && fmt.channels) || 2;
+    return Math.round(sr * ch * sec);
+  }
+
   _sendAudioPcm(channel, float32Array) {
 
     const ipcChannel = channel === 'main' ? 'audio_pcm_main' : 'audio_pcm_next';
+    const k = channel === 'next' ? 'next' : 'main';
+    if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
+    if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
+    const sent = (this._pcmOutstanding[k] || 0) + float32Array.length;
+    this._pcmOutstanding[k] = sent;
+
+    // 背压：在途 PCM 超过窗口就暂停 ffmpeg 输出。渲染侧一旦卡住不再确认消费，
+    // 这里会立刻停住上游，不必等渲染主线程把 flow_pause 送过来。
+    // 每次超窗都重新下发暂停（幂等）：渲染侧的 flow_resume 可能把 stdout 放开，
+    // 只在"未暂停"时才暂停会让在途量失控、顶爆渲染侧缓冲。
+    if (sent > this._pcmWindow(3, k)) {
+      this._pcmPaused[k] = true;
+      const renderer = this._player && this._player._renderer;
+      if (renderer && renderer.pauseStdout) renderer.pauseStdout(k);
+    }
 
     if (this._mainWindow && !this._mainWindow.isDestroyed()) {
       this._mainWindow.webContents.send(ipcChannel, float32Array);
     }
   }
 
+  /**
+   * 清掉某个槽位的在途账本与暂停标志（槽位已死 / 新一段流开始时用）。
+   * 暂停标志必须一起清：stdout 可能仍处于暂停态，而已经没有任何人再为它确认。
+   *
+   * @param {string} k 槽位：'main' 或 'next'
+   */
+  _resetPcmWindow(k) {
+    if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
+    if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
+    this._pcmOutstanding[k] = 0;
+    this._pcmPaused[k] = false;
+  }
+
+  /**
+   * 预载路晋升为主路：解码槽位整体交接，在途窗口与暂停状态必须跟着走，
+   * 否则主路会带着预载路的暂停标志（stdout 已被暂停）却再也没人恢复它。
+   */
+  _promotePcmWindow() {
+    if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
+    if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
+    this._pcmOutstanding.main = this._pcmOutstanding.next || 0;
+    this._pcmPaused.main = this._pcmPaused.next === true;
+    this._pcmOutstanding.next = 0;
+    this._pcmPaused.next = false;
+  }
+
   _sendFfmpegState(channel, finished) {
+    const k = channel === 'next' ? 'next' : 'main';
+    if (!finished) {
+      // 新一段流开始（起播 / seek / 重试）：清空窗口并恢复输出。
+      // 注意：_sendFfmpegState 会在 _sendAudioPcm 之前就被调用（playFile 起播时），
+      // 所以这里必须懒初始化，否则会抛 TypeError 导致播放失败。
+      this._resetPcmWindow(k);
+      // 无条件恢复（resumeStdout 幂等）：新一段流必须能重新拿到数据，
+      // 任何残留的暂停状态都会让播放卡在"转圈不出声"。
+      const renderer = this._player && this._player._renderer;
+      if (renderer && renderer.resumeStdout) renderer.resumeStdout(k);
+    }
 
     if (this._mainWindow && !this._mainWindow.isDestroyed()) {
       this._mainWindow.webContents.send('audio_ffmpeg_state', channel, finished);
@@ -821,7 +952,87 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     this._emitSubsonicServersChanged();
   }
 
+  _aliasLookupEnabled() {
+    if (this._settings.get('title_translation', true) === false) return false;
+    return this._settings.get('language', 'zh-CN') === 'zh-CN';
+  }
+
+  _enqueueAliasLookups(trackIds) {
+    if (!this._aliasQueue) {
+      this._aliasQueue = [];
+      this._aliasQueued = new Set();
+      this._aliasActive = 0;
+    }
+    let added = 0;
+    for (const raw of trackIds) {
+      const id = String(raw || '');
+      if (!id || this._aliasQueued.has(id)) continue;
+      this._aliasQueued.add(id);
+      this._aliasQueue.push(id);
+      added++;
+    }
+    this._pumpAliasQueue();
+    return added;
+  }
+
+  // 串行 + 间隔，别把平台接口打成风控；查到的结果落库并广播给渲染侧。
+  _pumpAliasQueue() {
+    while (this._aliasActive < 1 && this._aliasQueue.length > 0) {
+      const id = this._aliasQueue.shift();
+      this._aliasActive++;
+      this._runAliasLookup(id)
+        .catch(() => {  })
+        .then(() => {
+          this._aliasActive--;
+          this._aliasQueued.delete(id);
+          if (this._aliasQueue.length > 0) setTimeout(() => this._pumpAliasQueue(), 250);
+        });
+    }
+  }
+
+  async _runAliasLookup(trackId) {
+    if (!this._aliasLookupEnabled()) return;
+    const track = this._lib.getTrack(trackId);
+    if (!track) return;
+
+    // 只有真的查到译名（或用户手写过）才算「查过」；空结果不落库，
+    // 否则会把这条曲目永久锁成「无译名」，之后再改匹配规则也救不回来。
+    const existing = this._lib.getTrackAlias(trackId);
+    if (existing && (existing.custom || existing.zh_title)) return;
+    if (!this._aliasMiss) this._aliasMiss = new Set();
+    if (this._aliasMiss.has(trackId)) return;
+
+    const { lookupTitleAlias, needsTranslation } = require('./title_alias');
+    if (!needsTranslation(track.title)) return;
+    const hit = await lookupTitleAlias(track.title, track.artist);
+    if (!hit || hit.failed || !hit.alias) {
+      this._aliasMiss.add(trackId);
+      return;
+    }
+
+    const row = this._lib.setTrackAlias(trackId, {
+      zh_title: hit.alias,
+      source: hit.source || '',
+    });
+    this._allTracksJsonDirty = true;
+    this._emit('track_aliases_updated', _dump({ [trackId]: row }));
+  }
+
   registerIpcHandlers() {
+
+    // 流式背压：渲染侧回报已消费的采样数，降到低水位以下才恢复 ffmpeg 输出
+    ipcMain.on('audio_pcm_ack', (_e, channel, frames) => {
+      const k = channel === 'next' ? 'next' : 'main';
+      if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
+      if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
+      const n = Math.max(0, frames | 0);
+      this._pcmOutstanding[k] = Math.max(0, (this._pcmOutstanding[k] || 0) - n);
+      if (this._pcmPaused[k] && this._pcmOutstanding[k] < this._pcmWindow(1, k)) {
+        this._pcmPaused[k] = false;
+        const renderer = this._player && this._player._renderer;
+        if (renderer && renderer.resumeStdout) renderer.resumeStdout(k);
+      }
+    });
 
     ipcMain.on('audio_output', (_e, arrayBuffer) => {
       const renderer = this._player._renderer;
@@ -845,14 +1056,14 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.on('audio_position_tick', (_e, ms) => {
       this._player._handleAudioPositionTick(ms);
     });
-    ipcMain.on('audio_crossfade_complete', (_e, positionMs) => {
-      this._player._handleAudioCrossfadeComplete(positionMs);
+    ipcMain.on('audio_crossfade_complete', (_e, positionMs, durationMs) => {
+      this._player._handleAudioCrossfadeComplete(positionMs, durationMs);
     });
     ipcMain.on('audio_crossfade_start', () => {
       this._player._handleAudioCrossfadeStart();
     });
-    ipcMain.on('audio_gapless_switch', () => {
-      this._player._handleGaplessSwitch();
+    ipcMain.on('audio_gapless_switch', (_e, positionMs, durationMs) => {
+      this._player._handleGaplessSwitch(positionMs, durationMs);
     });
 
     // 虚拟低音参数由渲染进程算好后送过来，原生 DSP 在设备回调里应用。
@@ -878,6 +1089,14 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
         renderer.resumeStdout(opts.channel || 'main');
       }
       return true;
+    });
+
+    // 渲染侧接管播放（模型人声 stem）之后，把原曲流重新拉回指定位置：
+    // 只重启主解码槽，不动原生输出，避免切换时断流。
+    ipcMain.handle('audio_decoder_restart', (_e, positionMs) => {
+      const renderer = this._player && this._player._renderer;
+      if (!renderer || typeof renderer.restartMainDecoder !== 'function') return false;
+      return renderer.restartMainDecoder(Math.max(0, Number(positionMs) || 0));
     });
 
     ipcMain.on('decode_audio_file', async (_e, filePath) => {
@@ -1500,6 +1719,29 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       return fetchLyricsById(songId, source);
     });
 
+    // 译名查询走后台队列：这里立刻返回，结果通过 track_aliases_updated 广播
+    ipcMain.handle('fetch_track_aliases', (_e, trackIdsJson) => {
+      if (!this._aliasLookupEnabled()) return _dump({ queued: 0 });
+      let ids = [];
+      try { ids = JSON.parse(trackIdsJson || '[]'); } catch { ids = []; }
+      if (!Array.isArray(ids)) return _dump({ queued: 0 });
+      return _dump({ queued: this._enqueueAliasLookups(ids) });
+    });
+
+    ipcMain.handle('set_track_alias', (_e, trackId, patchJson) => {
+      try {
+        const patch = JSON.parse(patchJson || '{}');
+        const row = this._lib.setTrackAlias(trackId, patch);
+        // 清空手写别名后要能重新查一次自动译名
+        if (patch && patch.custom === null && this._aliasMiss) this._aliasMiss.delete(String(trackId));
+        this._allTracksJsonDirty = true;
+        this._emit('track_aliases_updated', _dump({ [String(trackId)]: row }));
+        return _dump({ ok: true, alias: row });
+      } catch (e) {
+        return _dump({ ok: false, error: String((e && e.message) || e) });
+      }
+    });
+
     ipcMain.handle('add_next', (_e, trackJson) => {
       const track = JSON.parse(trackJson);
       this._player.addNext(track);
@@ -1507,6 +1749,9 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('append_queue', (_e, trackJson) => {
       const track = JSON.parse(trackJson);
       this._player.appendQueue(track);
+    });
+    ipcMain.handle('append_queue_many', (_e, tracksJson) => {
+      this._player.appendQueueMany(JSON.parse(tracksJson));
     });
     ipcMain.handle('remove_from_queue', (_e, index) => this._player.removeFromQueue(index));
     ipcMain.handle('reorder_queue', (_e, fromIndex, toIndex) => this._player.reorderQueue(fromIndex, toIndex));
@@ -1578,6 +1823,26 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
     ipcMain.handle('get_similar_recommendations', () => {
       return this._queryLibrary('similar_recommendations', () => this._lib.getSimilarRecommendations());
+    });
+    ipcMain.handle('get_roam_tracks', (_e, optsJson) => {
+      let opts = {};
+      try { opts = JSON.parse(optsJson || '{}') || {}; } catch { opts = {}; }
+      return this._queryLibrary('roam_tracks', () => this._lib.getRoamTracks(opts), [opts]);
+    });
+    // 漫游的「不喜欢」：记下名字，并从队列里去掉接下来还会播到的同名曲目
+    ipcMain.handle('add_roam_dislike', (_e, kind, name) => {
+      if (!this._lib.addRoamDislike(kind, name)) return _dump({ ok: false, removed: 0 });
+      const dislikes = this._lib.getRoamDislikes();
+      const queue = this._player.getQueue();
+      const cur = this._player.current_index;
+      let removed = 0;
+      for (let i = queue.length - 1; i > cur; i--) {
+        if (this._lib.isRoamDisliked(queue[i], dislikes)) {
+          this._player.removeFromQueue(i);
+          removed++;
+        }
+      }
+      return _dump({ ok: true, removed });
     });
 
     ipcMain.handle('get_playlists', () => _dump(this._lib.getPlaylists()));
@@ -2230,6 +2495,28 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
     });
 
+    // 关于页的开发人员 / 更多贡献者：GitHub 未登录接口限流很紧，结果缓存 10 分钟。
+    ipcMain.handle('get_contributors', async () => {
+      const now = Date.now();
+      if (_contributorsCache.list.length && now - _contributorsCache.at < CONTRIBUTORS_CACHE_MS) {
+        return _dump({ ok: true, list: _contributorsCache.list });
+      }
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      try {
+        const list = await _githubContributors(ctrl.signal);
+        if (list.length === 0) return _dump({ ok: false, list: [], error: 'no_contributors' });
+        _contributorsCache = { at: now, list };
+        return _dump({ ok: true, list });
+      } catch (e) {
+        const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
+        return _dump({ ok: false, list: [], error: aborted ? 'timeout' : 'network' });
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
     ipcMain.handle('get_diagnostic_info', () => {
       const os = require('os');
       const mem = process.memoryUsage();
@@ -2458,6 +2745,11 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
   isFloatingWindowUrl(url) {
     return /(^|[\\/])floating\.html([?#]|$)/.test(String(url || ''));
+  }
+
+  // 给主进程外围控制器（托盘菜单等）开/关迷你播放器用。
+  toggleFloatingWindow() {
+    this._toggleFloatingWindow();
   }
 
   // 给主进程外围控制器（切歌通知等）判断「用户是不是正在这个窗口里」用。

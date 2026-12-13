@@ -66,9 +66,15 @@
     /* 全窗口/影院视图：判据直接看播放面板是不是 fullscreen（两种模式都会加这个类） */
     var pane = document.getElementById('now-playing-pane');
     if (pane && pane.classList.contains('fullscreen')) {
-      if (pane.classList.contains('np-content-solo')) return LIMITS.npSolo;
-      if (pane.classList.contains('np-content-lyrics')) return LIMITS.npLyrics;
-      return LIMITS.npDuo;
+      var base = LIMITS.npDuo;
+      if (pane.classList.contains('np-content-solo')) base = LIMITS.npSolo;
+      else if (pane.classList.contains('np-content-lyrics')) base = LIMITS.npLyrics;
+      if (body.contains('roam-active')) {
+        /* 漫游：全窗口视图让出了侧栏那一列，阈值要跟着加回去 */
+        var nav = document.getElementById('nav-drawer');
+        return { width: base.width + (nav ? nav.offsetWidth + 16 : 96), height: base.height + 12 };
+      }
+      return base;
     }
 
     return LIMITS.page;

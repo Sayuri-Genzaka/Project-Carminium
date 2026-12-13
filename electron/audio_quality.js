@@ -95,7 +95,7 @@ function classify(info) {
 
   const sr = Number(info.sampleRate) || 0;
   const bits = Number(info.bits) || 0;
-  // 与 Apple Music 的分档一致：≤24bit/48kHz 算「无损」，超出算「高解析度无损」
+  // 分档：≤24bit/48kHz 算「无损」，超出算「高解析度无损」
   if (sr > 48000 || bits > 24) return 'hires';
   return 'lossless';
 }

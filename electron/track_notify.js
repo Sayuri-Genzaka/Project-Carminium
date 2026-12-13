@@ -149,7 +149,7 @@ class TrackNotifyController {
     const artist = String(track.artist || track.album_artist || '');
     const album = String(track.album || '');
 
-    // 版式对齐 Apple Music：标题＝歌名，正文＝「歌手 — 专辑」。
+    // 版式：标题＝歌名，正文＝「歌手 — 专辑」。
     let body = '';
     if (artist && album) body = `${artist} — ${album}`;
     else body = artist || album;

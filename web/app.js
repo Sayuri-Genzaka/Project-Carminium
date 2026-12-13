@@ -150,6 +150,43 @@
     return false;
   };
 
+  /* ---- AutoMix 节拍档案：给 UI 的节拍类效果（如 Logo 彩蛋的节拍器）取 BPM / 拍点网格 ---- */
+
+  function _tempoOf(profile, trackId) {
+    if (!profile || !profile.tempo || !profile.beats) return null;
+    var bpm = Number(profile.tempo.primary) || 0;
+    var times = profile.beats.timesMs;
+    if (!(bpm >= 30) || !times || !times.length) return null;
+    return {
+      trackId: trackId || profile.trackId || '',
+      bpm: bpm,
+      confidence: Number(profile.tempo.confidence) || 0,
+      times: times,
+      beatsPerBar: Number(profile.beats.beatsPerBar) || 4,
+      meterPhase: Number(profile.beats.meterPhase) || 0,
+    };
+  }
+
+  // 当前曲已经分析好的档案（AutoMix 开着时一定有）；没有就返回 null，调用方自行回退
+  App.getCurrentTempo = function () {
+    var track = App.state && App.state.currentTrack;
+    var id = (track && track.id) || '';
+    if (!_currentProfile || (_currentProfileId && id && _currentProfileId !== id)) return null;
+    return _tempoOf(_currentProfile, _currentProfileId || id);
+  };
+
+  // 当前曲还没有档案时向档案客户端要一份（命中内存 / 数据库缓存时立即返回）。
+  // 只给装饰性效果用，拿不到就当没有，不影响播放。
+  App.ensureCurrentTempo = function () {
+    var track = App.state && App.state.currentTrack;
+    var id = (track && track.id) || '';
+    if (_currentProfile && (!id || _currentProfileId === id)) return Promise.resolve(_tempoOf(_currentProfile, id));
+    if (!id || !_profileClient) return Promise.resolve(null);
+    return _profileClient.ensure(_profileTrackFromQueue(track), { priority: 3 }).then(function (profile) {
+      return profile ? _tempoOf(profile, id) : null;
+    });
+  };
+
   App.prefetchArtistImages = function () {
     const list = (App.state && App.state.allArtists) || [];
     if (!list.length) return;
@@ -340,6 +377,7 @@
             }
             App.prefetchArtistImages();
             App.prefetchArtistAliases();
+            if (App.titleAlias) App.titleAlias.sync();
             var _c = document.getElementById('page-container');
             if (App.state.currentPage === 'music') App.pages.music.render(_c);
             if (App.state.currentPage === 'your_mix' && App.pages.your_mix) App.pages.your_mix.render(_c);
@@ -398,14 +436,10 @@
               App.nowPlaying.updateAudioMode(!!s.wasapi_exclusive);
             }
 
-            if (s.ui_font !== undefined) {
-              _applyUiFont(s.ui_font || '');
-            }
-
-            if (s.ui_jp_font !== undefined || s.lyrics_jp_font !== undefined) {
-              if (App.utils && App.utils.applyJpUiFont) {
-                App.utils.applyJpUiFont(!!s.ui_jp_font, s.lyrics_jp_font || '');
-              }
+            if (s.custom_font_enabled !== undefined || s.ui_font !== undefined ||
+                s.ui_jp_font !== undefined || s.lyrics_font !== undefined ||
+                s.lyrics_jp_font !== undefined || s.lyrics_jp_use_distinct !== undefined) {
+              _applyFontsFromSettings(s);
             }
 
             if (s.mini_player_lyrics !== undefined && App.nowPlaying &&
@@ -453,6 +487,10 @@
 
             if (s.acrylic_background !== undefined) {
               App.applyAcrylicBackground(!!s.acrylic_background);
+            }
+
+            if (s.titlebar_icon_style !== undefined && App.titlebar && App.titlebar.setWindowIconStyle) {
+              App.titlebar.setWindowIconStyle(s.titlebar_icon_style);
             }
 
             if (s.language !== undefined && App.i18n && App.i18n.getLang() !== s.language) {
@@ -580,6 +618,7 @@
         App.refreshLibraryCache().then(function () {
           App.prefetchArtistImages();
           App.prefetchArtistAliases();
+          if (App.titleAlias) App.titleAlias.sync();
           return _fetchInitialState();
         }).then(function () {
 
@@ -744,6 +783,41 @@
     }
   }
 
+  // 字体类设置快照：settings_changed 推来的是增量，解析实际字体前要先合并。
+  var _fontSettings = {
+    custom_font_enabled: true,
+    ui_font: '',
+    ui_jp_font: true,
+    lyrics_font: '',
+    lyrics_jp_font: '',
+    lyrics_jp_use_distinct: true,
+  };
+  var _FONT_KEYS = [
+    'custom_font_enabled', 'ui_font', 'ui_jp_font',
+    'lyrics_font', 'lyrics_jp_font', 'lyrics_jp_use_distinct',
+  ];
+
+  function _applyFontsFromSettings(patch) {
+    if (patch) {
+      for (var i = 0; i < _FONT_KEYS.length; i++) {
+        var k = _FONT_KEYS[i];
+        if (patch[k] !== undefined) _fontSettings[k] = patch[k];
+      }
+    }
+    if (!App.utils || !App.utils.resolveFontSettings) return;
+    var r = App.utils.resolveFontSettings(_fontSettings);
+    _applyUiFont(r.uiFont);
+    if (App.utils.applyJpUiFont) App.utils.applyJpUiFont(r.jpEnabled, r.jpFont);
+    if (App.nowPlaying && App.nowPlaying.refreshLyricsFont) {
+      App.nowPlaying.refreshLyricsFont(r.lyricsFont, r.jpFont);
+    }
+    if (App.nowPlaying && App.nowPlaying.refreshLyricsJpDistinct) {
+      App.nowPlaying.refreshLyricsJpDistinct(r.jpDistinct);
+    }
+  }
+
+  App.applyFontsFromSettings = _applyFontsFromSettings;
+
   function _watchThemeForIconSync() {
     var lastTheme = null;
     function notify() {
@@ -839,16 +913,17 @@
 
       _initAcrylicBackground(!!settings.acrylic_background);
 
-      _applyUiFont(settings.ui_font || '');
-      if (App.utils && App.utils.applyJpUiFont) {
-        App.utils.applyJpUiFont(!!settings.ui_jp_font, settings.lyrics_jp_font || '');
-      }
+      _applyFontsFromSettings(settings);
 
       if (App.i18n && settings.language) {
         App.i18n.init(settings.language);
       }
 
       if (App.appIdentity) App.appIdentity.apply(settings.app_display_name);
+
+      if (App.titlebar && App.titlebar.setWindowIconStyle && settings.titlebar_icon_style !== undefined) {
+        App.titlebar.setWindowIconStyle(settings.titlebar_icon_style);
+      }
 
       App.state.isExclusive = !!settings.wasapi_exclusive;
 
@@ -1040,6 +1115,7 @@
     App.state.queue = data.queue || [];
     App.state.currentQueueIndex = data.current_index;
     App.nowPlaying.updateQueue(App.state.queue, App.state.currentQueueIndex);
+    if (App.roam) App.roam.onQueueChanged();
   }
 
   function _onLikedChanged(liked) {
@@ -1067,6 +1143,10 @@
   let pageSwapTimer = null;
 
   App.goBack = function () {
+    if (App.roam && App.roam.isActive()) {
+      App.roam.exit();
+      return;
+    }
     if (App.navHistory.length > 1) {
       App.navHistory.pop();
       var prevPage = App.navHistory[App.navHistory.length - 1];
@@ -1082,6 +1162,9 @@
   };
 
   function navigate(pageId, params) {
+
+    // 漫游不是页面：翻到别处时先把它收起来，底下的页面才露出来
+    if (App.roam) App.roam.exit();
 
     if (!App.navHistorySuppress) {
       App.navHistory.push(pageId);
@@ -1101,6 +1184,14 @@
     }
 
     const container = document.getElementById('page-container');
+
+    // 离开当前页时先让页面释放虚拟列表、观察器和离屏封面引用，
+    // 否则旧页面的节点要等到下一次回到该页才被回收。
+    const leavingPage = App.state.currentPage;
+    if (leavingPage && leavingPage !== pageId && App.pages[leavingPage] &&
+        typeof App.pages[leavingPage].releaseMemory === 'function') {
+      try { App.pages[leavingPage].releaseMemory(); } catch (e) {  }
+    }
 
     App.scrollMemory.save(App.state.currentPage);
 
@@ -1356,13 +1447,6 @@
       }
     });
   });
-
-  const titleBarSettings = document.getElementById('title-bar-settings');
-  if (titleBarSettings) {
-    titleBarSettings.addEventListener('click', function () {
-      navigate('settings');
-    });
-  }
 
   const playlistsNavBtn = document.getElementById('nav-playlists');
   const playlistsSubmenu = document.getElementById('nav-playlists-submenu');
@@ -1757,14 +1841,14 @@
       App.nowPlaying.showTransition(false);
       App.nowPlaying.setTrackInfoHidden(false);
     };
-    _audioEngine.onCrossfadeComplete = function (positionMs) {
+    _audioEngine.onCrossfadeComplete = function (positionMs, durationMs) {
       _skipNextTrackGlitch = true;
 
       App.nowPlaying.clearTransitionPoint();
       App.nowPlaying.setTrackInfoHidden(false);
 
       _crossfadeSwitchPending = true;
-      window.__electronAPI.sendAudioCrossfadeComplete(positionMs);
+      window.__electronAPI.sendAudioCrossfadeComplete(positionMs, durationMs);
 
       setTimeout(function () { _crossfadeSwitchPending = false; }, 2000);
     };
@@ -1772,11 +1856,12 @@
 
       window.__electronAPI.sendAudioEnded();
     };
-    _audioEngine.onGaplessSwitch = function () {
+    _audioEngine.onGaplessSwitch = function (positionMs, durationMs) {
 
       _skipNextTrackGlitch = true;
       _gaplessSwitchPending = true;
-      window.__electronAPI.sendAudioGaplessSwitch();
+      // 位置与时长都由引擎给出：无缝直切按规划的入轨偏移进场，不是从 0 开始
+      window.__electronAPI.sendAudioGaplessSwitch(positionMs, durationMs);
 
       setTimeout(function () { _gaplessSwitchPending = false; }, 2000);
     };
@@ -1837,9 +1922,17 @@
             });
           case 'play':
 
-            // 人声分离需要从媒体服务器按 trackId 取原始文件
-            _audioEngine.setVocalTrack(cmd.trackId || '');
-            _audioEngine.playCurrent(cmd.filePath, cmd.durationMs, cmd.seekOffsetMs, cmd.paused);
+            if (cmd.streaming) {
+              // 流式曲目由紧随其后的 play_streaming 建节点，这里只清掉上一首的
+              // 节点与缓冲并记下新曲目信息，避免新 PCM 被塞进旧节点。
+              // 人声分离按 trackId 从媒体服务器取原始文件，与本地是否流式无关。
+              _audioEngine.setVocalTrack(cmd.trackId || '');
+              _audioEngine.prepareStreaming(cmd.filePath, cmd.durationMs, cmd.seekOffsetMs);
+            } else {
+              // 人声分离需要从媒体服务器按 trackId 取原始文件
+              _audioEngine.setVocalTrack(cmd.trackId || '');
+              _audioEngine.playCurrent(cmd.filePath, cmd.durationMs, cmd.seekOffsetMs, cmd.paused);
+            }
 
             _applyTrackLoudness(cmd.filePath, cmd.trackId);
 
@@ -1849,10 +1942,12 @@
             break;
           case 'play_streaming':
 
-            // 流式/ffmpeg 路径没有可直接读取的整文件，模型分离不适用
-            _audioEngine.setVocalTrack('');
+            // 模型分离按 trackId 从媒体服务器取原始文件，流式同样适用；
+            // 结果以分块 stem 喂进流式节点，播放侧不持有整轨 PCM。
+            if (cmd.trackId !== undefined) _audioEngine.setVocalTrack(cmd.trackId || '');
             _audioEngine.playStreaming(cmd.durationMs, cmd.seekOffsetMs, cmd.paused,
-              cmd.channels ? { channels: cmd.channels, layout: cmd.layout } : null);
+              cmd.channels ? { channels: cmd.channels, layout: cmd.layout } : null,
+              cmd.filePath);
 
             _applyTrackLoudness(cmd.filePath, cmd.trackId);
 
@@ -1867,7 +1962,7 @@
             _audioEngine.pause();
             break;
           case 'resume':
-            _audioEngine.resume();
+            _audioEngine.resume(cmd.restream ? cmd.positionMs : null);
             break;
           case 'seek':
             _audioEngine.seek(cmd.positionMs, cmd.durationMs);
@@ -1932,6 +2027,11 @@
       if (channel === 'main') _audioEngine.setMainFfmpegFinished(finished);
       else _audioEngine.setNextFfmpegFinished(finished);
     });
+    if (window.__electronAPI.onAudioPromoted) {
+      window.__electronAPI.onAudioPromoted(function () {
+        _audioEngine.notifyMainPromoted();
+      });
+    }
 
     console.log('[app] AudioEngine bridge connected');
 

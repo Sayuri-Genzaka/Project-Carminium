@@ -17,6 +17,12 @@
       pause: '暂停',
       like: '收藏此曲目',
       liked: '取消收藏',
+      shuffle: '随机播放',
+      orderOff: '顺序播放',
+      orderAll: '列表循环',
+      orderOne: '单曲循环',
+      floating: '浮窗',
+      desktopLyrics: '桌面歌词',
       show: '显示主窗口',
       settings: '设置',
       quit: '退出 Carminium',
@@ -31,6 +37,12 @@
       pause: '暫停',
       like: '喜歡這首',
       liked: '取消喜歡',
+      shuffle: '隨機播放',
+      orderOff: '順序播放',
+      orderAll: '清單循環',
+      orderOne: '單曲循環',
+      floating: '浮動視窗',
+      desktopLyrics: '桌面歌詞',
       show: '顯示主介面',
       settings: '設定',
       quit: '結束 Carminium',
@@ -45,6 +57,12 @@
       pause: '一時停止',
       like: 'お気に入り',
       liked: 'お気に入りを解除',
+      shuffle: 'シャッフル再生',
+      orderOff: '順番に再生',
+      orderAll: 'リストをリピート',
+      orderOne: '1曲リピート',
+      floating: 'ミニウィンドウ',
+      desktopLyrics: 'デスクトップ歌詞',
       show: 'メイン画面を表示',
       settings: '設定',
       quit: 'Carminium を終了',
@@ -59,6 +77,12 @@
       pause: 'Pause',
       like: 'Like this track',
       liked: 'Remove like',
+      shuffle: 'Shuffle',
+      orderOff: 'In order',
+      orderAll: 'Repeat all',
+      orderOne: 'Repeat one',
+      floating: 'Mini Window',
+      desktopLyrics: 'Desktop lyrics',
       show: 'Show main window',
       settings: 'Settings',
       quit: 'Quit Carminium',
@@ -73,6 +97,12 @@
       pause: 'Пауза',
       like: 'Нравится',
       liked: 'Убрать отметку',
+      shuffle: 'Случайный порядок',
+      orderOff: 'По порядку',
+      orderAll: 'Повторять список',
+      orderOne: 'Повторять трек',
+      floating: 'Мини-окно',
+      desktopLyrics: 'Текст на рабочем столе',
       show: 'Открыть окно',
       settings: 'Настройки',
       quit: 'Выйти из Carminium',
@@ -81,7 +111,7 @@
   };
 
   var JP_KANA_RE = /[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\uFF66-\uFF9D]/;
-  var JP_UI_DEFAULT_STACK = ['Yu Gothic UI', 'Yu Gothic', 'Hiragino Kaku Gothic ProN', 'Meiryo', 'MS PGothic', 'sans-serif'];
+  var JP_UI_DEFAULT_STACK = ['Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans Japanese VF', 'MiSans VF', 'MiSans Korean VF', 'Yu Gothic UI', 'Yu Gothic', 'Hiragino Kaku Gothic ProN', 'Meiryo', 'MS PGothic', 'Noto Sans SC', 'Noto Sans', 'sans-serif'];
 
   var state = null;
   var lang = 'zh-CN';
@@ -89,11 +119,13 @@
   var pendingMeasure = 0;
 
   var grpNp = null;
+  var grpExtras = null;
   var grpActions = null;
   var grpQuit = null;
   var headerEl = null;
   var progressEl = null;
   var ctrl = null;       // { like, likeIcon, prev, play, playIcon, next }
+  var extras = {};       // shuffle / repeat / floating / desktop_lyrics → { row, label, icon, check }
   var actions = {};      // show / settings / quit → { row, label }
 
   // ── 小工具 ───────────────────────────────────────────────────────────
@@ -166,11 +198,14 @@
   function buildGroups() {
     shell.innerHTML = '';
     grpNp = el('div', 'md-seglist');
+    grpExtras = el('div', 'md-seglist');
     grpActions = el('div', 'md-seglist');
     grpQuit = el('div', 'md-seglist');
     shell.appendChild(grpNp);
+    shell.appendChild(grpExtras);
     shell.appendChild(grpActions);
     shell.appendChild(grpQuit);
+    buildExtras();
     buildActions();
     buildQuit();
   }
@@ -260,18 +295,65 @@
   function makeRow(action, icon, label, opts) {
     opts = opts || {};
     var row = el('div', 'context-menu-item' + (opts.danger ? ' danger' : ''));
-    row.setAttribute('role', 'menuitem');
+    row.setAttribute('role', opts.check ? 'menuitemcheckbox' : 'menuitem');
+    if (opts.check) row.setAttribute('aria-checked', 'false');
     row.tabIndex = 0;
     row.dataset.action = action;
     row.innerHTML =
       '<span class="material-symbols-rounded">' + icon + '</span>' +
-      '<span class="context-menu-text"></span>';
+      '<span class="context-menu-text"></span>' +
+      (opts.check ? '<span class="material-symbols-rounded context-menu-check">check</span>' : '');
     row.querySelector('.context-menu-text').textContent = label;
     row.addEventListener('click', function () { run(action); });
     row.addEventListener('keydown', function (e) {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); run(action); }
     });
     return row;
+  }
+
+  function setChecked(entry, on) {
+    if (!entry) return;
+    // .material-symbols-rounded 自带 display:inline-flex，[hidden] 压不住，直接改行内样式
+    if (entry.check) entry.check.style.display = on ? '' : 'none';
+    entry.row.setAttribute('aria-checked', on ? 'true' : 'false');
+  }
+
+  // 播放模式 + 两个开关（浮窗 / 桌面歌词）：一行一个切换键
+  function buildExtras() {
+    extras = {};
+    grpExtras.innerHTML = '';
+
+    var shuffle = makeRow('shuffle', 'shuffle', t('shuffle'), { check: true });
+    extras.shuffle = {
+      row: shuffle,
+      label: shuffle.querySelector('.context-menu-text'),
+      check: shuffle.querySelector('.context-menu-check'),
+    };
+    grpExtras.appendChild(shuffle);
+
+    var repeat = makeRow('repeat', 'format_list_numbered', t('orderOff'));
+    extras.repeat = {
+      row: repeat,
+      label: repeat.querySelector('.context-menu-text'),
+      icon: repeat.querySelector('.material-symbols-rounded'),
+    };
+    grpExtras.appendChild(repeat);
+
+    var floating = makeRow('floating', 'picture_in_picture', t('floating'), { check: true });
+    extras.floating = {
+      row: floating,
+      label: floating.querySelector('.context-menu-text'),
+      check: floating.querySelector('.context-menu-check'),
+    };
+    grpExtras.appendChild(floating);
+
+    var lyrics = makeRow('desktop_lyrics', 'lyrics', t('desktopLyrics'), { check: true });
+    extras.desktopLyrics = {
+      row: lyrics,
+      label: lyrics.querySelector('.context-menu-text'),
+      check: lyrics.querySelector('.context-menu-check'),
+    };
+    grpExtras.appendChild(lyrics);
   }
 
   function buildActions() {
@@ -390,6 +472,28 @@
       actions.quit.label.textContent = t('quit');
       actions.show.label.textContent = t('show');
       actions.settings.label.textContent = t('settings');
+    }
+
+    if (extras.shuffle) {
+      extras.shuffle.label.textContent = t('shuffle');
+      setChecked(extras.shuffle, !!next.shuffle);
+    }
+    if (extras.repeat) {
+      var rep = next.repeat === 'one' ? 'one' : (next.repeat === 'all' ? 'all' : 'off');
+      var repKey = { off: 'orderOff', all: 'orderAll', one: 'orderOne' }[rep];
+      extras.repeat.label.textContent = t(repKey);
+      extras.repeat.icon.textContent = rep === 'one'
+        ? 'repeat_one'
+        : (rep === 'all' ? 'repeat' : 'format_list_numbered');
+      extras.repeat.row.setAttribute('aria-label', t(repKey));
+    }
+    if (extras.floating) {
+      extras.floating.label.textContent = t('floating');
+      setChecked(extras.floating, !!next.floating);
+    }
+    if (extras.desktopLyrics) {
+      extras.desktopLyrics.label.textContent = t('desktopLyrics');
+      setChecked(extras.desktopLyrics, !!next.desktopLyrics);
     }
 
     if (ctrl) {

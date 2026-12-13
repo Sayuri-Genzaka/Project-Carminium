@@ -6,6 +6,7 @@ const {
   app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, screen, ipcMain,
 } = require('electron');
 const AppDisplayName = require('./app_display_name');
+const { DEFAULT_FONT_STACK_CN, DEFAULT_FONT_STACK_JP } = require('./settings');
 
 // ── 托盘常驻 + M3E 弹出菜单 ────────────────────────────────────────────────
 // 原生 Tray 菜单（Menu.popup）完全没有样式控制权，只能拿到系统外观。
@@ -22,6 +23,12 @@ const POPUP_WIDTH = 300;
 const POPUP_PADDING = 18;
 const POPUP_GAP = 10;        // 菜单与任务栏/屏幕边缘的距离
 const REOPEN_GUARD_MS = 250; // blur 收起后立刻再点托盘，当成「关掉」而不是「重开」
+
+// 'all' → 'All'：拼 _labels() 里的 orderAll / orderOne / orderOff 键
+function cap(s) {
+  const v = String(s || '');
+  return v.charAt(0).toUpperCase() + v.slice(1);
+}
 
 // 与 web/pages/context_menu.js 的 _tintHsl 同口径：封面主色 → 菜单光晕种子
 function tintHsl(rgb) {
@@ -48,6 +55,7 @@ class TrayController {
     this._player = player;
     this._settings = settings;
     this._deps = deps || {};
+    this._bridge = null;
     this._displayName = AppDisplayName.nameFor(settings.get('app_display_name', 'project'));
 
     this._tray = null;
@@ -70,6 +78,8 @@ class TrayController {
     player.on('track_changed', this._onPlayerChange);
     player.on('state_changed', this._onPlayerChange);
     player.on('liked_changed', this._onPlayerChange);
+    player.on('shuffle_changed', this._onPlayerChange);
+    player.on('repeat_changed', this._onPlayerChange);
     player.on('position_changed', this._onPlayerTick);
   }
 
@@ -84,7 +94,10 @@ class TrayController {
 
   setBridge(bridge) {
     if (!bridge) return;
+    this._bridge = bridge;
     bridge.on('settings_changed', (json) => this._onSettingsChanged(json));
+    // 迷你播放器被关掉（或被系统关闭）后，菜单里的「浮窗」勾选状态要跟着变
+    bridge.on('floating_window_closed', () => this._refresh(true));
   }
 
   start() {
@@ -114,8 +127,10 @@ class TrayController {
       }
     }
     if ('language' in data) this._refresh(true);
-    if ('ui_font' in data || 'ui_jp_font' in data || 'lyrics_jp_font' in data) this._refresh(true);
+    if ('ui_font' in data || 'ui_jp_font' in data || 'lyrics_jp_font' in data ||
+        'custom_font_enabled' in data) this._refresh(true);
     if ('wave_progress' in data) this._refresh(true);
+    if ('desktop_lyrics' in data) this._refresh(true);
   }
 
   // ── Tray ────────────────────────────────────────────────────────────
@@ -283,7 +298,6 @@ class TrayController {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: false,
-        backgroundThrottling: false,
       },
     };
   }
@@ -457,12 +471,25 @@ class TrayController {
       palette: this._palette,
       tint: this._tint || '',
       language: this._settings.get('language', 'zh-CN'),
-      // 界面字体：托盘窗口是独立 origin，拿不到主界面写在 <html> 上的 --ui-font
-      uiFont: this._settings.get('ui_font', '') || '',
-      jpFont: this._settings.get('ui_jp_font', false) === true,
-      jpFontList: this._settings.get('lyrics_jp_font', '') || '',
+      // 界面字体：托盘窗口是独立 origin，拿不到主界面写在 <html> 上的 --ui-font。
+      // 关闭自定义字体时直接下发内置规则集。
+      uiFont: this._settings.get('custom_font_enabled', true) !== false
+        ? (this._settings.get('ui_font', '') || '')
+        : DEFAULT_FONT_STACK_CN,
+      jpFont: this._settings.get('custom_font_enabled', true) !== false
+        ? (this._settings.get('ui_jp_font', true) === true)
+        : true,
+      jpFontList: this._settings.get('custom_font_enabled', true) !== false
+        ? (this._settings.get('lyrics_jp_font', '') || '')
+        : DEFAULT_FONT_STACK_JP,
       playing: !!(p && p.isPlaying),
       liked: !!(p && p.isCurrentLiked),
+      shuffle: !!(p && p.shuffle),
+      repeat: (p && p.repeat) || 'off',
+      // 桌面歌词的真相在设置里；浮窗看主进程有没有活着的迷你播放器
+      desktopLyrics: this._settings.get('desktop_lyrics', false) === true,
+      floating: !!(this._bridge && typeof this._bridge.floatingWindow === 'function'
+        && this._bridge.floatingWindow()),
       progress: duration > 0 ? Math.max(0, Math.min(1, position / duration)) : 0,
       // 跟随「设置 → 波形进度条」：托盘里的进度条照正在播放页那条走，同一个开关
       wave: this._settings.get('wave_progress', true) !== false,
@@ -553,6 +580,32 @@ class TrayController {
         case 'like':
           if (p) p.toggleLiked();
           break;
+        case 'shuffle':
+          if (p) {
+            const on = !p.shuffle;
+            p.setShuffle(on);
+            try { this._settings.set('shuffle', on); } catch {  }
+          }
+          break;
+        case 'repeat':
+          if (p) {
+            const order = ['off', 'all', 'one'];
+            const mode = order[(order.indexOf(p.repeat) + 1) % order.length];
+            p.setRepeat(mode);
+            try { this._settings.set('repeat', mode); } catch {  }
+          }
+          break;
+        case 'floating':
+          this._hidePopup();
+          if (this._bridge && this._bridge.toggleFloatingWindow) this._bridge.toggleFloatingWindow();
+          break;
+        case 'desktop_lyrics': {
+          const on = this._settings.get('desktop_lyrics', false) !== true;
+          try { this._settings.set('desktop_lyrics', on); } catch {  }
+          // 落盘后广播全量设置：主窗标题栏/设置页/桌面歌词窗口都吃这一条通道
+          if (this._bridge && this._bridge.broadcastSettings) this._bridge.broadcastSettings();
+          break;
+        }
         case 'show':
           this._hidePopup();
           if (this._deps.showMain) this._deps.showMain();
@@ -572,7 +625,8 @@ class TrayController {
     } catch (e) {
       console.warn('[tray] 动作执行失败:', action, e.message);
     }
-    if (action === 'prev' || action === 'next' || action === 'toggle' || action === 'like') {
+    if (action === 'prev' || action === 'next' || action === 'toggle' || action === 'like'
+      || action === 'shuffle' || action === 'repeat' || action === 'desktop_lyrics') {
       // player 事件是异步回来的，先同步重推一次让菜单立刻响应
       setTimeout(() => this._sendState(true), 30);
     }
@@ -666,6 +720,31 @@ class TrayController {
       { label: p && p.isPlaying ? L.pause : L.play, click: () => this._handleAction('toggle') },
       { label: L.next, click: () => p && p.nextTrack() },
       { type: 'separator' },
+      {
+        label: L.shuffle,
+        type: 'checkbox',
+        checked: !!(p && p.shuffle),
+        click: () => this._handleAction('shuffle'),
+      },
+      {
+        label: L.repeat + ' · ' + L['order' + cap((p && p.repeat) || 'off')],
+        click: () => this._handleAction('repeat'),
+      },
+      { type: 'separator' },
+      {
+        label: L.floating,
+        type: 'checkbox',
+        checked: !!(this._bridge && typeof this._bridge.floatingWindow === 'function'
+          && this._bridge.floatingWindow()),
+        click: () => this._handleAction('floating'),
+      },
+      {
+        label: L.desktopLyrics,
+        type: 'checkbox',
+        checked: this._settings.get('desktop_lyrics', false) === true,
+        click: () => this._handleAction('desktop_lyrics'),
+      },
+      { type: 'separator' },
       { label: L.show, click: () => this._deps.showMain && this._deps.showMain() },
       { label: L.settings, click: () => this._deps.showMain && this._deps.showMain('settings') },
       { type: 'separator' },
@@ -677,11 +756,41 @@ class TrayController {
   _labels() {
     const lang = this._settings.get('language', 'zh-CN');
     const dict = {
-      'zh-CN': { prev: '上一首', next: '下一首', play: '播放', pause: '暂停', show: '显示主窗口', settings: '设置', quit: '退出 Carminium' },
-      'zh-TW': { prev: '上一首', next: '下一首', play: '播放', pause: '暫停', show: '顯示主介面', settings: '設定', quit: '結束 Carminium' },
-      ja: { prev: '前の曲', next: '次の曲', play: '再生', pause: '一時停止', show: 'メイン画面を表示', settings: '設定', quit: 'Carminium を終了' },
-      en: { prev: 'Previous', next: 'Next', play: 'Play', pause: 'Pause', show: 'Show main window', settings: 'Settings', quit: 'Quit Carminium' },
-      ru: { prev: 'Предыдущий', next: 'Следующий', play: 'Воспроизвести', pause: 'Пауза', show: 'Открыть окно', settings: 'Настройки', quit: 'Выйти из Carminium' },
+      'zh-CN': {
+        prev: '上一首', next: '下一首', play: '播放', pause: '暂停',
+        shuffle: '随机播放', repeat: '播放模式',
+        orderOff: '顺序播放', orderAll: '列表循环', orderOne: '单曲循环',
+        floating: '浮窗', desktopLyrics: '桌面歌词',
+        show: '显示主窗口', settings: '设置', quit: '退出 Carminium',
+      },
+      'zh-TW': {
+        prev: '上一首', next: '下一首', play: '播放', pause: '暫停',
+        shuffle: '隨機播放', repeat: '播放模式',
+        orderOff: '順序播放', orderAll: '清單循環', orderOne: '單曲循環',
+        floating: '浮動視窗', desktopLyrics: '桌面歌詞',
+        show: '顯示主介面', settings: '設定', quit: '結束 Carminium',
+      },
+      ja: {
+        prev: '前の曲', next: '次の曲', play: '再生', pause: '一時停止',
+        shuffle: 'シャッフル再生', repeat: '再生モード',
+        orderOff: '順番に再生', orderAll: 'リストをリピート', orderOne: '1曲リピート',
+        floating: 'ミニウィンドウ', desktopLyrics: 'デスクトップ歌詞',
+        show: 'メイン画面を表示', settings: '設定', quit: 'Carminium を終了',
+      },
+      en: {
+        prev: 'Previous', next: 'Next', play: 'Play', pause: 'Pause',
+        shuffle: 'Shuffle', repeat: 'Play mode',
+        orderOff: 'In order', orderAll: 'Repeat all', orderOne: 'Repeat one',
+        floating: 'Mini Window', desktopLyrics: 'Desktop lyrics',
+        show: 'Show main window', settings: 'Settings', quit: 'Quit Carminium',
+      },
+      ru: {
+        prev: 'Предыдущий', next: 'Следующий', play: 'Воспроизвести', pause: 'Пауза',
+        shuffle: 'Случайный порядок', repeat: 'Режим воспроизведения',
+        orderOff: 'По порядку', orderAll: 'Повторять список', orderOne: 'Повторять трек',
+        floating: 'Мини-окно', desktopLyrics: 'Текст на рабочем столе',
+        show: 'Открыть окно', settings: 'Настройки', quit: 'Выйти из Carminium',
+      },
     };
     return dict[lang] || dict['zh-CN'];
   }
@@ -698,6 +807,8 @@ class TrayController {
       this._player.removeListener('track_changed', this._onPlayerChange);
       this._player.removeListener('state_changed', this._onPlayerChange);
       this._player.removeListener('liked_changed', this._onPlayerChange);
+      this._player.removeListener('shuffle_changed', this._onPlayerChange);
+      this._player.removeListener('repeat_changed', this._onPlayerChange);
       this._player.removeListener('position_changed', this._onPlayerTick);
     } catch {  }
     this._destroyPopup();
