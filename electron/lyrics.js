@@ -2,6 +2,7 @@
 
 const https = require('https');
 const http = require('http');
+const zlib = require('zlib');
 const { URL } = require('url');
 const _qrcDecrypt = require('./qrc_decrypt');
 
@@ -20,6 +21,15 @@ const TIMEOUT = 8000;
 const TIME_RE = /\[(\d{2}):(\d{2})(?:[\.:](\d{2,3}))?\]/g;
 
 const _fetchCache = new Map();
+const FETCH_CACHE_MAX = 80;
+
+function _cacheLyrics(key, value) {
+  _fetchCache.delete(key);
+  _fetchCache.set(key, value);
+  while (_fetchCache.size > FETCH_CACHE_MAX) {
+    _fetchCache.delete(_fetchCache.keys().next().value);
+  }
+}
 
 
 function _request(urlStr, { method = 'GET', body = null, headers = null, json = false } = {}) {
@@ -317,6 +327,267 @@ function _qrcToEnhancedLrc(qrcText) {
 }
 
 
+// ─── 酷狗音乐 ────────────────────────────────────────────────────────────────
+// 搜索用 mobilecdn 的 v3 接口拿 hash；取词先 krcs 按 hash 找候选（id + accesskey），
+// 再下载歌词：优先 krc（逐词，XOR + zlib 解压），失败回退 lrc（逐行）。
+
+// mobilecdn 的 HTTPS 证书与 CDN 域名不匹配，优先走 mobiles，失败再退回 mobilecdn 的 HTTP
+const KUGOU_SEARCH_URLS = [
+  'https://mobiles.kugou.com/api/v3/search/song',
+  'http://mobilecdn.kugou.com/api/v3/search/song',
+];
+const KUGOU_LYRIC_SEARCH_URL = 'https://krcs.kugou.com/search';
+const KUGOU_LYRIC_DOWNLOAD_URL = 'https://lyrics.kugou.com/download';
+const KUGOU_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
+    'AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'Chrome/120.0.0.0 Safari/537.36',
+  'Referer': 'https://www.kugou.com/',
+};
+const KRC_KEY = [
+  0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
+  0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
+];
+
+async function searchKugou(query) {
+  if (!query || !query.trim()) {
+    return JSON.stringify({ songs: [], error: null });
+  }
+  const qs =
+    '?format=json&keyword=' + encodeURIComponent(query) +
+    '&page=1&pagesize=20&showtype=1';
+  let lastErr = null;
+  for (const base of KUGOU_SEARCH_URLS) {
+    try {
+      const raw = await _request(base + qs, { headers: KUGOU_HEADERS });
+      const result = JSON.parse(raw);
+      const list = (result && result.data && result.data.info) || [];
+      const songs = list.map((s) => ({
+        id: String(s.hash || ''),
+        name: s.songname || '',
+        artist: s.singername || '',
+        album: s.album_name || s.albumname || '',
+        duration: (s.duration || 0) * 1000,
+      })).filter((s) => s.id);
+      return JSON.stringify({ songs, error: null });
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  return JSON.stringify({ songs: [], error: String(lastErr) });
+}
+
+async function fetchKugouLyrics(songHash) {
+  try {
+    const hash = String(songHash || '').trim();
+    if (!hash) {
+      return JSON.stringify({
+        lyrics: '',
+        has_translation: false,
+        has_romaji: false,
+        error: 'empty hash',
+      });
+    }
+    const searchUrl =
+      KUGOU_LYRIC_SEARCH_URL +
+      '?ver=1&man=yes&client=pc&keyword=&duration=&hash=' + encodeURIComponent(hash);
+    const raw = await _request(searchUrl, { headers: KUGOU_HEADERS });
+    const result = JSON.parse(raw);
+    const candidates = (result && result.candidates) || [];
+    if (candidates.length === 0) {
+      return JSON.stringify({
+        lyrics: '',
+        has_translation: false,
+        has_romaji: false,
+        error: 'not found',
+      });
+    }
+
+    const cand = candidates[0];
+    const dlBase =
+      KUGOU_LYRIC_DOWNLOAD_URL +
+      '?ver=1&client=pc&id=' + encodeURIComponent(cand.id) +
+      '&accesskey=' + encodeURIComponent(cand.accesskey);
+
+    let lastErr = 'not found';
+    for (const fmt of ['krc', 'lrc']) {
+      try {
+        const dlRaw = await _request(
+          dlBase + '&fmt=' + fmt + '&charset=utf8',
+          { headers: KUGOU_HEADERS },
+        );
+        const dl = JSON.parse(dlRaw);
+        if (dl.status !== 200 || !dl.content) {
+          lastErr = 'download status ' + dl.status;
+          continue;
+        }
+        const buf = Buffer.from(dl.content, 'base64');
+        if (fmt === 'krc') {
+          const conv = _krcToEnhancedLrc(_krcDecrypt(buf));
+          if (!conv.lrc.trim()) continue;
+          return JSON.stringify({
+            lyrics: conv.lrc,
+            has_translation: conv.hasTranslation,
+            has_romaji: conv.hasRomaji,
+            error: null,
+          });
+        }
+        const text = buf.toString('utf8');
+        if (!text.trim()) continue;
+        return JSON.stringify({
+          lyrics: _combineLrc(text, '', ''),
+          has_translation: false,
+          has_romaji: false,
+          error: null,
+        });
+      } catch (e) {
+        lastErr = String(e);
+      }
+    }
+
+    return JSON.stringify({
+      lyrics: '',
+      has_translation: false,
+      has_romaji: false,
+      error: lastErr,
+    });
+  } catch (e) {
+    return JSON.stringify({
+      lyrics: '',
+      has_translation: false,
+      has_romaji: false,
+      error: String(e),
+    });
+  }
+}
+
+function _krcDecrypt(buf) {
+  if (!buf || buf.length <= 4) return '';
+  // 前 4 字节是明文头（krc1），之后是 XOR 加密的 zlib 数据
+  const dec = Buffer.from(buf.slice(4));
+  for (let i = 0; i < dec.length; i++) dec[i] ^= KRC_KEY[i % 16];
+  try {
+    return zlib.inflateSync(dec).toString('utf8');
+  } catch (e) {
+    try {
+      return zlib.inflateRawSync(dec).toString('utf8');
+    } catch (e2) {
+      return '';
+    }
+  }
+}
+
+function _krcToEnhancedLrc(krcText) {
+  const result = { lrc: '', hasTranslation: false, hasRomaji: false };
+  if (!krcText || !krcText.trim()) return result;
+
+  let offset = 0;
+  const om = krcText.match(/\[offset:\s*(-?\d+)\]/i);
+  if (om) offset = parseInt(om[1], 10) || 0;
+
+  const timedLines = krcText.split('\n')
+    .map((l) => l.trim())
+    .filter((l) => /^\[\d+,\d+\]/.test(l));
+  // 翻译/罗马音藏在 [language:<base64 JSON>] 里，按 timedLines 的下标逐行对应
+  const langs = _parseKrcLanguage(krcText, timedLines.length);
+
+  const outLines = [];
+  const headerRe = /^\[(\d+),(\d+)\]/;
+  const wordRe = /<(\d+),(\d+),\d*>([^<\r\n]*)/g;
+
+  for (let li = 0; li < timedLines.length; li++) {
+    const line = timedLines[li];
+    const hMatch = line.match(headerRe);
+    if (!hMatch) continue;
+
+    const lineStart = Math.max(0, parseInt(hMatch[1], 10) - offset);
+    const lineEnd = lineStart + (parseInt(hMatch[2], 10) || 0);
+    const content = line.slice(hMatch[0].length);
+
+    wordRe.lastIndex = 0;
+    const words = [];
+    let wMatch;
+    while ((wMatch = wordRe.exec(content)) !== null) {
+      // krc 的词时间是相对行首的偏移，第二个数是该词的演唱时长
+      words.push({
+        start: lineStart + (parseInt(wMatch[1], 10) || 0),
+        dur: parseInt(wMatch[2], 10) || 0,
+        text: wMatch[3] || '',
+      });
+    }
+
+    let originalText = '';
+    if (words.length === 0) {
+      const plain = content.trim();
+      if (plain) {
+        outLines.push(_formatTime(lineStart) + plain);
+        originalText = plain;
+      }
+    } else {
+      // 行时长会一直延到下一句开始（把间奏也算进去），结尾时间改用逐词算出的真实演唱结束点，
+      // 否则播放端按「上一句结束 → 下一句开始」找间奏时会被行时长填满，间奏永远不出现。
+      let vocalEnd = lineStart;
+      let lrcLine = _formatTime(lineStart);
+      for (const w of words) {
+        lrcLine += _formatWordTime(w.start) + w.text;
+        vocalEnd = Math.max(vocalEnd, w.start + w.dur);
+        originalText += w.text;
+      }
+      const lastStart = words[words.length - 1].start;
+      lrcLine += _formatWordTime(vocalEnd > lastStart ? vocalEnd : lineEnd);
+      outLines.push(lrcLine);
+      originalText = originalText.trim();
+    }
+
+    // 同时间戳追加音译行、翻译行：播放端按「原文 → 音译 → 翻译」配对
+    const roman = langs.roman ? langs.roman[li] : '';
+    const trans = langs.trans ? langs.trans[li] : '';
+    const hasRoman = roman && roman !== originalText;
+    const hasTrans = trans && trans !== originalText;
+    if (hasRoman) {
+      outLines.push(_formatTime(lineStart) + roman);
+      result.hasRomaji = true;
+    }
+    if (hasTrans) {
+      outLines.push(_formatTime(lineStart) + trans);
+      result.hasTranslation = true;
+    } else if (hasRoman) {
+      // 只有音译没有翻译时留一个空占位，否则播放端会把音译当成翻译
+      outLines.push(_formatTime(lineStart));
+    }
+  }
+
+  result.lrc = outLines.join('\n');
+  return result;
+}
+
+// 解析 [language:...]：content 里 type=1 是翻译、type=0 是罗马音，
+// lyricContent 与逐行时间轴一一对应。长度对不上就整体弃用，避免错位。
+function _parseKrcLanguage(krcText, timedCount) {
+  const empty = { trans: null, roman: null };
+  const lm = krcText.match(/^\[language:(.*)\]$/m);
+  if (!lm) return empty;
+  try {
+    const json = JSON.parse(Buffer.from(lm[1].trim(), 'base64').toString('utf8'));
+    const out = { trans: null, roman: null };
+    for (const item of json.content || []) {
+      if (!Array.isArray(item.lyricContent)) continue;
+      if (timedCount > 0 && item.lyricContent.length !== timedCount) continue;
+      const lines = item.lyricContent.map((arr) => {
+        if (Array.isArray(arr)) return arr.join('').trim();
+        return String(arr == null ? '' : arr).trim();
+      });
+      if (item.type === 1) out.trans = lines;
+      else if (item.type === 0) out.roman = lines;
+    }
+    return out;
+  } catch (e) {
+    return empty;
+  }
+}
+
+
 const LRCLIB_BASE = 'https://lrclib.net/api';
 
 async function searchLrclib(query) {
@@ -338,7 +609,7 @@ async function searchLrclib(query) {
     const songs = results.map((r) => {
       const songId = String(r.id);
       if (r.syncedLyrics || r.plainLyrics) {
-        _fetchCache.set('lrclib:' + songId, {
+        _cacheLyrics('lrclib:' + songId, {
           lyrics: r.syncedLyrics || r.plainLyrics || '',
           has_translation: false,
           has_romaji: false,
@@ -896,6 +1167,8 @@ async function searchLyrics(query, source) {
       return search(query);
     case 'qqmusic':
       return searchQQMusic(query);
+    case 'kugou':
+      return searchKugou(query);
     case 'lrclib':
       return searchLrclib(query);
     case 'amll':
@@ -911,6 +1184,8 @@ async function fetchLyricsById(songId, source) {
       return fetchLyrics(songId);
     case 'qqmusic':
       return fetchQQMusicLyrics(songId);
+    case 'kugou':
+      return fetchKugouLyrics(songId);
     case 'lrclib':
       return fetchLrclibLyrics(songId);
     case 'amll':
@@ -1144,6 +1419,8 @@ module.exports = {
   fetchLyricsById,
   searchQQMusic,
   fetchQQMusicLyrics,
+  searchKugou,
+  fetchKugouLyrics,
   searchLrclib,
   fetchLrclibLyrics,
   searchAMLldb,

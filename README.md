@@ -17,6 +17,14 @@ _此仓库存在的项目使用了 AI 工具进行辅助。_
 [![当前版本](https://img.shields.io/github/v/tag/Seirai-Haraguchi/Project-Carminium?include_prereleases&label=%E5%BD%93%E5%89%8D%E6%B5%8B%E8%AF%95%E7%89%88&color=yellow&style=for-the-badge)](https://github.com/Seirai-Haraguchi/Project-Carminium/releases)
 [![开源许可](https://img.shields.io/github/license/Seirai-Haraguchi/Project-Carminium?label=%E5%BC%80%E6%BA%90%E8%AE%B8%E5%8F%AF%E8%AF%81&style=for-the-badge)](https://github.com/Seirai-Haraguchi/Project-Carminium)
 [![下载量](https://img.shields.io/github/downloads/Seirai-Haraguchi/Project-Carminium/total.svg?label=%E4%B8%8B%E8%BD%BD%E9%87%8F&color=darkgreen&style=for-the-badge)](https://github.com/Seirai-Haraguchi/Project-Carminium/releases)
+
+<p>
+  <b>简体中文</b> ·
+  <a href="README.en.md">English</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.ru.md">Русский</a>
+</p>
 </div>
 
 ## 概述
@@ -33,11 +41,11 @@ Project Carminium 是一款把设计和好用放在第一位的音乐播放器�
 绝大多数、基本上所有格式都能播。（要是真碰上播不出来的，直接提 Issue 吧）
 
 ## 界面截图
-_这些截图是 2026 年 8 月 22 日截的，跟最新的 Release 可能有点出入。_
-| 探新界面 | 正在播放界面 |
+_这些截图是 2026 年 12 月 13 日截的，跟最新的 Release 可能有点出入。_
+| 发现界面 | 正在播放界面 |
 |---|---|
 | ![](docs/discover.png) | ![](docs/nowplaying.png) |
-| 艺人界面 | 专辑界面 |
+| 艺术家界面 | 专辑界面 |
 | ![](docs/artist.png) | ![](docs/album.png) |
 
 ## 许可证

@@ -416,6 +416,33 @@ impl PlayerState {
         self.emit_queue_changed(app);
     }
 
+    pub fn append_queue_many<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        db: &Arc<LibraryDb>,
+        tracks: Vec<Track>,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        let is_empty = {
+            let inner = self.inner.lock().unwrap();
+            inner.queue.is_empty()
+        };
+        if is_empty {
+            self.play_tracks(app, db, tracks, 0);
+            return;
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for t in tracks {
+                inner.queue.push(t.clone());
+                inner.original_queue.push(t);
+            }
+        }
+        self.emit_queue_changed(app);
+    }
+
     pub fn remove_from_queue<R: Runtime>(&self, app: &AppHandle<R>, index: usize) {
         {
             let mut inner = self.inner.lock().unwrap();

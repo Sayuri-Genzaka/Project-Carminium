@@ -1,11 +1,14 @@
 @font-face { font-family: 'Material Symbols Rounded'; font-style: normal; font-weight: 100 700; src: url(fonts/material-symbols-rounded.woff2) format('woff2'); }
 @font-face { font-family: 'Noto Sans SC'; font-style: normal; font-weight: 400; src: url(fonts/noto-sans-sc.woff2) format('woff2'); }
-@font-face { font-family: 'Roboto'; font-style: normal; font-weight: 400; font-display: swap; src: url(fonts/Roboto-Regular.woff2) format('woff2'); }
-@font-face { font-family: 'Roboto'; font-style: normal; font-weight: 500; font-display: swap; src: url(fonts/Roboto-Medium.woff2) format('woff2'); }
-@font-face { font-family: 'Roboto'; font-style: normal; font-weight: 700; font-display: swap; src: url(fonts/Roboto-Bold.woff2) format('woff2'); }
+@font-face { font-family: 'Google Sans Flex'; font-style: normal; font-weight: 1 1000; font-stretch: 25% 151%; font-display: swap; src: url(fonts/GoogleSansFlex-VF.woff2) format('woff2'); }
+@font-face { font-family: 'Google Sans'; font-style: normal; font-weight: 400 700; font-display: swap; src: url(fonts/GoogleSans-VF.woff2) format('woff2'); }
+@font-face { font-family: 'Google Sans Flex Rounded'; font-style: normal; font-weight: 1 1000; font-stretch: 25% 151%; font-display: swap; src: url(fonts/GoogleSansFlexRounded-VF.woff2) format('woff2'); }
+@font-face { font-family: 'MiSans VF'; font-style: normal; font-weight: 150 700; font-display: swap; src: url(fonts/MiSans-VF.woff2) format('woff2'); }
+@font-face { font-family: 'MiSans Japanese VF'; font-style: normal; font-weight: 150 700; font-display: swap; src: url(fonts/MiSansJapanese-VF.woff2) format('woff2'); }
+@font-face { font-family: 'MiSans Korean VF'; font-style: normal; font-weight: 150 700; font-display: swap; src: url(fonts/MiSansKorean-VF.woff2) format('woff2'); }
 
 :root {
-  --ui-font: 'Roboto', 'Noto Sans SC', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --ui-font: 'Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans VF', 'MiSans Japanese VF', 'MiSans Korean VF', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
   /* 与主窗 style.css 完全一致的进度条令牌 */
   --md-comp-slider-handle-width:        4px;
   --md-comp-slider-handle-width-pressed:2px;
@@ -33,7 +36,7 @@ button:focus-visible, .mini-progress:focus-visible { outline: 2px solid rgba(255
   white-space: nowrap; pointer-events: none;
   font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
 }
-html.jp-ui-font body { font-family: 'Carminium JP UI', var(--ui-font); }
+html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); }
 
 .floating-root {
   position: relative; width: 540px; height: 246px; overflow: hidden;

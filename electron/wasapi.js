@@ -468,6 +468,8 @@ class NativeRenderer extends EventEmitter {
       durationMs: this._durationMs,
       channels: this._currentFormat.channels,
       layout: this._currentFormat.layout,
+      // FFmpeg 是否真的吐出过 PCM；false 时调用方可以回退到整曲解码
+      started: this._ffmpegDataStarted === true,
     };
   }
 
@@ -538,15 +540,11 @@ class NativeRenderer extends EventEmitter {
     if (this._decoder) this._decoder.resumeStdout(channel);
   }
 
-  _startWithPreroll() {
+  _startWithPreroll(prerollMs) {
     this._cancelPreroll();
     if (!this._initialized) return;
 
     if (this._dummyMode) return;
-
-    const targetBytes = Math.max(1, Math.round(
-      this._sampleRate * this._bytesPerFrame * (this.PREROLL_MS / 1000)
-    ));
 
     const tryStart = () => {
       const r = _f.ca_start();
@@ -554,6 +552,18 @@ class NativeRenderer extends EventEmitter {
         console.error('[wasapi] ca_start failed:', r);
       }
     };
+
+    const targetMs = typeof prerollMs === 'number' ? prerollMs : this.PREROLL_MS;
+    // 恢复播放时立刻起设备：渲染侧环形缓冲里还有暂停前解好的 PCM，
+    // 再等满 800ms 预滚等于白等近一秒（表现为"点了继续，声音晚一秒才出来"）。
+    if (targetMs <= 0) {
+      tryStart();
+      return;
+    }
+
+    const targetBytes = Math.max(1, Math.round(
+      this._sampleRate * this._bytesPerFrame * (targetMs / 1000)
+    ));
 
     let buffered = 0;
     try { buffered = _f.ca_get_buffered_bytes(); } catch {  }
@@ -563,7 +573,7 @@ class NativeRenderer extends EventEmitter {
     }
 
     const startT = Date.now();
-    console.log('[wasapi] preroll: waiting for buffer', Math.round(buffered / (this._bytesPerFrame * this._sampleRate / 1000)) + 'ms /', this.PREROLL_MS + 'ms');
+    console.log('[wasapi] preroll: waiting for buffer', Math.round(buffered / (this._bytesPerFrame * this._sampleRate / 1000)) + 'ms /', targetMs + 'ms');
     this._prerollTimer = setInterval(() => {
       if (!this._initialized) { this._cancelPreroll(); return; }
       let level = 0;
@@ -609,15 +619,29 @@ class NativeRenderer extends EventEmitter {
     );
   }
 
+  // 只重启主解码槽（不动原生输出）：渲染侧接管播放（模型人声 stem）之后
+  // 需要把原曲流重新拉回指定位置。
+  restartMainDecoder(positionMs) {
+    if (!this._currentFilePath || this._webAudioBrowserDecode || !this._decoder) return false;
+    this._decoder.stopSlot('main');
+    this._startFromPosition(positionMs);
+    return true;
+  }
+
   async play() {
     if (!this._initialized) throw new Error('Not initialized');
 
+    const resuming = this._resumePositionMs != null;
+    // 解码器还活着 = 纯恢复：渲染侧缓冲里就有 PCM，可以立刻起设备。
+    const slotAlive = !!(this._decoder && this._decoder.isSlotActive &&
+      this._decoder.isSlotActive('main'));
     this._startFromPosition(this._resumePositionMs);
 
     this._playing = true;
     this._paused = false;
     this.emit('state_changed', 'playing');
-    this._startWithPreroll();
+    // 冷启动 / 需要重新起解码器时仍然预滚；纯恢复不预滚，不让用户白等近一秒。
+    this._startWithPreroll(resuming && slotAlive ? 0 : this.PREROLL_MS);
   }
 
   async pause() {
@@ -627,10 +651,9 @@ class NativeRenderer extends EventEmitter {
 
     this._resumePositionMs = this._currentPositionMs();
 
-    if (this._decoder) {
-      this._decoder.stopSlot('main');
-      this._decoder.stopSlot('next');
-    }
+    // 不杀解码器：渲染侧环形缓冲里还留着暂停前解好的 PCM，恢复时要靠它立刻出声。
+    // 重新起 ffmpeg 既慢，又会让新流接在缓冲里的旧 PCM 后面重复播放。
+    // 暂停期间 worklet 不消费、不确认，在途窗口顶满后 ffmpeg 自己会停下，不占 CPU。
     this._playing = false;
     this._paused = true;
     this.emit('state_changed', 'paused');
@@ -930,6 +953,9 @@ class NativeRenderer extends EventEmitter {
           if (_this.sendFfmpegState) _this.sendFfmpegState('main', true);
         }
       );
+      // 没有可交接的预载槽（预载解码器已结束或已取消）：旧曲解码器必须停掉，
+      // 否则它的 PCM 会继续灌进渲染侧已经切换好的新曲节点。
+      if (!promoted) this._decoder.stopSlot('main');
       this._webAudioBrowserDecode = !promoted;
     } else {
       this._webAudioBrowserDecode = true;

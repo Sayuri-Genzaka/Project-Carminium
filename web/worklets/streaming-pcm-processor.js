@@ -19,14 +19,18 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
     this._layout = opt.layout || '';
     this._sr = opt.sampleRate || sampleRate;
 
-    // 帧容量（每帧 channels 个 float）
-    this._initialFrames = 44100 * 2;
-    this._buf = new Float32Array(this._initialFrames * this._channels);
+    // 环形缓冲：起始 2 秒，遇到突发 PCM（主线程卡顿后集中投递）按需翻倍，
+    // 最多 8 秒。之前固定 4 秒会在突发时丢最旧数据，听感就是音频周期性往前跳；
+    // 8 秒上限仍然远小于整曲 AudioBuffer（立体声约 2.8MB/路）。
+    this._baseFrames = Math.max(1, Math.ceil((opt.sampleRate || sampleRate) * 2));
+    this._maxFrames = Math.max(this._baseFrames, Math.ceil((opt.sampleRate || sampleRate) * 8));
+    this._buf = new Float32Array(this._baseFrames * this._channels);
     this._writePos = 0;   // 以样本计
     this._readPos = 0;
+    this._droppedSamples = 0;
 
-    this._highWater = 44100 * 4 * this._channels;
-    this._lowWater = 44100 * 2 * this._channels;
+    this._highWater = Math.floor((opt.sampleRate || sampleRate) * 4) * this._channels;
+    this._lowWater = Math.floor((opt.sampleRate || sampleRate) * 2) * this._channels;
 
     this._ended = false;
     this._flowPaused = false;
@@ -62,10 +66,10 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
         break;
       }
       case 'clear': {
-        // 只在缓冲异常膨胀（> 8 秒）时才回收：每轨都重新分配 2MB 会在
-        // 音频线程上留下一次 GC 抖动，而稳态本来就维持在高水位附近。
-        const base = this._initialFrames * this._channels;
-        if (this._buf.length > base * 4) this._buf = new Float32Array(base);
+        // 切歌/seek 时把扩容过的缓冲收回起始大小，避免长期占着 8 秒容量。
+        // 阈值必须是 base 本身：base*4 恰好等于硬上限，永远不会成立。
+        const base = this._baseFrames * this._channels;
+        if (this._buf.length > base) this._buf = new Float32Array(base);
         this._readPos = 0;
         this._writePos = 0;
         this._ended = false;
@@ -104,6 +108,9 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
           active: this._spatial ? !!this._spatial.active : false,
           writePos: this._writePos,
           readPos: this._readPos,
+          capacityFrames: this._buf.length / this._channels,
+          bufferedSeconds: (this._writePos - this._readPos) / this._channels / this._sr,
+          droppedSamples: this._droppedSamples,
           lastPeak: this._lastPeak || 0,
         });
         break;
@@ -117,28 +124,63 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
   }
 
   _append(data) {
+    const ch = this._channels;
     const needed = data.length;
+    let dropped = 0;
 
-    if (this._writePos + needed > this._buf.length) {
-      // 先把未读数据搬到头部
+    // 1) 先把未读数据挪到缓冲头部，腾出尾部连续空间
+    if (this._writePos + needed > this._buf.length && this._readPos > 0) {
       const unread = this._writePos - this._readPos;
-      if (this._readPos > 0) {
-        this._buf.copyWithin(0, this._readPos, this._writePos);
-        this._writePos = unread;
-        this._readPos = 0;
+      this._buf.copyWithin(0, this._readPos, this._writePos);
+      this._writePos = unread;
+      this._readPos = 0;
+    }
+
+    // 2) 突发 PCM 优先扩容吸收，避免丢最旧数据造成"音频往前跳"
+    if (this._writePos + needed > this._buf.length) {
+      let frames = this._buf.length / ch;
+      while (frames * ch < this._writePos + needed && frames < this._maxFrames) {
+        frames = Math.min(this._maxFrames, frames * 2);
       }
-      if (needed > this._buf.length - this._writePos) {
-        let newCap = this._buf.length * 2;
-        while (newCap < this._writePos + needed) newCap *= 2;
-        newCap = Math.ceil(newCap / this._channels) * this._channels;
-        const newBuf = new Float32Array(newCap);
-        newBuf.set(this._buf.subarray(0, this._writePos));
-        this._buf = newBuf;
+      if (frames * ch > this._buf.length) {
+        const grown = new Float32Array(frames * ch);
+        grown.set(this._buf.subarray(0, this._writePos));
+        this._buf = grown;
+      }
+    }
+
+    // 3) 到硬上限仍放不下才丢最旧的未读数据。丢完必须把剩余数据前移，
+    //    让写指针有连续空间——只推进读指针的话尾部仍然写不下，set() 直接抛
+    //    RangeError，整个 worklet 崩掉（表现为无声 + 后续消息全部失效）。
+    if (this._writePos + needed > this._buf.length) {
+      const overflow = this._writePos + needed - this._buf.length;
+      const dropSamples = Math.min(this._writePos, Math.ceil(overflow / ch) * ch);
+      if (dropSamples > 0) {
+        this._buf.copyWithin(0, dropSamples, this._writePos);
+        this._writePos -= dropSamples;
+        this._readPos = 0;
+        dropped += dropSamples;
+      }
+      // 单块比整个缓冲还大：只保留它的尾部
+      if (needed > this._buf.length) {
+        const skip = needed - this._buf.length;
+        data = data.subarray(skip);
+        dropped += skip;
       }
     }
 
     this._buf.set(data, this._writePos);
-    this._writePos += needed;
+    this._writePos += data.length;
+
+    if (dropped > 0) {
+      this._droppedSamples += dropped;
+      // 被丢掉的采样等于音频流往前跳了一段：必须计入已消费帧，否则渲染侧算出来的
+      // 进度会一直落在实际播放后面（表现为"音频比进度条快"）。
+      this._consumedFrames += Math.floor(dropped / ch);
+      // 丢掉的采样永远不会出现在 position 回报里，必须单独确认，
+      // 否则主进程的在途窗口降不下来、ffmpeg 输出会被永久暂停。
+      this.port.postMessage({ type: 'dropped', samples: dropped });
+    }
 
     if (!this._flowPaused && (this._writePos - this._readPos) > this._highWater) {
       this._flowPaused = true;
@@ -200,6 +242,12 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
 
     this._consumedFrames += readable;
     this._reportInterval += readable;
+
+    // 读空时把指针收回 0，避免长曲播放时指针一路顶到容量上限
+    if (this._readPos === this._writePos) {
+      this._readPos = 0;
+      this._writePos = 0;
+    }
 
     if (this._reportInterval >= 2205) {
       this.port.postMessage({ type: 'position', consumedFrames: this._consumedFrames - this._baseline });

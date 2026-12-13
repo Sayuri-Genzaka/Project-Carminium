@@ -2,21 +2,19 @@
 
 const { ipcMain } = require('electron');
 
-const _THRESHOLDS = {
-  off:        { soft: 300, hard: 400, critical: 500 },
-  normal:     { soft: 200, hard: 280, critical: 350 },
-  aggressive: { soft: 150, hard: 200, critical: 260 },
-};
-
-let RSS_SOFT_MB = 200;
-let RSS_HARD_MB = 280;
-let RSS_CRITICAL_MB = 350;
+const RSS_SOFT_MB = process.platform === 'darwin' ? 400 : 160;
+const RSS_HARD_MB = process.platform === 'darwin' ? 600 : 220;
+const RSS_CRITICAL_MB = process.platform === 'darwin' ? 800 : 280;
 
 const MONITOR_NORMAL_MS = 20_000;
 const MONITOR_ELEVATED_MS = 10_000;
 const MONITOR_CRITICAL_MS = 5_000;
 const CLEANUP_INTERVAL_MS = 30_000;
+const EMERGENCY_REPEAT_MS = 60_000;
 const RENDERER_REPORT_TIMEOUT_MS = 90_000;
+// 进程内存日志：启动一分钟后首次，此后每十分钟一次
+const METRICS_LOG_INTERVAL_MS = 10 * 60_000;
+const METRICS_LOG_FIRST_DELAY_MS = 60_000;
 
 
 class MemoryManager {
@@ -45,6 +43,7 @@ class MemoryManager {
 
     this._pressureLevel = 'normal';
     this._emergencyMode = false;
+    this._lastEmergencyAt = 0;
 
     this._emergencyCallbacks = [];
 
@@ -56,6 +55,7 @@ class MemoryManager {
     if (this._monitorTimer) return;
     this._scheduleMonitor(MONITOR_NORMAL_MS);
     this._cleanupTimer = setInterval(() => this._runCleanup(), CLEANUP_INTERVAL_MS);
+    this._startMetricsLog();
     this._monitor();
     this._startMetricsProbe();
 
@@ -72,6 +72,30 @@ class MemoryManager {
   stop() {
     if (this._monitorTimer) { clearInterval(this._monitorTimer); this._monitorTimer = null; }
     if (this._cleanupTimer) { clearInterval(this._cleanupTimer); this._cleanupTimer = null; }
+    if (this._metricsLogTimer) { clearInterval(this._metricsLogTimer); this._metricsLogTimer = null; }
+  }
+
+  /**
+   * 低频记录各进程工作集，用来发现"流式又退回整曲解码"这类内存回归。
+   * 只写控制台，不做任何采样文件或额外轮询。
+   */
+  _startMetricsLog() {
+    if (this._metricsLogTimer) return;
+    const log = () => {
+      try {
+        const { app } = require('electron');
+        const parts = app.getAppMetrics().map((m) => {
+          const mb = Math.round(((m.memory && m.memory.workingSetSize) || 0) / 1024);
+          const label = m.type === 'Tab' ? 'renderer' : m.type;
+          return label + ' ' + mb + 'MB';
+        });
+        console.log('[MemoryManager] process memory:', parts.join(' | '));
+      } catch (_) {}
+    };
+    const first = setTimeout(log, METRICS_LOG_FIRST_DELAY_MS);
+    if (first.unref) first.unref();
+    this._metricsLogTimer = setInterval(log, METRICS_LOG_INTERVAL_MS);
+    if (this._metricsLogTimer.unref) this._metricsLogTimer.unref();
   }
 
   _startMetricsProbe() {
@@ -118,19 +142,18 @@ class MemoryManager {
 
     if (rssMB >= RSS_CRITICAL_MB) {
       this._pressureLevel = 'critical';
-      if (!this._emergencyMode) {
+      if (!this._emergencyMode || Date.now() - this._lastEmergencyAt > EMERGENCY_REPEAT_MS) {
         console.warn('[MemoryManager] CRITICAL: rss=' + rssMB.toFixed(1) + 'MB — entering emergency mode');
         this._emergencyMode = true;
+        this._lastEmergencyAt = Date.now();
         this._emergencyCleanup();
       }
-      if (this._gc) { try { this._gc(); } catch (_) {} }
     } else if (rssMB >= RSS_HARD_MB) {
       this._pressureLevel = 'elevated';
       if (prevLevel !== 'critical' && prevLevel !== 'elevated') {
         console.warn('[MemoryManager] HARD pressure: rss=' + rssMB.toFixed(1) + 'MB — aggressive cleanup');
+        this._runCleanup();
       }
-      this._runCleanup();
-      if (this._gc) { try { this._gc(); } catch (_) {} }
       this._emergencyMode = false;
     } else if (rssMB >= RSS_SOFT_MB) {
       this._pressureLevel = 'elevated';
@@ -242,16 +265,6 @@ class MemoryManager {
   onEmergencyCleanup(callback) {
     if (typeof callback === 'function') this._emergencyCallbacks.push(callback);
   }
-
-  setOptimizationLevel(level) {
-    const t = _THRESHOLDS[level] || _THRESHOLDS.normal;
-    RSS_SOFT_MB = t.soft;
-    RSS_HARD_MB = t.hard;
-    RSS_CRITICAL_MB = t.critical;
-    console.log('[MemoryManager] Thresholds updated for level:', level,
-      '— soft:', RSS_SOFT_MB + 'MB, hard:', RSS_HARD_MB + 'MB, critical:', RSS_CRITICAL_MB + 'MB');
-  }
-
 
   getStats() {
     const mem = process.memoryUsage();

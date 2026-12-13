@@ -1,6 +1,18 @@
 'use strict';
 
+const os = require('os');
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+function _isWin11() {
+  if (process.platform !== 'win32') return false;
+  try {
+    const parts = String(os.release() || '').split('.');
+    const build = parseInt(parts[2], 10);
+    return Number.isFinite(build) && build >= 22000;
+  } catch {
+    return false;
+  }
+}
 
 
 // 慢 IPC 打点：invoke 是渲染侧唯一的主进程入口（App.backend 与直接调用都走它）。
@@ -79,6 +91,15 @@ contextBridge.exposeInMainWorld('__electronAPI', {
 
   taskbarLyricsSend: (channel, ...args) => ipcRenderer.send('taskbar_lyrics:' + channel, ...args),
 
+  // 桌面歌词窗（独立悬浮窗）：只收主进程状态 + 回报工具条动作。
+  onDesktopLyrics: (callback) => {
+    const handler = (_e, data) => callback(data);
+    ipcRenderer.on('desktop_lyrics:state', handler);
+    return () => ipcRenderer.removeListener('desktop_lyrics:state', handler);
+  },
+
+  desktopLyricsCommand: (cmd) => ipcRenderer.send('desktop_lyrics:command', String(cmd || '')),
+
   onSmtc: (channel, callback) => {
     const fullChannel = 'smtc:' + channel;
     const handler = (_e, data) => callback(data);
@@ -127,11 +148,24 @@ contextBridge.exposeInMainWorld('__electronAPI', {
 
   sendAudioPositionTick: (ms) => ipcRenderer.send('audio_position_tick', ms),
 
-  sendAudioCrossfadeComplete: (positionMs) => ipcRenderer.send('audio_crossfade_complete', positionMs),
+  sendAudioCrossfadeComplete: (positionMs, durationMs) =>
+    ipcRenderer.send('audio_crossfade_complete', positionMs, durationMs),
 
   sendAudioCrossfadeStart: () => ipcRenderer.send('audio_crossfade_start'),
 
-  sendAudioGaplessSwitch: () => ipcRenderer.send('audio_gapless_switch'),
+  sendAudioGaplessSwitch: (positionMs, durationMs) =>
+    ipcRenderer.send('audio_gapless_switch', positionMs, durationMs),
+
+  // 流式背压：渲染侧把"已消费的采样数"回报给主进程，
+  // 主进程据此决定是否暂停 ffmpeg 输出（缓冲有界且不丢数据）
+  sendAudioPcmAck: (channel, frames) => ipcRenderer.send('audio_pcm_ack', channel, frames),
+
+  // 主进程完成"预载槽晋升为主槽"后通知渲染侧：此前的 main PCM 属于旧曲
+  onAudioPromoted: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('audio_promoted', handler);
+    return () => ipcRenderer.removeListener('audio_promoted', handler);
+  },
 
 
   requestDecodeAudioFile: (filePath) => ipcRenderer.send('decode_audio_file', filePath),
@@ -151,5 +185,7 @@ contextBridge.exposeInMainWorld('__electronAPI', {
   isElectron: true,
 
   platform: process.platform,
+
+  isWin11: _isWin11(),
 });
 

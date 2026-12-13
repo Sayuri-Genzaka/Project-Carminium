@@ -3,10 +3,13 @@
 
   var App = window.App || (window.App = {});
 
-
-
-  var ICON_SVG = {
-    back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 6l-6 6 6 6"/></svg>',
+  var MATERIAL_ICONS = {
+    back:     'arrow_back',
+    menu:     'more_vert',
+    minimize: 'remove',
+    maximize: 'crop_square',
+    restore:  'filter_none',
+    close:    'close',
   };
 
   var MDL2 = {
@@ -18,6 +21,17 @@
 
   var _platform = (window.__electronAPI && window.__electronAPI.platform) || 'win32';
   var _isWin = _platform === 'win32';
+  var _isMac = _platform === 'darwin';
+  var _isWin11 = !!(window.__electronAPI && window.__electronAPI.isWin11);
+
+  var _ICON_STYLE_CACHE_KEY = 'carminium.titlebar_icon_style';
+  var _win11IconStyle = 'segoe';
+  try {
+    var cachedStyle = localStorage.getItem(_ICON_STYLE_CACHE_KEY);
+    if (cachedStyle === 'material' || cachedStyle === 'segoe') {
+      _win11IconStyle = cachedStyle;
+    }
+  } catch (e) { }
 
   var TRAFFIC_SVG = {
     close:    '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 3l6 6M9 3l-6 6"/></svg>',
@@ -26,35 +40,71 @@
     restore:  '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5v3a.5.5 0 0 0 .5.5h3a.5.5 0 0 0 .5-.5v-3a.5.5 0 0 0-.5-.5h-3a.5.5 0 0 0-.5.5z"/><path d="M5 2.5h3a.5.5 0 0 1 .5.5v3"/></svg>',
   };
 
-  function _applyIcons() {
-    _setSvg('title-bar-back-icon', ICON_SVG.back);
-
-    if (_isWin) {
-      ['title-bar-min-icon', 'title-bar-max-icon', 'title-bar-close-icon'].forEach(function (id) {
-        var el = document.getElementById(id);
-        if (el) el.style.fontFamily = '"Segoe Fluent Icons", sans-serif';
-      });
-      _setGlyph('title-bar-min-icon', MDL2.minimize);
-      _setGlyph('title-bar-close-icon', MDL2.close);
-
-      var isMax = document.body.classList.contains('window-maximized');
-      _setGlyph('title-bar-max-icon', isMax ? MDL2.restore : MDL2.maximize);
-    } else {
-      _setSvg('title-bar-close-icon', TRAFFIC_SVG.close);
-      _setSvg('title-bar-min-icon', TRAFFIC_SVG.minimize);
-      var isMax2 = document.body.classList.contains('window-maximized');
-      _setSvg('title-bar-max-icon', isMax2 ? TRAFFIC_SVG.restore : TRAFFIC_SVG.maximize);
-    }
+  function _shouldUseSegoe() {
+    return _isWin11 && _win11IconStyle !== 'material';
   }
 
-  function _setGlyph(id, code) {
+  function _setMaterialIcon(id, iconName) {
     var el = document.getElementById(id);
-    if (el) el.textContent = code;
+    if (!el) return;
+    el.style.fontFamily = '';
+    el.classList.add('material-symbols-rounded');
+    el.textContent = iconName;
+  }
+
+  function _setSegoeGlyph(id, code) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.classList.remove('material-symbols-rounded');
+    el.style.fontFamily = '"Segoe Fluent Icons", sans-serif';
+    el.textContent = code;
   }
 
   function _setSvg(id, svg) {
     var el = document.getElementById(id);
-    if (el) el.innerHTML = svg;
+    if (!el) return;
+    el.classList.remove('material-symbols-rounded');
+    el.style.fontFamily = '';
+    el.innerHTML = svg;
+  }
+
+  function _applyMaxIcon(isMaximized) {
+    if (document.body.classList.contains('platform-non-win')) {
+      _setSvg('title-bar-max-icon', isMaximized ? TRAFFIC_SVG.restore : TRAFFIC_SVG.maximize);
+    } else if (_shouldUseSegoe()) {
+      _setSegoeGlyph('title-bar-max-icon', isMaximized ? MDL2.restore : MDL2.maximize);
+    } else {
+      _setMaterialIcon('title-bar-max-icon', isMaximized ? MATERIAL_ICONS.restore : MATERIAL_ICONS.maximize);
+    }
+  }
+
+  function _applyIcons() {
+    _setMaterialIcon('title-bar-back-icon', MATERIAL_ICONS.back);
+    _setMaterialIcon('title-bar-menu-icon', MATERIAL_ICONS.menu);
+
+    var isMax = document.body.classList.contains('window-maximized');
+    if (document.body.classList.contains('platform-non-win')) {
+      _setSvg('title-bar-close-icon', TRAFFIC_SVG.close);
+      _setSvg('title-bar-min-icon', TRAFFIC_SVG.minimize);
+      _applyMaxIcon(isMax);
+    } else if (_shouldUseSegoe()) {
+      _setSegoeGlyph('title-bar-min-icon', MDL2.minimize);
+      _setSegoeGlyph('title-bar-close-icon', MDL2.close);
+      _applyMaxIcon(isMax);
+    } else {
+      _setMaterialIcon('title-bar-min-icon', MATERIAL_ICONS.minimize);
+      _setMaterialIcon('title-bar-close-icon', MATERIAL_ICONS.close);
+      _applyMaxIcon(isMax);
+    }
+  }
+
+  function setWindowIconStyle(style) {
+    var next = style === 'material' ? 'material' : 'segoe';
+    _win11IconStyle = next;
+    try {
+      localStorage.setItem(_ICON_STYLE_CACHE_KEY, next);
+    } catch (e) { }
+    _applyIcons();
   }
 
 
@@ -92,12 +142,11 @@
 
   function init() {
     document.body.classList.add('platform-' + _platform);
-    if (!_isWin) document.body.classList.add('platform-non-win');
-
-    if (!_isWin) _rearrangeTrafficLights();
+    if (_isWin11) document.body.classList.add('platform-win11');
 
     _applyIcons();
-    _bindMiniWindowButton();
+    _bindLogoEgg();
+    _bindTitleBarMenu();
     _bindWindowControls();
     _bindBackButton();
     _bindDoubleClick();
@@ -125,14 +174,107 @@
   }
 
 
-  function _bindMiniWindowButton() {
-    var miniBtn = document.getElementById('title-bar-mini');
-    if (!miniBtn) return;
-    miniBtn.addEventListener('click', function () {
-      if (window.__electronAPI) {
-        window.__electronAPI.invoke('toggle_floating_window');
+  // Logo 彩蛋：点击标题栏 Logo 进入 osu 风格的全窗口 Logo 画面。
+  // 画面本身（全窗口状态、节拍包络、频谱环）由正在播放页负责，这里只转发点击。
+  function _bindLogoEgg() {
+    var logo = document.getElementById('title-bar-logo');
+    if (!logo) return;
+    logo.addEventListener('click', function () {
+      if (App.nowPlaying && App.nowPlaying.toggleLogoEgg) {
+        App.nowPlaying.toggleLogoEgg(logo);
       }
     });
+  }
+
+
+  // ── 标题栏菜单 ──────────────────────────────────────────────────
+  // 桌面歌词 / 浮窗 / 设置 / 圆饼可视化统一收进这一个入口，菜单壳与液滴动画
+  // 复用 App.contextMenu.showActions（见 pages/context_menu.js）。
+  // 桌面歌词的真相在设置里（desktop_lyrics），这里只做"镜像"：点击后本地先切，
+  // 落盘回来的 settings_changed 再校准（主进程说了算）。
+  var _desktopLyricsOn = false;
+
+  function _toggleDesktopLyrics() {
+    _desktopLyricsOn = !_desktopLyricsOn;
+    if (App.utils && App.utils.call) {
+      App.utils.call('save_settings', JSON.stringify({ desktop_lyrics: _desktopLyricsOn }));
+    }
+  }
+
+  function _loadTitlebarSettings() {
+    if (!(App.utils && App.utils.call)) return;
+    App.utils.call('get_settings').then(function (res) {
+      var s = null;
+      try { s = JSON.parse(res); } catch (e) { return; }
+      if (!s) return;
+      if (typeof s.desktop_lyrics !== 'undefined') {
+        _desktopLyricsOn = !!s.desktop_lyrics;
+      }
+      if (typeof s.titlebar_icon_style === 'string') {
+        setWindowIconStyle(s.titlebar_icon_style);
+      }
+    }).catch(function () { });
+  }
+
+  // 设置被别处改动（设置页的子项、桌面歌词工具条里的关闭）时同步状态。
+  function syncDesktopLyrics(enabled) {
+    if (typeof enabled !== 'boolean') return;
+    _desktopLyricsOn = enabled;
+  }
+
+  function _openTitleBarMenu(btn) {
+    if (!App.contextMenu || !App.contextMenu.showActions) return;
+    var t = (App.i18n && App.i18n.t) ? App.i18n.t : function (k) { return k; };
+    var eggOn = !!(App.nowPlaying && App.nowPlaying.isLogoEggActive && App.nowPlaying.isLogoEggActive());
+    var r = btn.getBoundingClientRect();
+
+    btn.setAttribute('aria-expanded', 'true');
+    App.contextMenu.showActions(
+      { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
+      [
+        {
+          id: 'desktop_lyrics', icon: 'lyrics', text: t('np.lyricsDesktop'),
+          checked: _desktopLyricsOn, onSelect: _toggleDesktopLyrics,
+        },
+        {
+          id: 'mini_window', icon: 'picture_in_picture', text: t('np.floating'),
+          onSelect: function () {
+            if (window.__electronAPI) window.__electronAPI.invoke('toggle_floating_window');
+          },
+        },
+        {
+          id: 'settings', icon: 'settings', text: t('nav.settings'),
+          onSelect: function () {
+            if (App.navigate) App.navigate('settings');
+          },
+        },
+        {
+          id: 'logo_egg', icon: 'radio_button_checked', text: t('title.logoViz'),
+          checked: eggOn,
+          onSelect: function () {
+            if (App.nowPlaying && App.nowPlaying.toggleLogoEgg) {
+              App.nowPlaying.toggleLogoEgg(document.getElementById('title-bar-logo'));
+            }
+          },
+        },
+      ],
+      { sourceEl: btn, sourceHide: true, compact: true });
+  }
+
+  function _bindTitleBarMenu() {
+    var btn = document.getElementById('title-bar-menu');
+    if (!btn) return;
+
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      _openTitleBarMenu(btn);
+    });
+
+    document.addEventListener('context-menu-closed', function () {
+      btn.setAttribute('aria-expanded', 'false');
+    });
+
+    _loadTitlebarSettings();
   }
 
 
@@ -181,11 +323,14 @@
 
 
   function _bindDoubleClick() {
+    if (_isMac) return; // macOS 原生 hiddenInset 标题栏会自动按系统设置缩放或最小化
     var titleBar = document.getElementById('title-bar');
     if (!titleBar) return;
 
     titleBar.addEventListener('dblclick', function (e) {
       if (e.target.closest('.title-bar-btn')) return;
+      // Logo 彩蛋期间连点 Logo 的第二下不要顺带把窗口最大化
+      if (App.nowPlaying && App.nowPlaying.isLogoEggActive && App.nowPlaying.isLogoEggActive()) return;
       if (window.__electronAPI) {
         window.__electronAPI.invoke('maximize_window');
       }
@@ -218,6 +363,7 @@
     var history = App.navHistory || [];
     var canGoBack = history.length > 1;
     if (App.state && App.state.currentPage === 'settings') canGoBack = true;
+    if (App.roam && App.roam.isActive()) canGoBack = true;
     backBtn.disabled = !canGoBack;
     backBtn.style.opacity = canGoBack ? '' : '0.4';
     backBtn.style.pointerEvents = canGoBack ? '' : 'none';
@@ -226,11 +372,7 @@
 
   window.__updateMaximizedState = function (isMaximized) {
     document.body.classList.toggle('window-maximized', !!isMaximized);
-    if (_isWin) {
-      _setGlyph('title-bar-max-icon', isMaximized ? MDL2.restore : MDL2.maximize);
-    } else {
-      _setSvg('title-bar-max-icon', isMaximized ? TRAFFIC_SVG.restore : TRAFFIC_SVG.maximize);
-    }
+    _applyMaxIcon(!!isMaximized);
   };
 
 
@@ -248,6 +390,8 @@
   App.titlebar = {
     init: init,
     updateBackButton: _updateBackButton,
+    syncDesktopLyrics: syncDesktopLyrics,
+    setWindowIconStyle: setWindowIconStyle,
     toggleTrafficLights: function () {
       var isOn = document.body.classList.toggle('platform-non-win');
       if (isOn) {
@@ -259,11 +403,11 @@
         if (group) {
           var right = document.querySelector('.title-bar-right');
           if (right) {
-            var settings = right.querySelector('.title-bar-settings');
+            var menu = right.querySelector('.title-bar-menu');
             var min = group.querySelector('#title-bar-min');
             var max = group.querySelector('#title-bar-max');
             var close = group.querySelector('#title-bar-close');
-            if (settings) right.insertBefore(min, settings.nextSibling);
+            if (menu) right.insertBefore(min, menu.nextSibling);
             if (min) right.insertBefore(max, min.nextSibling);
             if (max) right.insertBefore(close, max.nextSibling);
             group.remove();

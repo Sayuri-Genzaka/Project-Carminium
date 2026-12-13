@@ -2,19 +2,17 @@
   'use strict';
 
 
-  var CLEANUP_INTERVAL_MS = 30_000;
-  var REPORT_INTERVAL_MS = 45_000;
+  var CLEANUP_INTERVAL_MS = 60_000;
+  var REPORT_INTERVAL_MS = 60_000;
   var BLOB_MAX_AGE_MS = 3 * 60_000;
   var LISTENER_WARN_THRESHOLD = 500;
   var AUDIO_CACHE_TRIM_BYTES = 12 * 1024 * 1024;
   var RENDERER_HEAP_SOFT_MB = 160;
   var RENDERER_HEAP_HARD_MB = 220;
-  var GC_INTERVAL_MS = 30_000;
 
 
   var _cleanupTimer = null;
   var _reportTimer = null;
-  var _gcTimer = null;
   var _started = false;
 
   var _blobUrls = new Map();
@@ -226,6 +224,12 @@
       stats.audioBufferCache = cStats;
     }
 
+    // 流式解码的内存概览：环形缓冲容量、待推送 PCM、当前模式。
+    // 只读统计，不触发任何分配，方便定位"buffer 模式又回来了"这类回归。
+    if (window.__audioEngine && window.__audioEngine.getMemoryStats) {
+      try { stats.audio = window.__audioEngine.getMemoryStats(); } catch (e) {  }
+    }
+
     if (window.CoverCache && window.CoverCache.getStatus) {
       stats.coverCache = window.CoverCache.getStatus();
     }
@@ -261,17 +265,8 @@
       _reportToMain();
     }, REPORT_INTERVAL_MS);
 
-    _gcTimer = setInterval(function () {
-      _cleanupCaches();
-      _requestGC();
-    }, GC_INTERVAL_MS);
-
     document.addEventListener('visibilitychange', function () {
-      if (document.hidden) {
-        _cleanupCaches();
-      } else {
-        _cleanupCaches();
-      }
+      _cleanupCaches();
     });
 
     window.addEventListener('beforeunload', function () {
@@ -290,10 +285,6 @@
     if (_reportTimer) {
       clearInterval(_reportTimer);
       _reportTimer = null;
-    }
-    if (_gcTimer) {
-      clearInterval(_gcTimer);
-      _gcTimer = null;
     }
     _started = false;
   }

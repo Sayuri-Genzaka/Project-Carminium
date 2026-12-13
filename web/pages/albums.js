@@ -13,6 +13,12 @@
   let _vl = null;
   let _albumCoverObserver = null;
 
+  // 离开页面时释放虚拟列表与懒加载观察器，避免离屏卡片和封面引用常驻。
+  page.releaseMemory = function () {
+    if (_vl) { _vl.destroy(); _vl = null; }
+    _resetAlbumCoverObserver();
+  };
+
   // Album cards can be numerous. Keep cover URLs out of <img src> until the
   // card is close to the viewport, and release the decoded image when it is
   // far away again. This avoids decoding hundreds of full-size covers while
@@ -510,7 +516,8 @@
       coverArea.addEventListener('contextmenu', function (e) {
         e.preventDefault();
         e.stopPropagation();
-        App.contextMenu.showAlbum(e.clientX, e.clientY, album);
+        App.contextMenu.showAlbum(e.clientX, e.clientY, album,
+          document.getElementById('detail-cover-main') || coverArea);
       });
     }
 
@@ -574,7 +581,7 @@
         // 合并专辑里已经有一个键被喜爱时，点一下要撤掉「那个」键，不能又插新键。
         const next = !likeBtn.classList.contains('liked');
         const liked = _likedKeyOf(album);
-        const target = liked || { album: album.album, album_artist: album.album_artist };
+        const target = liked || _albumKeys(album)[0];
         _paintAlbumLikeBtn(likeBtn, next);
         App.backend.toggle_liked_album(target.album, target.album_artist);
       });

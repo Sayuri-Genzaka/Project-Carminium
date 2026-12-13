@@ -56,6 +56,12 @@ body.tray-body.is-shown .tray-shell {
   margin-top: 8px;
 }
 
+/* 带勾选标记的行：文字吃满剩余宽度，避免长文案（俄语等）把勾挤出圆角 */
+.tray-shell .context-menu-item .context-menu-text {
+  flex: 1;
+  min-width: 0;
+}
+
 /* ── 曲目卡（信息 + 进度 + 播放控件同卡） ─────────────────────────────
    版面对齐迷你播放器：上面一行封面/标题，中间正在播放页那条波形进度，
    下面一排播放控件。整卡不是菜单项，所以不加 hover 状态层。 */

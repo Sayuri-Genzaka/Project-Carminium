@@ -1,3 +1,4 @@
+use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -386,6 +387,22 @@ impl LibraryDb {
                  bio        TEXT,
                  image_path TEXT,
                  updated_at REAL NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS track_aliases (
+                 track_id   TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                 zh_title   TEXT,
+                 source     TEXT,
+                 custom     TEXT,
+                 updated_at REAL NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS roam_dislikes (
+                 kind     TEXT NOT NULL,
+                 name     TEXT NOT NULL,
+                 display  TEXT,
+                 added_at REAL NOT NULL,
+                 PRIMARY KEY (kind, name)
              );",
         )?;
 
@@ -1682,6 +1699,381 @@ impl LibraryDb {
             params![track_id, colors_json],
         )?;
         Ok(())
+    }
+
+    pub fn store_cover_colors_batch(
+        &self,
+        entries: &serde_json::Map<String, Value>,
+    ) -> rusqlite::Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut stored = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO cover_colors (track_id, colors)
+                 SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?1)",
+            )?;
+            for (track_id, colors) in entries {
+                if track_id.is_empty() || !colors.is_object() {
+                    continue;
+                }
+                if let Ok(json_str) = serde_json::to_string(colors) {
+                    stored += stmt.execute(params![track_id, json_str])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    pub fn get_track_alias(&self, track_id: &str) -> rusqlite::Result<Option<Value>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT track_id, zh_title, source, custom, updated_at FROM track_aliases WHERE track_id = ?1",
+            params![track_id],
+            |r| {
+                Ok(json!({
+                    "track_id": r.get::<_, String>(0)?,
+                    "zh_title": r.get::<_, Option<String>>(1)?,
+                    "source": r.get::<_, Option<String>>(2)?,
+                    "custom": r.get::<_, Option<String>>(3)?,
+                    "updated_at": r.get::<_, f64>(4)?,
+                }))
+            },
+        )
+        .optional()
+    }
+
+    pub fn set_track_alias(&self, track_id: &str, patch: &Value) -> rusqlite::Result<Option<Value>> {
+        let cur = self.get_track_alias(track_id)?;
+        let cur_zh = cur.as_ref().and_then(|v| v.get("zh_title")).and_then(|v| v.as_str()).map(|s| s.to_string());
+        let cur_src = cur.as_ref().and_then(|v| v.get("source")).and_then(|v| v.as_str()).map(|s| s.to_string());
+        let cur_custom = cur.as_ref().and_then(|v| v.get("custom")).and_then(|v| v.as_str()).map(|s| s.to_string());
+
+        let zh_title = if let Some(v) = patch.get("zh_title") {
+            v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        } else {
+            cur_zh
+        };
+        let source = if let Some(v) = patch.get("source") {
+            v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        } else {
+            cur_src
+        };
+        let custom = if let Some(v) = patch.get("custom") {
+            if v.is_null() {
+                None
+            } else {
+                v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            }
+        } else {
+            cur_custom
+        };
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO track_aliases (track_id, zh_title, source, custom, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                   zh_title = excluded.zh_title,
+                   source = excluded.source,
+                   custom = excluded.custom,
+                   updated_at = excluded.updated_at",
+                params![track_id, zh_title, source, custom, now_secs()],
+            )?;
+        }
+        self.get_track_alias(track_id)
+    }
+
+    fn roam_name_key(raw: &str) -> String {
+        raw.to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn roam_artist_keys(raw: &str, sep: &str) -> Vec<String> {
+        let keys: Vec<String> = split_artists(raw, sep)
+            .into_iter()
+            .map(|s| Self::roam_name_key(&s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !keys.is_empty() {
+            return keys;
+        }
+        let k = Self::roam_name_key(raw);
+        if k.is_empty() { vec![] } else { vec![k] }
+    }
+
+    fn roam_genre_keys(raw: Option<&str>) -> Vec<String> {
+        raw.unwrap_or("")
+            .to_lowercase()
+            .split(|c: char| matches!(c, ',' | ';' | '/' | '|' | '、' | '，' | '；'))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn add_roam_dislike(&self, kind: &str, display: &str, sep: &str) -> bool {
+        if !matches!(kind, "song" | "artist" | "album" | "genre") {
+            return false;
+        }
+        let text = display.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let name = if kind == "artist" {
+            Self::roam_artist_keys(text, sep).into_iter().next().unwrap_or_default()
+        } else {
+            Self::roam_name_key(text)
+        };
+        if name.is_empty() {
+            return false;
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO roam_dislikes (kind, name, display, added_at) VALUES (?1, ?2, ?3, ?4)",
+            params![kind, name, text, now_secs()],
+        )
+        .is_ok()
+    }
+
+    pub fn get_roam_dislikes(&self) -> HashMap<String, HashSet<String>> {
+        let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+        for k in ["song", "artist", "album", "genre"] {
+            out.insert(k.to_string(), HashSet::new());
+        }
+        let conn = self.conn.lock().unwrap();
+        if let Ok(mut stmt) = conn.prepare("SELECT kind, name FROM roam_dislikes") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for r in rows.flatten() {
+                    if let Some(set) = out.get_mut(&r.0) {
+                        set.insert(r.1);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn is_roam_disliked(
+        track: &Track,
+        dislikes: &HashMap<String, HashSet<String>>,
+        sep: &str,
+    ) -> bool {
+        if dislikes.get("song").is_some_and(|s| s.contains(&Self::roam_name_key(&track.title))) {
+            return true;
+        }
+        if dislikes.get("album").is_some_and(|s| s.contains(&Self::roam_name_key(&track.album))) {
+            return true;
+        }
+        if let Some(gs) = dislikes.get("genre") {
+            for g in Self::roam_genre_keys(track.genre.as_deref()) {
+                if gs.contains(&g) {
+                    return true;
+                }
+            }
+        }
+        if let Some(ars) = dislikes.get("artist") {
+            for raw in [&track.artist, &track.album_artist] {
+                for a in Self::roam_artist_keys(raw, sep) {
+                    if ars.contains(&a) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn get_roam_tracks(&self, opts: &Value, sep: &str) -> rusqlite::Result<Vec<Track>> {
+        let limit = opts
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(40)
+            .clamp(1, 200) as usize;
+        let exclude: HashSet<String> = opts
+            .get("exclude")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let seed_id = opts.get("seedId").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+        let rows = self.get_all_tracks()?;
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut plays: HashMap<String, f64> = HashMap::new();
+        let mut genre_taste: HashMap<String, usize> = HashMap::new();
+        let mut artist_taste: HashMap<String, usize> = HashMap::new();
+        let mut liked: HashSet<String> = HashSet::new();
+
+        {
+            let conn = self.conn.lock().unwrap();
+            if let Ok(mut stmt) = conn.prepare("SELECT track_id, MAX(played_at) FROM play_history GROUP BY track_id") {
+                if let Ok(iter) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<f64>>(1)?))) {
+                    for r in iter.flatten() {
+                        plays.insert(r.0, r.1.unwrap_or(0.0));
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT t.genre, t.artist FROM play_history h INNER JOIN tracks t ON t.id = h.track_id",
+            ) {
+                if let Ok(iter) = stmt.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))) {
+                    for (g_opt, a_opt) in iter.flatten() {
+                        for g in Self::roam_genre_keys(g_opt.as_deref()) {
+                            *genre_taste.entry(g).or_insert(0) += 1;
+                        }
+                        if let Some(a_raw) = a_opt.as_deref() {
+                            for a in Self::roam_artist_keys(a_raw, sep) {
+                                *artist_taste.entry(a).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare("SELECT track_id FROM liked_tracks") {
+                if let Ok(iter) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for id in iter.flatten() {
+                        liked.insert(id);
+                    }
+                }
+            };
+        }
+
+        let genre_max = genre_taste.values().copied().max().unwrap_or(1).max(1) as f64;
+        let artist_max = artist_taste.values().copied().max().unwrap_or(1).max(1) as f64;
+
+        let mut seed: Option<&Track> = seed_id
+            .as_deref()
+            .and_then(|sid| rows.iter().find(|r| r.id == sid));
+        if seed.is_none() && !plays.is_empty() {
+            let mut latest = -1.0_f64;
+            for r in &rows {
+                if let Some(&t) = plays.get(&r.id) {
+                    if t > latest {
+                        latest = t;
+                        seed = Some(r);
+                    }
+                }
+            }
+        }
+        let seed_genres: Vec<String> = seed
+            .map(|s| Self::roam_genre_keys(s.genre.as_deref()))
+            .unwrap_or_default();
+        let seed_artists: HashSet<String> = seed
+            .map(|s| Self::roam_artist_keys(&s.artist, sep).into_iter().collect())
+            .unwrap_or_default();
+
+        let dislikes = self.get_roam_dislikes();
+        let now = now_secs();
+
+        struct PoolItem<'a> {
+            track: &'a Track,
+            weight: f64,
+            heard: bool,
+        }
+
+        let mut pool: Vec<PoolItem<'_>> = Vec::new();
+        for r in &rows {
+            if exclude.contains(&r.id) {
+                continue;
+            }
+            if seed.is_some_and(|s| s.id == r.id) {
+                continue;
+            }
+            if Self::is_roam_disliked(r, &dislikes, sep) {
+                continue;
+            }
+
+            let genres = Self::roam_genre_keys(r.genre.as_deref());
+            let artists = Self::roam_artist_keys(&r.artist, sep);
+            let mut style = 0.0_f64;
+            if !seed_genres.is_empty() && !genres.is_empty() {
+                let gset: HashSet<&String> = genres.iter().collect();
+                let inter = seed_genres.iter().filter(|g| gset.contains(g)).count();
+                let denom = seed_genres.len() + genres.len() - inter;
+                if denom > 0 {
+                    style = inter as f64 / denom as f64;
+                }
+            }
+            if !seed_artists.is_empty() && artists.iter().any(|a| seed_artists.contains(a)) {
+                style = style.max(0.6);
+            }
+
+            let mut taste = 0.0_f64;
+            for g in &genres {
+                taste = taste.max(*genre_taste.get(g).unwrap_or(&0) as f64 / genre_max);
+            }
+            for a in &artists {
+                taste = taste.max(*artist_taste.get(a).unwrap_or(&0) as f64 / artist_max);
+            }
+
+            let last = plays.get(&r.id).copied();
+            let heard = last.is_some();
+            let fresh = if let Some(l) = last {
+                0.3 + 0.7 * ((now - l) / (30.0 * 86400.0)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+
+            let like_boost = if liked.contains(&r.id) { 1.35 } else { 1.0 };
+            let weight = (0.12 + 0.58 * style + 0.30 * taste) * (0.35 + 0.65 * fresh) * like_boost;
+            pool.push(PoolItem { track: r, weight: weight.max(1e-6), heard });
+        }
+
+        if pool.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut rng = rand::thread_rng();
+        let mut draw = |items: Vec<&PoolItem<'_>>, n: usize| -> Vec<Track> {
+            let mut keyed: Vec<(f64, &Track)> = items
+                .into_iter()
+                .map(|it| {
+                    let u: f64 = rng.gen::<f64>().max(1e-9);
+                    (u.powf(1.0 / it.weight), it.track)
+                })
+                .collect();
+            keyed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            keyed.into_iter().take(n).map(|(_, t)| t.clone()).collect()
+        };
+
+        let unheard: Vec<&PoolItem<'_>> = pool.iter().filter(|p| !p.heard).collect();
+        let heard_pool: Vec<&PoolItem<'_>> = pool.iter().filter(|p| p.heard).collect();
+        let want_heard = heard_pool
+            .len()
+            .min(limit.saturating_sub(unheard.len().min((limit as f64 * 0.55).round() as usize)));
+        let want_new = unheard.len().min(limit.saturating_sub(want_heard));
+        let picked_new = draw(unheard, want_new);
+        let picked_heard = draw(heard_pool, want_heard);
+
+        let mut out = Vec::with_capacity(picked_new.len() + picked_heard.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < picked_new.len() || j < picked_heard.len() {
+            let left_new = picked_new.len() - i;
+            let left_heard = picked_heard.len() - j;
+            let take_new = left_heard == 0
+                || (left_new > 0 && rng.gen::<f64>() < (left_new as f64 / (left_new + left_heard) as f64));
+            if take_new {
+                out.push(picked_new[i].clone());
+                i += 1;
+            } else {
+                out.push(picked_heard[j].clone());
+                j += 1;
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_cover_colors(&self, track_ids: &[String]) -> rusqlite::Result<HashMap<String, Value>> {

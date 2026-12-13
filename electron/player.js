@@ -214,14 +214,80 @@ class MusicPlayer extends EventEmitter {
     console.log('[player] Web Audio mode:', enabled ? 'enabled' : 'disabled');
   }
 
+  /**
+   * 本地文件是否属于 Electron 自带解码器可解的格式（不含专利编解码器）。
+   *
+   * @param {object} track 曲目
+   * @returns {boolean} 是否可交给渲染层 decodeAudioData
+   */
+  _isBrowserDecodableLocal(track) {
+    const path = this._resolvePlayablePath(track);
+    if (!path) return false;
+    if (path.startsWith('http://') || path.startsWith('https://')) return false;
+    const ext = path.split('.').pop().toLowerCase();
+    return ['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'weba', 'webm'].includes(ext);
+  }
+
+  /**
+   * 本地文件是否改走 FFmpeg 流式解码。
+   *
+   * 渲染层只保留有界的 PCM 环形缓冲就能播放，不必把整首曲子 decodeAudioData
+   * 成 AudioBuffer（4 分钟立体声约 80MB）。以下功能依赖整段缓冲，命中时自动
+   * 回退到原来的整曲解码路径：
+   *   - 人声分离（需要按整曲对齐伴奏/人声）
+   *   - 扩展特效（倒放、混响片段从完整 buffer 截取）
+   *   - 变速 / 变调 / 倍速（走整段 buffer 的 playbackRate 与 SoundTouch）
+   * 没有 FFmpeg 时同样回退，避免本地曲目直接播不出来。
+   *
+   * 默认关闭：整曲解码是当前验证过的稳定链路，流式待单独验证后再打开。
+   *
+   * @param {object} track 当前曲目
+   * @returns {boolean} 是否用流式解码
+   */
+  _shouldStreamLocal(track) {
+    if (!this._settings) return false;
+    if (this._settings.get('stream_local_decode', true) !== true) return false;
+    if (!this._renderer || !this._renderer._decoder) return false;
+    if (this._vocalControl) return false;
+    if (this._radicalTransitions) return false;
+    if (this._tempo !== 1.0 || this._pitch !== 1.0 || this._rate !== 1.0) return false;
+    return true;
+  }
+
   _needsFFmpegForTrack(track) {
     if (!this._webAudioEnabled) return true;
     const path = this._resolvePlayablePath(track);
     if (!path) return true;
     if (path.startsWith('http://') || path.startsWith('https://')) return true;
-    const ext = path.split('.').pop().toLowerCase();
-    const browserDecodable = ['mp3', 'wav', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'flac', 'mp4', 'weba', 'webm'];
-    return !browserDecodable.includes(ext);
+    // 标准 Electron 构建不包含专利编解码器（AAC/M4A/MP4），交由内置 FFmpeg 解码
+    if (!this._isBrowserDecodableLocal(track)) return true;
+    return this._shouldStreamLocal(track);
+  }
+
+  /**
+   * 变速/变调在流式路径上不生效（流式节点没有 playbackRate 对应的整段缓冲）。
+   * 正在流式播放本地曲目时改动速度，改用整曲解码重新起播并保持当前位置。
+   *
+   * @param {number} positionMs 重新起播的位置
+   */
+  _restartForBufferMode(positionMs) {
+    const track = this.currentTrack;
+    if (!track || !this._renderer || !this._renderer.isInitialized) return;
+    if (!this._webAudioEnabled) return;
+    // 只有正在播放/暂停在某一首时才需要换链路，避免启动时被设置同步带着起播
+    if (this._fe_state !== 'playing' && this._fe_state !== 'paused') return;
+    if (this._renderer._webAudioBrowserDecode !== false) return;
+    if (this._needsFFmpegForTrack(track)) return;
+    const paused = this._fe_state !== 'playing';
+    try {
+      this._renderer.cancelPreloadNext();
+    } catch (_) {}
+    // 解码器已经停掉，渲染侧的预载节点与已预滚的 PCM 必须一起丢弃：
+    // 否则同一首被重新预载时，旧预滚会排在新的 PCM 前面，入轨位置直接错乱。
+    this._emitAudioControl('clear_next');
+    this._playNative(track, paused, Math.max(0, Math.round(positionMs) || 0)).catch((e) => {
+      console.warn('[player] restart for buffer mode failed:', e.message);
+    });
   }
 
 
@@ -231,19 +297,28 @@ class MusicPlayer extends EventEmitter {
   }
 
   _handleAudioEnded() {
+    const dur = this._fe_duration || 0;
+    const pos = this._fe_position || 0;
+    // 解码失败或迟到的结束事件会让"这一首结束了"在刚开始时就到达，
+    // 后果是整条队列被连锁跳完。明显没播到一半的结束一律不推进。
+    if (dur > 4000 && pos < dur * 0.5) {
+      console.warn('[player] Ignoring premature ended at',
+        Math.round(pos) + 'ms /', Math.round(dur) + 'ms');
+      return;
+    }
     this.nextTrack();
   }
 
-  _handleAudioCrossfadeComplete(positionMs) {
+  _handleAudioCrossfadeComplete(positionMs, durationMs) {
     this._inCrossfade = false;
-    this._onCrossfadeComplete(positionMs);
+    this._onCrossfadeComplete(positionMs, durationMs);
   }
 
   _handleAudioCrossfadeStart() {
     this._inCrossfade = true;
   }
 
-  _handleGaplessSwitch() {
+  _handleGaplessSwitch(mixerPositionMs, engineDurationMs) {
     this._inCrossfade = false;
     if (this._renderer && this._renderer.promoteNextToCurrent) {
       this._renderer.promoteNextToCurrent();
@@ -257,32 +332,18 @@ class MusicPlayer extends EventEmitter {
         } else {
           this._fe_state = 'stopped';
           this.emit('state_changed', 'stopped');
+          this._emitTransitionState(mixerPositionMs, engineDurationMs, null);
           return;
         }
       }
     }
 
-    const track = this._queue[this._current_index];
-    if (!track) return;
+    const track = this._queue[this._current_index] || null;
+    // 无缝直切按规划的入轨偏移进场，位置/时长都必须跟引擎一致；写死 0 会让
+    // UI 进度条和实际播放位置对不上。
+    this._emitTransitionState(mixerPositionMs, engineDurationMs, track);
 
-    this._fe_position = 0;
-    this._fe_duration = this._resolveDuration(
-      this._renderer ? this._renderer._durationMs : 0,
-      track
-    );
-
-    this.emit('track_changed', JSON.stringify(track));
-    this.emit('liked_changed', this.isCurrentLiked);
-    this.emit('duration_changed', this._fe_duration);
-    this.emit('position_changed', 0);
-    this._emitQueueChangedDelayed(400);
-
-    if (this._shuffle && this._current_index >= 0) {
-      if (!this._shuffle_history.length ||
-          this._shuffle_history[this._shuffle_history.length - 1] !== this._current_index) {
-        this._shuffle_history.push(this._current_index);
-      }
-    }
+    if (track) this._rememberShuffleIndex(this._current_index);
 
     this._schedulePreloadNext(1200);
   }
@@ -313,7 +374,7 @@ class MusicPlayer extends EventEmitter {
 
     const index = Math.max(0, Math.min(startIndex, this._queue.length - 1));
     this._current_index = index;
-    if (this._shuffle) this._shuffle_history.push(index);
+    this._rememberShuffleIndex(index);
     const start = Math.max(0, Number(positionMs) || 0);
     this._fe_position = start;
     this._fe_state = startPaused ? 'paused' : 'stopped';
@@ -378,6 +439,26 @@ class MusicPlayer extends EventEmitter {
     const needsPreload = (this._current_index === this._queue.length - 1);
     this._queue.push(track);
     this._original_queue.push(track);
+    this._emitQueueChanged();
+
+    if (needsPreload && this._automixEnabled) {
+      this._preloadNextTrack();
+    }
+  }
+
+  // 一次追加一批，只发一次队列事件：逐首追加会让界面在中间状态上反复判断
+  appendQueueMany(tracks) {
+    const list = (tracks || []).filter(Boolean);
+    if (!list.length) return;
+    if (!this._queue.length) {
+      this.playTracks(list);
+      return;
+    }
+    const needsPreload = (this._current_index === this._queue.length - 1);
+    for (const t of list) {
+      this._queue.push(t);
+      this._original_queue.push(t);
+    }
     this._emitQueueChanged();
 
     if (needsPreload && this._automixEnabled) {
@@ -469,6 +550,24 @@ class MusicPlayer extends EventEmitter {
     return [...this._queue];
   }
 
+  // 歌手链接等只影响显示的元数据变更：原地刷新队列与原始队列，避免重新开始播放。
+  refreshTrackMetadata(resolver) {
+    if (typeof resolver !== 'function') return false;
+    let changed = false;
+    for (const queue of [this._queue, this._original_queue]) {
+      if (!Array.isArray(queue)) continue;
+      for (const track of queue) {
+        if (!track || !track.id) continue;
+        const fresh = resolver(track);
+        if (!fresh) continue;
+        Object.assign(track, fresh);
+        changed = true;
+      }
+    }
+    if (changed) this._emitQueueChanged();
+    return changed;
+  }
+
   get current_index() {
     return this._current_index;
   }
@@ -479,6 +578,17 @@ class MusicPlayer extends EventEmitter {
       current_index: this._current_index,
     };
     this.emit('queue_changed', JSON.stringify(data));
+  }
+
+  _rememberShuffleIndex(index) {
+    if (!this._shuffle || index < 0) return;
+    const history = this._shuffle_history;
+    if (history.length && history[history.length - 1] === index) return;
+    history.push(index);
+    // Repeat-all can run forever. Keep enough history for Back without
+    // growing one entry per played song for the entire session.
+    const max = Math.max(100, this._queue.length + 100);
+    if (history.length > max) history.splice(0, history.length - max);
   }
 
   _emitQueueChangedDelayed(delayMs) {
@@ -573,11 +683,7 @@ class MusicPlayer extends EventEmitter {
     if (index < 0 || index >= this._queue.length) return;
     this._cancelScheduledPreload();
     this._current_index = index;
-    if (this._shuffle) {
-      if (!this._shuffle_history.length || this._shuffle_history[this._shuffle_history.length - 1] !== index) {
-        this._shuffle_history.push(index);
-      }
-    }
+    this._rememberShuffleIndex(index);
     const track = this._queue[index];
     this._fe_position = 0;
     this._fe_state = 'stopped';
@@ -642,7 +748,7 @@ class MusicPlayer extends EventEmitter {
       this.emit('liked_changed', this.isCurrentLiked);
       this._emitQueueChanged();
 
-      const needsFFmpeg = this._needsFFmpegForTrack(track);
+      let needsFFmpeg = this._needsFFmpegForTrack(track);
       let info;
       if (this._webAudioEnabled && !needsFFmpeg) {
         info = await this._renderer.setupForBrowserDecode(filePath);
@@ -650,6 +756,16 @@ class MusicPlayer extends EventEmitter {
         info = await this._renderer.playFile(filePath);
       }
       if (myToken !== this._nativePlayToken) return;
+
+      // 流式只是为了省内存的本地可解格式：FFmpeg 没吐出任何数据就回退整曲解码，
+      // 避免一首解不出来就触发"结束 → 下一首"的连锁跳歌。
+      if (this._webAudioEnabled && needsFFmpeg && this._shouldStreamLocal(track) &&
+          this._isBrowserDecodableLocal(track) && info && info.started === false) {
+        console.warn('[player] FFmpeg stream produced no data, fallback to full decode:', filePath);
+        needsFFmpeg = false;
+        info = await this._renderer.setupForBrowserDecode(filePath);
+        if (myToken !== this._nativePlayToken) return;
+      }
 
       this._emitSourceFormat('main', info);
 
@@ -667,6 +783,9 @@ class MusicPlayer extends EventEmitter {
         durationMs: durationMs,
         seekOffsetMs: startPositionMs,
         paused: !!startPaused,
+        // 流式曲目渲染层只需建流式节点，不要在 playCurrent 里整曲解码；
+        // 否则主进程刚整文件读完，play_streaming 一到又把这份数据丢掉。
+        streaming: this._webAudioEnabled && needsFFmpeg,
         trackId: track.id || '',
         title: track.title || '',
         artist: track.artist || track.album_artist || '',
@@ -893,7 +1012,7 @@ class MusicPlayer extends EventEmitter {
     }
   }
 
-  _onCrossfadeComplete(mixerPositionMs) {
+  _onCrossfadeComplete(mixerPositionMs, engineDurationMs) {
     if (this._renderer && this._renderer.promoteNextToCurrent) {
       this._renderer.promoteNextToCurrent();
     }
@@ -906,31 +1025,46 @@ class MusicPlayer extends EventEmitter {
         } else {
           this._fe_state = 'stopped';
           this.emit('state_changed', 'stopped');
+          // 队列到底也要把 UI 状态对齐：否则进度条会一直拿旧曲时长去套新曲位置
+          this._emitTransitionState(mixerPositionMs, engineDurationMs, null);
           return;
         }
       }
     }
 
-    const track = this._queue[this._current_index];
-    if (!track) return;
+    const track = this._queue[this._current_index] || null;
+    this._emitTransitionState(mixerPositionMs, engineDurationMs, track);
 
-    const seekOffset = (mixerPositionMs != null) ? mixerPositionMs : (this._renderer ? (this._renderer._seekOffsetMs || 0) : 0);
+    if (track) this._rememberShuffleIndex(this._current_index);
+
+    this._schedulePreloadNext(1200);
+  }
+
+  /**
+   * 过渡结束后把 UI 状态一次性对齐。时长以引擎给的为准（主进程侧解码器的时长
+   * 记录可能还没交接，或晋升早退），位置用引擎给的入轨位置。即使队列里已经
+   * 取不到曲目，也必须把时长/位置推给 UI——否则 UI 会拿旧曲时长去钳新曲位置，
+   * 表现就是过渡后进度条和实际播放对不上。
+   */
+  _emitTransitionState(mixerPositionMs, engineDurationMs, track) {
+    const seekOffset = (typeof mixerPositionMs === 'number' && isFinite(mixerPositionMs))
+      ? Math.max(0, Math.round(mixerPositionMs))
+      : (this._renderer ? (this._renderer._seekOffsetMs || 0) : 0);
+    const engineDur = (typeof engineDurationMs === 'number' && engineDurationMs > 0)
+      ? Math.round(engineDurationMs) : 0;
+
     this._fe_position = seekOffset;
-    this._fe_duration = this._resolveDuration(this._renderer._durationMs, track);
-    this.emit('track_changed', JSON.stringify(track));
-    this.emit('liked_changed', this.isCurrentLiked);
+    this._fe_duration = engineDur > 0
+      ? engineDur
+      : this._resolveDuration(this._renderer ? this._renderer._durationMs : 0, track);
+
+    if (track) {
+      this.emit('track_changed', JSON.stringify(track));
+      this.emit('liked_changed', this.isCurrentLiked);
+    }
     this.emit('duration_changed', this._fe_duration);
     this.emit('position_changed', seekOffset);
     this._emitQueueChangedDelayed(400);
-
-    if (this._shuffle && this._current_index >= 0) {
-      if (!this._shuffle_history.length ||
-          this._shuffle_history[this._shuffle_history.length - 1] !== this._current_index) {
-        this._shuffle_history.push(this._current_index);
-      }
-    }
-
-    this._schedulePreloadNext(1200);
   }
 
   setAutomixEnabled(enabled) {
@@ -953,6 +1087,8 @@ class MusicPlayer extends EventEmitter {
     if (this._settings) this._settings.set('radical_transitions', this._radicalTransitions);
     this.emit('audio_control', JSON.stringify({ action: 'set_radical_transitions', enabled: this._radicalTransitions }));
     if (this._radicalTransitions && !this._automixEnabled) this.setAutomixEnabled(true);
+    // 扩展特效要从完整 buffer 截片段；流式播放时切回整曲解码。
+    if (this._radicalTransitions) this._restartForBufferMode(this._fe_position);
     if (this._automixEnabled && this._fe_state === 'playing') this._preloadNextTrack();
   }
 
@@ -975,8 +1111,17 @@ class MusicPlayer extends EventEmitter {
 
   play() {
     if (this._renderer && this._renderer.isInitialized) {
-      this.emit('audio_control', JSON.stringify({ action: 'resume' }));
-      this._renderer.play();
+      const r = this._renderer;
+      // 只有解码器真的会被重启时（槽位已死）才需要渲染侧重锚：节点里残留的 PCM
+      // 属于旧时间轴，新流接在后面会重复播放。暂停时解码器保持存活，恢复直接续上。
+      const slotAlive = !!(r._decoder && r._decoder.isSlotActive && r._decoder.isSlotActive('main'));
+      const restream = r._webAudioBrowserDecode === false && r._resumePositionMs != null && !slotAlive;
+      this.emit('audio_control', JSON.stringify({
+        action: 'resume',
+        restream: restream,
+        positionMs: restream ? Math.round(r._resumePositionMs) : 0,
+      }));
+      r.play();
       return;
     }
     // Session restore can leave a queue + current track that nobody ever
@@ -1102,6 +1247,8 @@ class MusicPlayer extends EventEmitter {
   setVocalControl(enabled) {
     this._vocalControl = !!enabled;
     this.emit('audio_control', JSON.stringify({ action: 'set_vocal_control', enabled: this._vocalControl }));
+    // 人声分离需要整段缓冲；正在流式播放时切到整曲解码再继续。
+    if (this._vocalControl) this._restartForBufferMode(this._fe_position);
   }
 
   setVocalVolume(level) {
@@ -1117,6 +1264,7 @@ class MusicPlayer extends EventEmitter {
     if (this._automixEnabled) {
       this.emit('audio_control', JSON.stringify({ action: 'set_crossfade', enabled: !stActive }));
     }
+    if (stActive) this._restartForBufferMode(this._fe_position);
   }
 
   setPitch(pitch) {
@@ -1125,6 +1273,7 @@ class MusicPlayer extends EventEmitter {
     if (this._automixEnabled) {
       this.emit('audio_control', JSON.stringify({ action: 'set_crossfade', enabled: !stActive }));
     }
+    if (stActive) this._restartForBufferMode(this._fe_position);
   }
 
   setRate(rate) {
@@ -1134,6 +1283,7 @@ class MusicPlayer extends EventEmitter {
       this.emit('audio_control', JSON.stringify({ action: 'set_crossfade', enabled: !stActive }));
     }
     this.emit('audio_control', JSON.stringify({ action: 'set_rate', value: this._rate }));
+    if (stActive) this._restartForBufferMode(this._fe_position);
   }
 
   get tempo() { return this._renderer ? this._renderer.tempo : 1.0; }
@@ -1238,6 +1388,7 @@ class MusicPlayer extends EventEmitter {
           durationMs: this._fe_duration,
           seekOffsetMs: seekOffset,
           paused: !wasPlaying,
+          streaming: this._webAudioEnabled && needsFFmpeg,
           trackId: currentTrack.id || '',
           title: currentTrack.title || '',
           artist: currentTrack.artist || currentTrack.album_artist || '',
@@ -1333,6 +1484,7 @@ class MusicPlayer extends EventEmitter {
           durationMs: this._fe_duration,
           seekOffsetMs: seekOffset,
           paused: !wasPlaying,
+          streaming: this._webAudioEnabled && needsFFmpeg,
           trackId: currentTrack.id || '',
           title: currentTrack.title || '',
           artist: currentTrack.artist || currentTrack.album_artist || '',
@@ -1449,11 +1601,7 @@ class MusicPlayer extends EventEmitter {
       }
     }
     this._current_index = nxt;
-    if (this._shuffle) {
-      if (!this._shuffle_history.length || this._shuffle_history[this._shuffle_history.length - 1] !== nxt) {
-        this._shuffle_history.push(nxt);
-      }
-    }
+    this._rememberShuffleIndex(nxt);
     const track = this._queue[nxt];
     this._fe_position = 0;
     this.emit('track_changed', JSON.stringify(track));

@@ -8,9 +8,24 @@
   var GITHUB_REPO = 'https://github.com/Seirai-Haraguchi/Project-Carminium';
   var GITHUB_ISSUES = 'https://github.com/Seirai-Haraguchi/Project-Carminium/issues';
   var GITHUB_RELEASES = 'https://github.com/Seirai-Haraguchi/Project-Carminium/releases';
+  var GITLAB_REPO = 'https://gitlab.com/Seirai-Haraguchi/carminium';
 
   var CHEVRON_SVG = '<svg class="about-chevron" viewBox="0 0 24 24" width="20" height="20">' +
     '<path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z" fill="currentColor"/></svg>';
+
+  var GITHUB_ICON_SVG = '<svg class="about-link-icon" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<path fill="currentColor" d="M12 .297c-6.43 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.477 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>';
+
+  var GITLAB_ICON_SVG = '<svg class="about-link-icon" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<path fill="currentColor" d="m23.6004 9.5927-.0337-.0862L20.3.9814a.851.851 0 0 0-.3362-.405.8748.8748 0 0 0-.9997.0539.8748.8748 0 0 0-.29.4399l-2.2055 6.748H7.5375l-2.2057-6.748a.8573.8573 0 0 0-.29-.4412.8748.8748 0 0 0-.9997-.0537.8585.8585 0 0 0-.3362.4049L.4332 9.5015l-.0325.0862a6.0657 6.0657 0 0 0 2.0119 7.0105l.0113.0087.03.0213 4.976 3.7264 2.462 1.8633 1.4995 1.1321a1.0085 1.0085 0 0 0 1.2197 0l1.4995-1.1321 2.4619-1.8633 5.006-3.7489.0125-.01a6.0682 6.0682 0 0 0 2.0094-7.003z"/></svg>';
+
+  var COMMUNITY_LINKS = [
+    { nameKey: 'about.githubRepo', url: GITHUB_REPO, icon: GITHUB_ICON_SVG },
+    { nameKey: 'about.gitlabRepo', url: GITLAB_REPO, icon: GITLAB_ICON_SVG },
+  ];
+
+  // 开发人员卡片最多直接铺这么多，剩下的收进「更多贡献者」
+  var DEVELOPER_LIMIT = 6;
 
   page.render = function (container) {
     var oldBar = document.querySelector('.az-jump-bar-wrapper');
@@ -30,13 +45,7 @@
         _renderAboutBody() +
       '</div>';
 
-    _bindEvents(container);
-    _initLogoTheme(container);
-    _loadAppInfo();
-
-    if (App.i18n && App.i18n.applyToDOM) {
-      App.i18n.applyToDOM(container);
-    }
+    _init(container);
   };
 
   page.renderInto = function (container) {
@@ -45,48 +54,39 @@
         _renderAboutBody() +
       '</div>';
 
-    _bindEventsInline(container);
+    _init(container);
+  };
+
+  function _init(container) {
+    _bindEvents(container);
     _initLogoTheme(container);
     _loadAppInfo();
+
+    if (_contributors) _renderContributors();
+    else _loadContributors();
 
     if (App.i18n && App.i18n.applyToDOM) {
       App.i18n.applyToDOM(container);
     }
-  };
+  }
 
   function _renderAboutBody() {
     return '' +
       '<div class="settings-group">' +
-        '<div class="settings-group-header" data-i18n="about.versionInfo">版本信息</div>' +
+        '<div class="settings-group-header" data-i18n="about.software">关于软件</div>' +
         '<div class="md-seglist">' +
-          '<div class="settings-row about-version-card" id="about-version-card">' +
+          '<div class="settings-row about-version-card">' +
             '<img class="about-app-icon" src="logo.svg" alt="">' +
             '<div class="settings-row-body">' +
               '<p class="settings-row-label">Carminium</p>' +
               '<span class="settings-row-sub" id="about-version-text" data-i18n="common.loading">加载中…</span>' +
             '</div>' +
-            '<div class="settings-row-trailing">' + CHEVRON_SVG + '</div>' +
-          '</div>' +
-          '<div class="about-version-expander" id="about-version-expander">' +
-            '<div class="about-version-expander-inner">' +
-              '<p class="about-copyright">Project Carminium, Version <span id="about-detail-version">…</span></p>' +
-              '<p class="about-copyright"><span data-i18n="about.buildLabel">构建版本</span>: <span id="about-detail-build">…</span></p>' +
-              '<p class="about-copyright">© 2026 Seirai Haraguchi, YUNOFACTORY. All rights reserved.</p>' +
-              '<p class="about-copyright">"Carminium" is an Open-Source Software.</p>' +
-              '<p class="about-copyright">Made with ❤ by Seirai Haraguchi & AstrZero.</p>' +
-              '<div class="about-links">' +
-                '<a class="btn-filled" href="' + GITHUB_REPO + '" target="_blank" rel="noopener noreferrer">' +
-                  '<span data-i18n="about.githubRepo">GitHub 仓库</span>' +
-                  '<span class="material-symbols-rounded">open_in_new</span>' +
-                '</a>' +
-              '</div>' +
+            '<div class="settings-row-trailing">' +
+              '<span class="md-chip about-chip-dev" id="about-dev-chip" hidden>DEV</span>' +
             '</div>' +
           '</div>' +
         '</div>' +
-      '</div>' +
 
-      '<div class="settings-group">' +
-        '<div class="settings-group-header" data-i18n="about.actions">操作</div>' +
         '<div class="md-seglist">' +
           '<div class="settings-row about-action-row" id="about-check-update">' +
             '<div class="settings-row-body">' +
@@ -108,7 +108,58 @@
             '<div class="settings-row-trailing">' + CHEVRON_SVG + '</div>' +
           '</div>' +
         '</div>' +
+      '</div>' +
+
+      '<div class="settings-group" id="about-developers-group" hidden>' +
+        '<div class="settings-group-header" data-i18n="about.developers">开发人员</div>' +
+        '<div class="md-seglist about-grid" id="about-developers"></div>' +
+        '<div class="md-seglist" id="about-more-list" hidden>' +
+          '<div class="settings-row about-panel-row" id="about-more-row">' +
+            '<div class="settings-row-body"><p class="settings-row-label" data-i18n="about.moreContributors">更多贡献者</p></div>' +
+            '<div class="settings-row-trailing">' + CHEVRON_SVG + '</div>' +
+          '</div>' +
+          '<div class="about-panel" id="about-more-panel">' +
+            '<div class="about-panel-inner">' +
+              '<div class="md-seglist about-grid about-grid--nested" id="about-more-contributors"></div>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="settings-group">' +
+        '<div class="settings-group-header" data-i18n="about.community">社区与资讯</div>' +
+        '<div class="md-seglist about-grid">' +
+          COMMUNITY_LINKS.map(_renderCommunityCard).join('') +
+        '</div>' +
       '</div>';
+  }
+
+  function _renderCommunityCard(item) {
+    return '<a class="settings-row about-link-card" href="' + item.url + '" target="_blank" rel="noopener noreferrer">' +
+      item.icon +
+      '<span class="settings-row-body">' +
+        '<span class="settings-row-label" data-i18n="' + item.nameKey + '"></span>' +
+      '</span>' +
+    '</a>';
+  }
+
+  function _renderContributorCard(item) {
+    var name = _escapeHtml(item.name);
+    var avatar = item.avatar
+      ? '<img src="' + _escapeHtml(item.avatar) + '" alt="" loading="lazy" referrerpolicy="no-referrer">'
+      : '';
+    var body =
+      '<span class="about-avatar' + (item.avatar ? '' : ' is-fallback') + '">' +
+        avatar +
+        '<span class="about-avatar-initial">' + _escapeHtml(String(item.name || '?').charAt(0)) + '</span>' +
+      '</span>' +
+      '<span class="settings-row-body">' +
+        '<span class="settings-row-label">' + name + '</span>' +
+        '<span class="settings-row-sub">' + _escapeHtml(_t(item.role === 'owner' ? 'about.role.owner' : 'about.role.contributor')) + '</span>' +
+      '</span>';
+
+    if (!item.url) return '<div class="settings-row about-person-card">' + body + '</div>';
+    return '<a class="settings-row about-person-card" href="' + _escapeHtml(item.url) + '" target="_blank" rel="noopener noreferrer">' + body + '</a>';
   }
 
   function _bindEvents(container) {
@@ -126,48 +177,12 @@
       });
     }
 
-    var versionCard = container.querySelector('#about-version-card');
-    var versionExpander = container.querySelector('#about-version-expander');
-    if (versionCard && versionExpander) {
-      versionCard.addEventListener('click', function () {
-        var isActive = versionExpander.classList.toggle('active');
-        versionCard.classList.toggle('expanded', isActive);
-      });
-    }
-
-    var release = container.querySelector('#about-release');
-    if (release) {
-      release.addEventListener('click', function () {
-        window.open(GITHUB_RELEASES, '_blank');
-      });
-    }
-
-    _bindUpdateRow(container);
-
-    var feedback = container.querySelector('#about-feedback');
-    if (feedback) {
-      feedback.addEventListener('click', function () {
-        window.open(GITHUB_ISSUES, '_blank');
-      });
-    }
-
-    var diag = container.querySelector('#about-diagnostic');
-    if (diag) {
-      diag.addEventListener('click', function () {
-        _showDiagnosticDialog();
-      });
-    }
-
-    _initLogoEasterEgg(container);
-  }
-
-  function _bindEventsInline(container) {
-    var versionCard = container.querySelector('#about-version-card');
-    var versionExpander = container.querySelector('#about-version-expander');
-    if (versionCard && versionExpander) {
-      versionCard.addEventListener('click', function () {
-        var isActive = versionExpander.classList.toggle('active');
-        versionCard.classList.toggle('expanded', isActive);
+    var moreRow = container.querySelector('#about-more-row');
+    var morePanel = container.querySelector('#about-more-panel');
+    if (moreRow && morePanel) {
+      moreRow.addEventListener('click', function () {
+        var isActive = morePanel.classList.toggle('active');
+        moreRow.classList.toggle('expanded', isActive);
       });
     }
 
@@ -203,17 +218,77 @@
       var info;
       try { info = JSON.parse(res); } catch (e) { return; }
       var el = document.getElementById('about-version-text');
-      if (el) {
-        var ver = info.version || '0.0.0';
-        var text = ver;
-        if (info.codename) text += ' (Codename ' + info.codename + ')';
-        el.textContent = text;
-      }
-      var verEl = document.getElementById('about-detail-version');
-      if (verEl) verEl.textContent = info.version || '0.0.0';
-      var buildEl = document.getElementById('about-detail-build');
-      if (buildEl) buildEl.textContent = info.build !== undefined && info.build !== '' ? info.build : 'N/A';
+      if (!el) return;
+      var text = info.version || '0.0.0';
+      if (info.codename) text += ' (Codename ' + info.codename + ')';
+      el.textContent = text;
     });
+
+    var devChip = document.getElementById('about-dev-chip');
+    if (devChip) {
+      try { devChip.hidden = sessionStorage.getItem('carminium_debug') !== '1'; } catch (e) { devChip.hidden = true; }
+    }
+  }
+
+  // ── 贡献者 ──────────────────────────────────────────────────
+  var _contributors = null;
+  var _contributorsLoading = false;
+
+  function _loadContributors() {
+    if (_contributorsLoading || !App.utils || !App.utils.call) return;
+    _contributorsLoading = true;
+    App.utils.call('get_contributors').then(function (raw) {
+      var res = null;
+      try { res = JSON.parse(raw); } catch (e) { res = null; }
+      _contributorsLoading = false;
+      if (!res || !res.ok || !Array.isArray(res.list) || res.list.length === 0) return;
+      _contributors = res.list;
+      _renderContributors();
+    }, function () {
+      _contributorsLoading = false;
+    });
+  }
+
+  // 数据可能在切页/切语言之后才回来，一律认当前挂着的节点
+  function _renderContributors() {
+    var list = _contributors;
+    var group = document.getElementById('about-developers-group');
+    var box = document.getElementById('about-developers');
+    if (!group || !box) return;
+    if (!list || !list.length) {
+      group.hidden = true;
+      return;
+    }
+
+    group.hidden = false;
+    box.innerHTML = list.slice(0, DEVELOPER_LIMIT).map(_renderContributorCard).join('');
+    _bindAvatarFallbacks(box);
+
+    var more = list.slice(DEVELOPER_LIMIT);
+    var moreList = document.getElementById('about-more-list');
+    var moreBox = document.getElementById('about-more-contributors');
+    if (moreList && moreBox) {
+      moreList.hidden = more.length === 0;
+      moreBox.innerHTML = more.map(_renderContributorCard).join('');
+      _bindAvatarFallbacks(moreBox);
+    }
+  }
+
+  function _bindAvatarFallbacks(root) {
+    var imgs = root.querySelectorAll('.about-avatar img');
+    for (var i = 0; i < imgs.length; i++) {
+      imgs[i].addEventListener('error', function () {
+        if (this.parentNode) this.parentNode.classList.add('is-fallback');
+      });
+    }
+  }
+
+  function _escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 
   // ── 检查更新 ────────────────────────────────────────────────

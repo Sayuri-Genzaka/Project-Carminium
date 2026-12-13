@@ -6,6 +6,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const AppDisplayName = require('./app_display_name');
 
 let LoudnessAnalyzer = null;
 try {
@@ -217,6 +218,9 @@ const UPDATE_SOURCE_TIMEOUT_MS = 8000;
 const UPDATE_SOURCE_COOLDOWN_MS = 10 * 60 * 1000;
 const _updateCooldown = { github: 0, gitlab: 0 };
 
+const CONTRIBUTORS_CACHE_MS = 10 * 60 * 1000;
+let _contributorsCache = { at: 0, list: [] };
+
 function _childSignal(parent, ms) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
@@ -275,6 +279,29 @@ async function _collectUpdateCandidates(signal) {
   return found[0];
 }
 
+// 贡献者：匿名贡献者只有 name、没有 login / 头像，role 由前端按 key 翻译。
+async function _githubContributors(signal) {
+  const data = await _getJson(UPDATE_GH_API + '/contributors?per_page=100&anon=true', signal, {
+    Accept: 'application/vnd.github+json',
+  });
+  if (!Array.isArray(data)) return [];
+  const owner = UPDATE_GH_SLUG.split('/')[0];
+  const list = [];
+  for (const item of data) {
+    if (!item || item.type === 'Bot') continue;
+    const login = String(item.login || '');
+    if (!login && !item.name) continue;
+    if (/\[bot\]$/i.test(login)) continue;
+    list.push({
+      name: login || String(item.name),
+      role: login === owner ? 'owner' : 'contributor',
+      url: String(item.html_url || ''),
+      avatar: String(item.avatar_url || ''),
+    });
+  }
+  return list;
+}
+
 const FLOATING_EVENTS = new Set([
   'track_changed',
   'playback_state_changed',
@@ -306,6 +333,15 @@ class Bridge extends EventEmitter {
     this._scanWorker = new LibraryWorkerHost(settings, (status) => {
       try { this._emit('library_scan_status', _dump(status)); } catch {  }
     });
+    // Metadata extraction can read an entire file. Use a separate idle worker so
+    // a local scan cannot delay covers/lyrics, and large reads stay off the UI thread.
+    this._metadataWorker = new LibraryWorkerHost(settings);
+    if (typeof library.setExtractExecutors === 'function') {
+      library.setExtractExecutors({
+        cover: (filePath) => this._metadataWorker.extractCover(filePath),
+        lyrics: (trackId) => this._metadataWorker.extractEmbeddedLyrics(trackId),
+      });
+    }
     // Remote updates use a different worker and connection from local scans.
     this._updateWorker = new LibraryUpdateWorkerHost(settings, (status) => {
       try {
@@ -395,6 +431,10 @@ class Bridge extends EventEmitter {
         this._allTracksJsonDirty = true;
         this._foldersJson = null;
         this._foldersJsonDirty = true;
+        this._albumsJson = null;
+        this._albumsJsonDirty = true;
+        this._artistsJson = null;
+        this._artistsJsonDirty = true;
       });
     } catch (e) {
       console.warn('[bridge] Memory manager integration failed:', e.message);
@@ -427,6 +467,36 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       renderer.sendFfmpegState = (channel, finished) => {
         this._sendFfmpegState(channel, finished);
       };
+      // 预载路晋升为主路：在途窗口与暂停状态跟着槽位一起交接。
+      // 只有解码槽位真的从 next 迁到 main 时才交接：过渡到本地 buffer 曲目
+      // （next 没有解码槽）或预载已被取消时，next 的账本与主路无关，
+      // 照搬过去会让主路窗口被高估、ffmpeg 永久停在暂停状态。
+      const promote = renderer.promoteNextToCurrent;
+      if (typeof promote === 'function') {
+        renderer.promoteNextToCurrent = (...args) => {
+          const decoder = renderer._decoder;
+          const hadNextSlot = !!(decoder && decoder.isSlotActive && decoder.isSlotActive('next'));
+          const result = promote.apply(renderer, args);
+          if (hadNextSlot) this._promotePcmWindow();
+          // 告诉渲染侧：主进程的旧曲解码器已经处理完，之后的 main PCM 属于新曲。
+          // 渲染侧在收到之前必须丢弃 main PCM，否则旧曲在途的 PCM 会被推进
+          // 已经切换好的新曲节点，听起来就是上一首突然正常音量冒出来一段。
+          if (this._mainWindow && !this._mainWindow.isDestroyed()) {
+            this._mainWindow.webContents.send('audio_promoted');
+          }
+          return result;
+        };
+      }
+      // 取消预载：next 槽位已死，它的在途量与暂停标志必须一起清掉，
+      // 否则残留会被下一次晋升搬进主路。
+      const cancelPreload = renderer.cancelPreloadNext;
+      if (typeof cancelPreload === 'function') {
+        renderer.cancelPreloadNext = (...args) => {
+          const result = cancelPreload.apply(renderer, args);
+          this._resetPcmWindow('next');
+          return result;
+        };
+      }
     }
 
     player.on('audio_control', (json) => {
@@ -590,6 +660,17 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     }
   }
 
+  async _queryLibrary(what, fallbackFn, args = []) {
+    if (this._metadataWorker) {
+      try {
+        return await this._metadataWorker.query(what, args);
+      } catch (e) {
+        console.warn('[bridge] library query worker fallback:', what, (e && e.message) || e);
+      }
+    }
+    return _dump(fallbackFn());
+  }
+
   async _getTracksJsonAsync() {
     if (!this._allTracksJsonDirty && this._allTracksJson) return this._allTracksJson;
     if (this._tracksDumpInflight) return this._tracksDumpInflight;
@@ -652,16 +733,91 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     if (this._libraryUpdatedTimer.unref) this._libraryUpdatedTimer.unref();
   }
 
+  /**
+   * 流式背压窗口（采样数）：按"已发送 - 已确认消费"控制在途 PCM。
+   * 高水位 3 秒、低水位 1 秒；渲染侧 worklet 环形缓冲最多 8 秒，
+   * 所以即使渲染主线程卡顿、flow_pause 指令迟到，也不会顶爆缓冲、不会丢音频。
+   *
+   * 窗口必须按各槽位自己的声道数换算：过渡时主路与预载路的声道数经常不同
+   * （立体声 → 多声道），借主路的声道数会让预载路的窗口只剩 1 秒（欠载）
+   * 或放大到 9 秒（超出渲染侧环形缓冲硬上限而丢数据）。
+   *
+   * @param {number} sec 秒数
+   * @param {string} [k] 槽位：'main' 或 'next'
+   * @returns {number} 对应的交织采样数
+   */
+  _pcmWindow(sec, k) {
+    const r = this._player && this._player._renderer;
+    const sr = (r && r._sampleRate) || 44100;
+    const fmt = (k === 'next' && r && r._nextFormat && r._nextFormat.channels > 0)
+      ? r._nextFormat
+      : (r && r._currentFormat);
+    const ch = (fmt && fmt.channels) || 2;
+    return Math.round(sr * ch * sec);
+  }
+
   _sendAudioPcm(channel, float32Array) {
 
     const ipcChannel = channel === 'main' ? 'audio_pcm_main' : 'audio_pcm_next';
+    const k = channel === 'next' ? 'next' : 'main';
+    if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
+    if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
+    const sent = (this._pcmOutstanding[k] || 0) + float32Array.length;
+    this._pcmOutstanding[k] = sent;
+
+    // 背压：在途 PCM 超过窗口就暂停 ffmpeg 输出。渲染侧一旦卡住不再确认消费，
+    // 这里会立刻停住上游，不必等渲染主线程把 flow_pause 送过来。
+    // 每次超窗都重新下发暂停（幂等）：渲染侧的 flow_resume 可能把 stdout 放开，
+    // 只在"未暂停"时才暂停会让在途量失控、顶爆渲染侧缓冲。
+    if (sent > this._pcmWindow(3, k)) {
+      this._pcmPaused[k] = true;
+      const renderer = this._player && this._player._renderer;
+      if (renderer && renderer.pauseStdout) renderer.pauseStdout(k);
+    }
 
     if (this._mainWindow && !this._mainWindow.isDestroyed()) {
       this._mainWindow.webContents.send(ipcChannel, float32Array);
     }
   }
 
+  /**
+   * 清掉某个槽位的在途账本与暂停标志（槽位已死 / 新一段流开始时用）。
+   * 暂停标志必须一起清：stdout 可能仍处于暂停态，而已经没有任何人再为它确认。
+   *
+   * @param {string} k 槽位：'main' 或 'next'
+   */
+  _resetPcmWindow(k) {
+    if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
+    if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
+    this._pcmOutstanding[k] = 0;
+    this._pcmPaused[k] = false;
+  }
+
+  /**
+   * 预载路晋升为主路：解码槽位整体交接，在途窗口与暂停状态必须跟着走，
+   * 否则主路会带着预载路的暂停标志（stdout 已被暂停）却再也没人恢复它。
+   */
+  _promotePcmWindow() {
+    if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
+    if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
+    this._pcmOutstanding.main = this._pcmOutstanding.next || 0;
+    this._pcmPaused.main = this._pcmPaused.next === true;
+    this._pcmOutstanding.next = 0;
+    this._pcmPaused.next = false;
+  }
+
   _sendFfmpegState(channel, finished) {
+    const k = channel === 'next' ? 'next' : 'main';
+    if (!finished) {
+      // 新一段流开始（起播 / seek / 重试）：清空窗口并恢复输出。
+      // 注意：_sendFfmpegState 会在 _sendAudioPcm 之前就被调用（playFile 起播时），
+      // 所以这里必须懒初始化，否则会抛 TypeError 导致播放失败。
+      this._resetPcmWindow(k);
+      // 无条件恢复（resumeStdout 幂等）：新一段流必须能重新拿到数据，
+      // 任何残留的暂停状态都会让播放卡在"转圈不出声"。
+      const renderer = this._player && this._player._renderer;
+      if (renderer && renderer.resumeStdout) renderer.resumeStdout(k);
+    }
 
     if (this._mainWindow && !this._mainWindow.isDestroyed()) {
       this._mainWindow.webContents.send('audio_ffmpeg_state', channel, finished);
@@ -687,6 +843,17 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
   setFloatingClosedCallback(cb) {
     this._floatingClosedCallback = cb;
+  }
+
+  /**
+   * 主进程侧改了设置（桌面歌词的锁定/字号/关闭）后广播全量 settings，
+   * 让主窗设置页与正在播放页的开关不必等下次打开才对齐。
+   * 只广播不落盘：调用方负责先 settings.set()。
+   */
+  broadcastSettings() {
+    const settingsJson = _dump(this._settings.all());
+    this.emit('settings_changed', settingsJson);
+    this._emit('settings_changed', settingsJson);
   }
 
   _hydrateTrackLyrics(tracks) {
@@ -755,6 +922,16 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     this._emit('liked_artists_changed', payload);
   }
 
+  _refreshPlayerArtistMetadata() {
+    if (!this._player || typeof this._player.refreshTrackMetadata !== 'function') return;
+    this._player.refreshTrackMetadata((track) => {
+      const fresh = this._lib.getTrack(track.id);
+      if (!fresh) return null;
+      this._lib._decorateTrack(fresh);
+      return fresh;
+    });
+  }
+
   _emitLikedAlbumsChanged() {
     const payload = _dump(this._lib.getLikedAlbums());
     this.emit('liked_albums_changed', payload);
@@ -775,7 +952,87 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     this._emitSubsonicServersChanged();
   }
 
+  _aliasLookupEnabled() {
+    if (this._settings.get('title_translation', true) === false) return false;
+    return this._settings.get('language', 'zh-CN') === 'zh-CN';
+  }
+
+  _enqueueAliasLookups(trackIds) {
+    if (!this._aliasQueue) {
+      this._aliasQueue = [];
+      this._aliasQueued = new Set();
+      this._aliasActive = 0;
+    }
+    let added = 0;
+    for (const raw of trackIds) {
+      const id = String(raw || '');
+      if (!id || this._aliasQueued.has(id)) continue;
+      this._aliasQueued.add(id);
+      this._aliasQueue.push(id);
+      added++;
+    }
+    this._pumpAliasQueue();
+    return added;
+  }
+
+  // 串行 + 间隔，别把平台接口打成风控；查到的结果落库并广播给渲染侧。
+  _pumpAliasQueue() {
+    while (this._aliasActive < 1 && this._aliasQueue.length > 0) {
+      const id = this._aliasQueue.shift();
+      this._aliasActive++;
+      this._runAliasLookup(id)
+        .catch(() => {  })
+        .then(() => {
+          this._aliasActive--;
+          this._aliasQueued.delete(id);
+          if (this._aliasQueue.length > 0) setTimeout(() => this._pumpAliasQueue(), 250);
+        });
+    }
+  }
+
+  async _runAliasLookup(trackId) {
+    if (!this._aliasLookupEnabled()) return;
+    const track = this._lib.getTrack(trackId);
+    if (!track) return;
+
+    // 只有真的查到译名（或用户手写过）才算「查过」；空结果不落库，
+    // 否则会把这条曲目永久锁成「无译名」，之后再改匹配规则也救不回来。
+    const existing = this._lib.getTrackAlias(trackId);
+    if (existing && (existing.custom || existing.zh_title)) return;
+    if (!this._aliasMiss) this._aliasMiss = new Set();
+    if (this._aliasMiss.has(trackId)) return;
+
+    const { lookupTitleAlias, needsTranslation } = require('./title_alias');
+    if (!needsTranslation(track.title)) return;
+    const hit = await lookupTitleAlias(track.title, track.artist);
+    if (!hit || hit.failed || !hit.alias) {
+      this._aliasMiss.add(trackId);
+      return;
+    }
+
+    const row = this._lib.setTrackAlias(trackId, {
+      zh_title: hit.alias,
+      source: hit.source || '',
+    });
+    this._allTracksJsonDirty = true;
+    this._emit('track_aliases_updated', _dump({ [trackId]: row }));
+  }
+
   registerIpcHandlers() {
+
+    // 流式背压：渲染侧回报已消费的采样数，降到低水位以下才恢复 ffmpeg 输出
+    ipcMain.on('audio_pcm_ack', (_e, channel, frames) => {
+      const k = channel === 'next' ? 'next' : 'main';
+      if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
+      if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
+      const n = Math.max(0, frames | 0);
+      this._pcmOutstanding[k] = Math.max(0, (this._pcmOutstanding[k] || 0) - n);
+      if (this._pcmPaused[k] && this._pcmOutstanding[k] < this._pcmWindow(1, k)) {
+        this._pcmPaused[k] = false;
+        const renderer = this._player && this._player._renderer;
+        if (renderer && renderer.resumeStdout) renderer.resumeStdout(k);
+      }
+    });
 
     ipcMain.on('audio_output', (_e, arrayBuffer) => {
       const renderer = this._player._renderer;
@@ -799,14 +1056,14 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.on('audio_position_tick', (_e, ms) => {
       this._player._handleAudioPositionTick(ms);
     });
-    ipcMain.on('audio_crossfade_complete', (_e, positionMs) => {
-      this._player._handleAudioCrossfadeComplete(positionMs);
+    ipcMain.on('audio_crossfade_complete', (_e, positionMs, durationMs) => {
+      this._player._handleAudioCrossfadeComplete(positionMs, durationMs);
     });
     ipcMain.on('audio_crossfade_start', () => {
       this._player._handleAudioCrossfadeStart();
     });
-    ipcMain.on('audio_gapless_switch', () => {
-      this._player._handleGaplessSwitch();
+    ipcMain.on('audio_gapless_switch', (_e, positionMs, durationMs) => {
+      this._player._handleGaplessSwitch(positionMs, durationMs);
     });
 
     // 虚拟低音参数由渲染进程算好后送过来，原生 DSP 在设备回调里应用。
@@ -832,6 +1089,14 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
         renderer.resumeStdout(opts.channel || 'main');
       }
       return true;
+    });
+
+    // 渲染侧接管播放（模型人声 stem）之后，把原曲流重新拉回指定位置：
+    // 只重启主解码槽，不动原生输出，避免切换时断流。
+    ipcMain.handle('audio_decoder_restart', (_e, positionMs) => {
+      const renderer = this._player && this._player._renderer;
+      if (!renderer || typeof renderer.restartMainDecoder !== 'function') return false;
+      return renderer.restartMainDecoder(Math.max(0, Number(positionMs) || 0));
     });
 
     ipcMain.on('decode_audio_file', async (_e, filePath) => {
@@ -866,7 +1131,10 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
               sendErr(err.message);
               return;
             }
-            const ab = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+            // Buffer 独占整个 ArrayBuffer 时直接复用，避免再复制一份整文件数据
+            const ab = (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength)
+              ? data.buffer
+              : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
             sendOk(ab);
           });
         }
@@ -881,9 +1149,17 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('get_folders', () => this._getFoldersJsonCached());
     ipcMain.handle('get_album_tracks', (_e, albumJson) => {
       const data = JSON.parse(albumJson);
-      return _dump(this._lib.getAlbumTracks(data.album || '', data.album_artist || null));
+      const album = data.album || '';
+      const albumArtist = data.album_artist || null;
+      return this._queryLibrary(
+        'album_tracks',
+        () => this._lib.getAlbumTracks(album, albumArtist),
+        [album, albumArtist]
+      );
     });
-    ipcMain.handle('get_artist_tracks', (_e, artist) => _dump(this._lib.getArtistTracks(artist)));
+    ipcMain.handle('get_artist_tracks', (_e, artist) => {
+      return this._queryLibrary('artist_tracks', () => this._lib.getArtistTracks(artist), [artist]);
+    });
     ipcMain.handle('search_tracks', (_e, query) => _dump(this._lib.searchTracks(query)));
 
     ipcMain.handle('open_folder_dialog', () => {
@@ -1288,6 +1564,48 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
     });
 
+    // ── 歌手链接（只做显示映射，不回写曲目标签） ─────────────────────
+    ipcMain.handle('get_artist_links', () => _dump(this._lib.getArtistLinks()));
+    ipcMain.handle('get_artist_link_candidates', async (_e, name) => {
+      try {
+        const data = this._lib.getArtistLinkCandidates(name);
+        if (this._coverServer && typeof this._coverServer.getArtistAliases === 'function') {
+          let aliases = [];
+          try { aliases = await this._coverServer.getArtistAliases(data.current.name); } catch {  }
+          this._lib.applyArtistAliasHints(data, aliases);
+        }
+        return _dump(data);
+      } catch (e) {
+        return _dump({ error: String((e && e.message) || e) });
+      }
+    });
+    ipcMain.handle('save_artist_link', (_e, payloadJson) => {
+      try {
+        const payload = JSON.parse(payloadJson || '{}');
+        const link = this._lib.saveArtistLink(payload);
+        // 链接只改变显示名，不影响抓到/缓存的艺人图片与别名，别顺手清缓存。
+        this._refreshPlayerArtistMetadata();
+        this._emitLibraryUpdated();
+        this._emitLikedArtistsChanged();
+        return _dump({ ok: true, link });
+      } catch (e) {
+        return _dump({ ok: false, error: String((e && e.message) || e) });
+      }
+    });
+    ipcMain.handle('delete_artist_link', (_e, idOrName) => {
+      try {
+        const ok = this._lib.deleteArtistLink(idOrName);
+        if (ok) {
+          this._refreshPlayerArtistMetadata();
+          this._emitLibraryUpdated();
+          this._emitLikedArtistsChanged();
+        }
+        return _dump({ ok });
+      } catch (e) {
+        return _dump({ ok: false, error: String((e && e.message) || e) });
+      }
+    });
+
     // ── 艺人信息人工修正（别名 / 介绍 / 头像） ───────────────────────
     ipcMain.handle('get_artist_override', (_e, name) => {
       const ov = this._lib.getArtistOverride(name);
@@ -1401,6 +1719,29 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       return fetchLyricsById(songId, source);
     });
 
+    // 译名查询走后台队列：这里立刻返回，结果通过 track_aliases_updated 广播
+    ipcMain.handle('fetch_track_aliases', (_e, trackIdsJson) => {
+      if (!this._aliasLookupEnabled()) return _dump({ queued: 0 });
+      let ids = [];
+      try { ids = JSON.parse(trackIdsJson || '[]'); } catch { ids = []; }
+      if (!Array.isArray(ids)) return _dump({ queued: 0 });
+      return _dump({ queued: this._enqueueAliasLookups(ids) });
+    });
+
+    ipcMain.handle('set_track_alias', (_e, trackId, patchJson) => {
+      try {
+        const patch = JSON.parse(patchJson || '{}');
+        const row = this._lib.setTrackAlias(trackId, patch);
+        // 清空手写别名后要能重新查一次自动译名
+        if (patch && patch.custom === null && this._aliasMiss) this._aliasMiss.delete(String(trackId));
+        this._allTracksJsonDirty = true;
+        this._emit('track_aliases_updated', _dump({ [String(trackId)]: row }));
+        return _dump({ ok: true, alias: row });
+      } catch (e) {
+        return _dump({ ok: false, error: String((e && e.message) || e) });
+      }
+    });
+
     ipcMain.handle('add_next', (_e, trackJson) => {
       const track = JSON.parse(trackJson);
       this._player.addNext(track);
@@ -1408,6 +1749,9 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('append_queue', (_e, trackJson) => {
       const track = JSON.parse(trackJson);
       this._player.appendQueue(track);
+    });
+    ipcMain.handle('append_queue_many', (_e, tracksJson) => {
+      this._player.appendQueueMany(JSON.parse(tracksJson));
     });
     ipcMain.handle('remove_from_queue', (_e, index) => this._player.removeFromQueue(index));
     ipcMain.handle('reorder_queue', (_e, fromIndex, toIndex) => this._player.reorderQueue(fromIndex, toIndex));
@@ -1457,7 +1801,8 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('get_liked_albums', () => _dump(this._lib.getLikedAlbums()));
 
     ipcMain.handle('get_play_history', (_e, limit) => {
-      return _dump(this._lib.getPlayHistory(parseInt(limit, 10) || 200));
+      const lim = parseInt(limit, 10) || 200;
+      return this._queryLibrary('play_history', () => this._lib.getPlayHistory(lim), [lim]);
     });
     ipcMain.handle('clear_play_history', () => {
       this._lib.clearPlayHistory();
@@ -1467,16 +1812,37 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       return _dump(this._lib.getPlayStats());
     });
     ipcMain.handle('get_yearly_report', (_e, year) => {
-      return _dump(this._lib.getYearlyReport(parseInt(year, 10) || new Date().getFullYear()));
+      const y = parseInt(year, 10) || new Date().getFullYear();
+      return this._queryLibrary('yearly_report', () => this._lib.getYearlyReport(y), [y]);
     });
     ipcMain.handle('get_daily_mixes', () => {
-      return _dump(this._lib.getDailyMixes());
+      return this._queryLibrary('daily_mixes', () => this._lib.getDailyMixes());
     });
     ipcMain.handle('get_explore_tracks', () => {
-      return _dump(this._lib.getExploreTracks());
+      return this._queryLibrary('explore_tracks', () => this._lib.getExploreTracks());
     });
     ipcMain.handle('get_similar_recommendations', () => {
-      return _dump(this._lib.getSimilarRecommendations());
+      return this._queryLibrary('similar_recommendations', () => this._lib.getSimilarRecommendations());
+    });
+    ipcMain.handle('get_roam_tracks', (_e, optsJson) => {
+      let opts = {};
+      try { opts = JSON.parse(optsJson || '{}') || {}; } catch { opts = {}; }
+      return this._queryLibrary('roam_tracks', () => this._lib.getRoamTracks(opts), [opts]);
+    });
+    // 漫游的「不喜欢」：记下名字，并从队列里去掉接下来还会播到的同名曲目
+    ipcMain.handle('add_roam_dislike', (_e, kind, name) => {
+      if (!this._lib.addRoamDislike(kind, name)) return _dump({ ok: false, removed: 0 });
+      const dislikes = this._lib.getRoamDislikes();
+      const queue = this._player.getQueue();
+      const cur = this._player.current_index;
+      let removed = 0;
+      for (let i = queue.length - 1; i > cur; i--) {
+        if (this._lib.isRoamDisliked(queue[i], dislikes)) {
+          this._player.removeFromQueue(i);
+          removed++;
+        }
+      }
+      return _dump({ ok: true, removed });
     });
 
     ipcMain.handle('get_playlists', () => _dump(this._lib.getPlaylists()));
@@ -1527,7 +1893,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
       const info = this._lib.getPlaylistRemoteInfo(playlistId);
       if (!info || info.source !== 'subsonic' || !info.server_id || !info.remote_id) {
-        return _dump({ error: '不是远程歌单或信息缺失' });
+        return _dump({ error: '该歌单不是远程歌单，或信息不完整' });
       }
 
       const cfg = this._lib.getSubsonicServer(info.server_id);
@@ -1535,7 +1901,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
       const { subsonicIds, skipped } = this._lib.getSubsonicTrackIds(trackIds, info.server_id);
       if (subsonicIds.length === 0) {
-        return _dump({ error: '所选曲目均不属于该 Subsonic 服务器，无法添加到远程歌单', skipped: trackIds.length });
+        return _dump({ error: '所选曲目不属于该 Subsonic 服务器，无法添加到远程歌单', skipped: trackIds.length });
       }
 
       const { SubsonicClient } = require('./subsonic');
@@ -1697,6 +2063,16 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
     });
 
+    ipcMain.handle('store_cover_colors_batch', (_e, colorsJson) => {
+      try {
+        const entries = JSON.parse(colorsJson || '{}');
+        const stored = this._lib.storeCoverColorsBatch(entries);
+        return _dump({ ok: true, stored });
+      } catch (e) {
+        return _dump({ error: String(e) });
+      }
+    });
+
     ipcMain.handle('get_cover_colors', (_e, trackIdsJson) => {
       try {
         const trackIds = JSON.parse(trackIdsJson || '[]');
@@ -1745,7 +2121,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       try {
         client = new SubsonicClient(cfg.server_url, cfg.username, cfg.password, cfg.protocol_mode || 'subsonic', 15.0);
       } catch (e) {
-        return _dump({ lyrics: null, error: `客户端初始化失败: ${e}` });
+        return _dump({ lyrics: null, error: `客户端初始化失败：${e}` });
       }
 
       const subsonicId = track.subsonic_id || '';
@@ -1826,7 +2202,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       const { subsonicTrackId } = require('./library');
       const info = this._lib.getPlaylistRemoteInfo(playlistId);
       if (!info || info.source !== 'subsonic' || !info.server_id || !info.remote_id) {
-        return _dump({ error: '不是远程歌单或信息缺失' });
+        return _dump({ error: '该歌单不是远程歌单，或信息不完整' });
       }
       const cfg = this._lib.getSubsonicServer(info.server_id);
       if (!cfg) return _dump({ error: '服务器不存在' });
@@ -1906,6 +2282,9 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('save_settings', (_e, dataJson) => {
       const data = JSON.parse(dataJson);
       this._settings.update(data);
+      if ('artist_separators' in data && this._metadataWorker) {
+        this._metadataWorker.setSeparators(this._settings.get('artist_separators', ';') || ';');
+      }
       // 亚克力材质要在广播 settings_changed 之前落到窗口上：
       // 渲染侧收到事件后立刻撤/挂 acrylic-window 类，两边必须是同一个状态。
       if ('acrylic_background' in data) this._applyWindowAcrylic(!!data.acrylic_background);
@@ -2116,6 +2495,28 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
     });
 
+    // 关于页的开发人员 / 更多贡献者：GitHub 未登录接口限流很紧，结果缓存 10 分钟。
+    ipcMain.handle('get_contributors', async () => {
+      const now = Date.now();
+      if (_contributorsCache.list.length && now - _contributorsCache.at < CONTRIBUTORS_CACHE_MS) {
+        return _dump({ ok: true, list: _contributorsCache.list });
+      }
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      try {
+        const list = await _githubContributors(ctrl.signal);
+        if (list.length === 0) return _dump({ ok: false, list: [], error: 'no_contributors' });
+        _contributorsCache = { at: now, list };
+        return _dump({ ok: true, list });
+      } catch (e) {
+        const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
+        return _dump({ ok: false, list: [], error: aborted ? 'timeout' : 'network' });
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
     ipcMain.handle('get_diagnostic_info', () => {
       const os = require('os');
       const mem = process.memoryUsage();
@@ -2272,7 +2673,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
   _startLibraryUpdate(kind, serverId, activeSet, getConfig, afterSuccess) {
     if (activeSet.has(serverId)) {
-      return _dump({ ok: false, error: '该服务器正在同步中，请稍候' });
+      return _dump({ ok: false, error: '该服务器正在同步，请稍候' });
     }
     activeSet.add(serverId);
 
@@ -2313,7 +2714,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
     });
 
-    return _dump({ ok: true, started: true, message: '同步已开始' });
+    return _dump({ ok: true, started: true, message: '已开始同步' });
   }
 
   _syncSubsonicServer(serverId) {
@@ -2344,6 +2745,11 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
   isFloatingWindowUrl(url) {
     return /(^|[\\/])floating\.html([?#]|$)/.test(String(url || ''));
+  }
+
+  // 给主进程外围控制器（托盘菜单等）开/关迷你播放器用。
+  toggleFloatingWindow() {
+    this._toggleFloatingWindow();
   }
 
   // 给主进程外围控制器（切歌通知等）判断「用户是不是正在这个窗口里」用。
@@ -2378,7 +2784,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       show: false,
       backgroundColor: '#202020',
       autoHideMenuBar: true,
-      title: 'Mini Window | Project Carminium',
+      title: 'Mini Window | ' + AppDisplayName.nameFor(this._settings.get('app_display_name', 'project')),
       ...(icon ? { icon } : {}),
       webPreferences: {
         preload: path.join(__dirname, 'preload.js'),
@@ -2452,6 +2858,10 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     if (this._scanWorker) {
       try { this._scanWorker.stop(); } catch {  }
       this._scanWorker = null;
+    }
+    if (this._metadataWorker) {
+      try { this._metadataWorker.stop(); } catch {  }
+      this._metadataWorker = null;
     }
     if (this._updateWorker) {
       try { this._updateWorker.stop(); } catch {  }

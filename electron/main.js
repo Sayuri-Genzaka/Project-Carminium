@@ -20,67 +20,31 @@ try {
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
 const electron = require('electron');
-const { app, BrowserWindow, nativeImage, shell, dialog, nativeTheme } = electron;
+const { app, BrowserWindow, Menu, nativeImage, shell, dialog, nativeTheme } = electron;
 const path = require('path');
 const fs = require('fs');
 const { getInstance: getMemoryManager } = require('./memory_manager');
 const WindowMaterial = require('./window_material');
 
-app.commandLine.appendSwitch('enable-features',
-  'HardwareMediaKeyHandling,MediaSessionService');
-
-function _readMemOptLevel() {
-  try {
-    const os = require('os');
-    let configDir;
-    if (process.platform === 'win32') {
-      configDir = path.join(process.env.APPDATA || os.homedir(), 'Carminium');
-    } else if (process.platform === 'darwin') {
-      configDir = path.join(os.homedir(), 'Library', 'Application Support', 'Carminium');
-    } else {
-      configDir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'Carminium');
-    }
-    const settingsPath = path.join(configDir, 'settings.json');
-    if (fs.existsSync(settingsPath)) {
-      const raw = fs.readFileSync(settingsPath, 'utf-8');
-      const data = JSON.parse(raw);
-      const lvl = data.memory_optimization;
-      if (lvl === 'off' || lvl === 'normal' || lvl === 'aggressive') return lvl;
-    }
-  } catch (_) {}
-  return 'normal';
-}
-const _memOptLevel = _readMemOptLevel();
-console.log('[main] Memory optimization level:', _memOptLevel);
+const _BASE_ENABLE_FEATURES = 'HardwareMediaKeyHandling,MediaSessionService';
 
 
 const _DISABLE_FEATURES_NORMAL = [
-  'MediaSessionSegmentation',
   'Translate',
   'MediaRouter',
-  'OptimizationHints',
-  'AutofillServerCommunication',
-  'SpeechRecognitionOnDevice',
-  'VoiceTranscription',
   'SitePerProcess',
   'IsolateOrigins',
-  'SpareRenderer',
-  'RendererCodeIntegrity',
   'SharedDictionary',
   'CompressionDictionaryTransport',
   'PrivacySandbox',
   'FirstPartySets',
-  'CookieDeprecationLabel',
   'FileSystemAccess',
   'WebBluetooth',
   'WebUSB',
   'WebHID',
-  'WebMIDI',
   'Serial',
   'WebNFC',
   'Vulkan',
-  'HeavyAdPrivacy',
-  'WebRtc',
   'WebCodecs',
   'WebLocks',
   'WebShare',
@@ -90,56 +54,31 @@ const _DISABLE_FEATURES_NORMAL = [
   'RemotePlayback',
   'PaymentRequest',
   'WebOTP',
-  'SmsReceiver',
   'ContentIndex',
   'BackgroundSync',
   'BackgroundFetch',
   'PeriodicBackgroundSync',
   'SharedWorker',
   'Notifications',
-  'DesktopPWAs',
-  'IsolatedWebApps',
-  'WebAppStartup',
-  'WebAppLinkHandling',
-  'ChromeWhatsNewUI',
   'ReaderMode',
-  'PreloadMediaEngagementData',
   'MediaEngagementBypassAutoplayPolicies',
   'NoStatePrefetch',
   'LoadingPredictor',
-  'OptimizationGuidePredictionModels',
-  'OptimizationGuidePushNotifications',
-  'PageInfoAboutThisSite',
   'TextFragmentAnchor',
-  'ScrollToTextFragment',
-  'IntentPicker',
-  'HatsOff',
-  'CaptivePortal',
-  'NetworkTimeService',
-  'SafeBrowsing',
   'PasswordManager',
   'Autofill',
   'PushMessaging',
   'SendTabToSelf',
   'TabRestore',
-  'LinkPreview',
-  'FormPrediction',
   'FillingAssistance',
-  'ExportTaggedPDF',
-  'ExpectCT',
   'CertificateTransparency',
   'TrustTokens',
   'Reporting',
-  'DocumentReport',
   'MediaDrm',
-  'UserMediaCaptureAllOrigins',
   'PictureInPicture',
   'DocumentPictureInPicture',
   'ContactsPicker',
   'InstalledApp',
-  'WebAppProvider',
-  'WebAppInstallService',
-  'WebAppDatabase',
 ].join(',');
 
 const _DISABLE_FEATURES_AGGRESSIVE = [
@@ -147,193 +86,62 @@ const _DISABLE_FEATURES_AGGRESSIVE = [
   'ConversionMeasurement',
   'Fledge',
   'AdInterestGroupAPI',
-  'TopicsApi',
   'ThirdPartyStoragePartitioning',
   'ThirdPartyCookies',
   'SharedStorage',
-  'SharedHeaders',
-  'StorageAccessAPI',
   'PrivateAggregationApi',
-  'PrivateNetworkAccessSendPreflights',
-  'PrivateNetworkAccessRespectPreflight',
-  'DragDropCrossOriginIframe',
-  'CrossOriginOpenerPolicyAccessReporting',
-  'CrossOriginAccessChecks',
-  'CookieControlsRedescription',
-  'RelatedSiteSet',
-  'WebGPU',
   'WebNN',
   'SanitizerAPI',
   'ViewTransition',
   'SpellCheck',
   'DigitalGoods',
   'ClickToCall',
-  'Tts',
-  'GenericSensor',
   'GenericSensorExtraClasses',
-  'CdmDocumentStorage',
-  'ScreenTime',
-  'DeviceTrust',
-  'AppBoundEncryption',
-  'BluetoothPairingPermission',
-  'ClientHintsDeviceModel',
-  'AutoWebThemeColor',
-  'DataUrlInCssRegistration',
-  'DecodeJxl',
   'DeprecateUnload',
-  'BeforeunloadEventV8',
   'DelayAsyncScriptExecution',
   'Prerender2',
-  'PrerenderSinglePageAppNavigation',
   'SpeculationRules',
   'OptimizationGuide',
-  'PreviewsOptHints',
-  'ServiceWorkerImportedScriptBypassMainResourceCache',
-  'SetIdleStatus',
-  'ShareBundle',
-  'SelfReportingApi',
-  'StaleCacheValidity',
-  'Snippets',
-  'SystemAnimations',
-  'CompositedSelectionBounds',
-  'FluentScrollbar',
-  'TabletMode',
   'V8VmFuture',
   'SidePanel',
-  'SideSearch',
-  'TabGroups',
-  'TabHoverCards',
-  'PinnedTab',
-  'ChromeTips',
-  'AhsFeedbackDialog',
-  'HideOldFeedbackSurvey',
-  'ProfilePicker',
-  'IncognitoBrandConsistencyForDesktopShowsIncognito',
-  'IncognitoDownloads',
-  'Suggest',
-  'SuggestDialog',
-  'NtpCustomize',
   'Instant',
-  'WebFeed',
-  'ShoppingInsightsApi',
-  'LensStub',
-  'ContextualSearch',
-  'SearchAdditionalParams',
-  'SearchInCjk',
-  'SyncInvalidations',
-  'DropSync',
-  'ExtensionContentVerification',
-  'ExtensionForceInstall',
-  'ManagedExtensions',
-  'StrictExtensionIsolation',
   'ManagedConfiguration',
-  'PdfPluginProxy',
   'PdfOcr',
-  'PdfXfa',
-  'PdfPluginSave',
-  'PdfPluginUnresponsiveTimeout',
   'AlwaysOpenPdfExternally',
-  'PreferHtmlOverPdf',
-  'LongScreenshot',
   'Screenshot',
-  'DebugHistory',
-  'CriticalPathPersistedTrace',
-  'AsyncStackFramesForInspector',
-  'V8InspectorDeepStack',
-  'ConsolidatedSiteStorageReset',
-  'ContentSettingsAPI',
-  'SiteData',
-  'SiteDetails',
   'SiteEngagement',
-  'SiteSettings',
-  'SiteSettingsDataModel',
-  'TopChromeUI',
 ].join(',');
 
 const _ENABLE_FEATURES_MEM = [
-  'MemoryStoragePressureTracking',
-  'LowEffortMemoryPressure',
-  'TabFreezing',
   'CalculateNativeWinOcclusion',
   'ReduceAcceptLanguage',
   'BackForwardCache',
-  'LazyFrameLoading',
-  'LazyImageLoading',
-  'SkipOOMKill',
-  'PartiallySkipEarlyMainResourceLoading',
-  'MemoryCachePruning',
-  'ReduceViewportIntersectionCheck',
-  'FreezeBackgroundTabs',
-  'ProcessSharingForCFM',
-  'UnfreezableFeatureGate',
-  'WebAudioGaplessPlaybackOptimization',
 ].join(',');
 
-if (_memOptLevel === 'off') {
-  app.commandLine.appendSwitch('disable-features', 'MediaSessionSegmentation');
+app.commandLine.appendSwitch('disable-hang-monitor');
+app.commandLine.appendSwitch('disable-notifications');
+app.commandLine.appendSwitch('disable-presentation-api');
+app.commandLine.appendSwitch('disable-speech-api');
+app.commandLine.appendSwitch('renderer-process-limit', '1');
+const cacheBytes = process.platform === 'darwin' ? 64 * 1024 * 1024 : 16 * 1024 * 1024;
+app.commandLine.appendSwitch('disk-cache-size', String(cacheBytes));
 
-} else {
-  app.commandLine.appendSwitch('disable-background-networking');
-  app.commandLine.appendSwitch('disable-component-update');
-  app.commandLine.appendSwitch('disable-domain-reliability');
-  app.commandLine.appendSwitch('disable-extensions');
-  app.commandLine.appendSwitch('disable-plugins');
-  app.commandLine.appendSwitch('disable-sync');
-  app.commandLine.appendSwitch('disable-default-apps');
-  app.commandLine.appendSwitch('disable-hang-monitor');
-  app.commandLine.appendSwitch('disable-client-side-phishing-detection');
-  app.commandLine.appendSwitch('disable-print-preview');
-  app.commandLine.appendSwitch('disable-prompt-on-repost');
-  app.commandLine.appendSwitch('disable-breakpad');
-  app.commandLine.appendSwitch('disable-notifications');
-  app.commandLine.appendSwitch('disable-presentation-api');
-  app.commandLine.appendSwitch('disable-remote-playback');
-  app.commandLine.appendSwitch('disable-speech-api');
-  app.commandLine.appendSwitch('renderer-process-limit', '1');
-  app.commandLine.appendSwitch('disable-gpu-watchdog');
-  app.commandLine.appendSwitch('disk-cache-size', String(8 * 1024 * 1024));
-  app.commandLine.appendSwitch('media-cache-size', String(8 * 1024 * 1024));
-
-  if (_memOptLevel === 'aggressive') {
-    app.commandLine.appendSwitch('disable-features',
-      _DISABLE_FEATURES_NORMAL + ',' + _DISABLE_FEATURES_AGGRESSIVE);
-  } else {
-    app.commandLine.appendSwitch('disable-features', _DISABLE_FEATURES_NORMAL);
-  }
-
-  app.commandLine.appendSwitch('enable-features', _ENABLE_FEATURES_MEM);
-
-  if (_memOptLevel === 'aggressive') {
-    app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
-    app.commandLine.appendSwitch('disable-accelerated-video-decode');
-    app.commandLine.appendSwitch('disable-accelerated-mjpeg-decode');
-    app.commandLine.appendSwitch('disable-frame-rate-overlay');
-
-  }
-}
+app.commandLine.appendSwitch('disable-features',
+  _DISABLE_FEATURES_NORMAL + ',' + _DISABLE_FEATURES_AGGRESSIVE);
+app.commandLine.appendSwitch('enable-features', _BASE_ENABLE_FEATURES + ',' + _ENABLE_FEATURES_MEM);
 
 if (process.env.CARMINIUM_IN_PROCESS_GPU === '1') {
   app.commandLine.appendSwitch('in-process-gpu');
   console.log('[main] in-process-gpu enabled');
 }
 
-if (_memOptLevel === 'aggressive') {
-  require('v8').setFlagsFromString(
-    '--max-old-space-size=96 ' +
-    '--max-semi-space-size=8 ' +
-    '--gc-global ' +
-    '--stress-incremental-marking ' +
-    '--reuse-registers'
-  );
-} else if (_memOptLevel === 'normal') {
-  require('v8').setFlagsFromString('--max-old-space-size=128');
-}
+require('v8').setFlagsFromString(
+  process.platform === 'darwin'
+    ? '--max-old-space-size=512'
+    : '--max-old-space-size=256 --max-semi-space-size=8'
+);
 
-if (_memOptLevel === 'normal' || _memOptLevel === 'aggressive') {
-  app.commandLine.appendSwitch('js-flags', '--expose-gc');
-}
-
-app._memOptLevel = _memOptLevel;
+app.commandLine.appendSwitch('js-flags', '--expose-gc');
 
 process.on('uncaughtException', (err) => {
   console.error('[main] uncaughtException:', err);
@@ -341,9 +149,13 @@ process.on('uncaughtException', (err) => {
 });
 
 const AUMID = 'Yunofactory.ProjectCarminium.Player';
-const APP_DISPLAY_NAME = 'Project Carminium';
+const AppDisplayName = require('./app_display_name');
 
-app.setName(APP_DISPLAY_NAME);
+// 🔴 必须先 setName 再读设置：readName 内部会调 app.getPath('userData')，
+//    若抢在 setName 之前调用，dev 下（包名 Carminium）userData 会被锁到
+//    %APPDATA%/Carminium，曲库/设置就指向旧的 657 首开发档，看起来像丢数据。
+app.setName(AppDisplayName.IDENTITY_NAME);
+const APP_DISPLAY_NAME = AppDisplayName.readName();
 
 app.commandLine.appendSwitch('app-user-model-id', AUMID);
 
@@ -906,6 +718,7 @@ let thumbar = null;
 let trayController = null;
 let trackNotify = null;
 let taskbarLyrics = null;
+let desktopLyrics = null;
 let wasapi = null;
 
 
@@ -913,6 +726,128 @@ function _getMainWindow() {
   return mainWindow;
 }
 
+
+function _setupMacApplicationMenu() {
+  if (process.platform !== 'darwin') return;
+  const template = [
+    {
+      label: APP_DISPLAY_NAME,
+      submenu: [
+        { role: 'about', label: '关于 ' + APP_DISPLAY_NAME },
+        { type: 'separator' },
+        {
+          label: '设置…',
+          accelerator: 'Cmd+,',
+          click: () => showMainWindow('settings'),
+        },
+        { type: 'separator' },
+        { role: 'services', label: '服务' },
+        { type: 'separator' },
+        { role: 'hide', label: '隐藏 ' + APP_DISPLAY_NAME },
+        { role: 'hideOthers', label: '隐藏其他' },
+        { role: 'unhide', label: '全部显示' },
+        { type: 'separator' },
+        {
+          label: '退出 ' + APP_DISPLAY_NAME,
+          accelerator: 'Cmd+Q',
+          click: () => {
+            _quitRequested = true;
+            app.quit();
+          },
+        },
+      ],
+    },
+    {
+      label: '编辑',
+      submenu: [
+        { role: 'undo', label: '撤销' },
+        { role: 'redo', label: '重做' },
+        { type: 'separator' },
+        { role: 'cut', label: '剪切' },
+        { role: 'copy', label: '拷贝' },
+        { role: 'paste', label: '粘贴' },
+        { role: 'selectAll', label: '全选' },
+      ],
+    },
+    {
+      label: '播放',
+      submenu: [
+        {
+          label: '播放 / 暂停',
+          accelerator: 'Cmd+P',
+          click: () => {
+            if (!player) return;
+            if (player.isPlaying) player.pause();
+            else player.play();
+          },
+        },
+        {
+          label: '上一首',
+          accelerator: 'Cmd+Left',
+          click: () => { if (player) player.prevTrack(); },
+        },
+        {
+          label: '下一首',
+          accelerator: 'Cmd+Right',
+          click: () => { if (player) player.nextTrack(); },
+        },
+      ],
+    },
+    {
+      label: '视图',
+      submenu: [
+        { role: 'reload', label: '重新加载' },
+        { role: 'toggleDevTools', label: '切换开发者工具' },
+        { type: 'separator' },
+        { role: 'togglefullscreen', label: '进入全屏幕' },
+      ],
+    },
+    {
+      label: '窗口',
+      submenu: [
+        { role: 'minimize', label: '最小化' },
+        { role: 'zoom', label: '缩放' },
+        { role: 'close', label: '关闭窗口' },
+        { type: 'separator' },
+        { role: 'front', label: '前置全部窗口' },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function _updateMacDockMenu() {
+  if (process.platform !== 'darwin' || !app.dock || !app.dock.setMenu) return;
+  const track = player && player.currentTrack;
+  const isPlaying = !!(player && player.isPlaying);
+  const items = [];
+  if (track && (track.title || track.artist)) {
+    const label = track.artist ? `${track.title || '未知曲目'} — ${track.artist}` : track.title;
+    items.push({ label, enabled: false });
+    items.push({ type: 'separator' });
+  }
+  items.push(
+    {
+      label: isPlaying ? '暂停' : '播放',
+      click: () => {
+        if (!player) return;
+        if (player.isPlaying) player.pause();
+        else player.play();
+      },
+    },
+    {
+      label: '上一首',
+      click: () => { if (player) player.prevTrack(); },
+    },
+    {
+      label: '下一首',
+      click: () => { if (player) player.nextTrack(); },
+    }
+  );
+  try {
+    app.dock.setMenu(Menu.buildFromTemplate(items));
+  } catch {  }
+}
 
 // 统一唤起入口：托盘单击/双击、菜单里的「显示主界面」、单实例二次启动、macOS dock 都走这里。
 // 窗口只是被隐藏（托盘常驻）时不能重建 —— 重建会丢掉渲染侧状态和播放界面。
@@ -949,9 +884,14 @@ function toggleMainWindow() {
 
 
 function _loadAppIcon(isDark) {
-  const primary = isDark ? 'icon-dark.png' : 'icon.png';
-  const fallback = isDark ? 'icon.png' : 'icon-dark.png';
-  for (const name of [primary, fallback]) {
+  const candidates = process.platform === 'darwin'
+    ? (isDark
+        ? ['icon-mac-dark.png', 'icon-mac.png', 'icon-dark.png', 'icon.png']
+        : ['icon-mac.png', 'icon-mac-dark.png', 'icon.png', 'icon-dark.png'])
+    : (isDark
+        ? ['icon-dark.png', 'icon.png']
+        : ['icon.png', 'icon-dark.png']);
+  for (const name of candidates) {
     const iconPath = path.join(__dirname, '..', 'build', name);
     try {
       if (fs.existsSync(iconPath)) {
@@ -979,20 +919,29 @@ function createMainWindow() {
   // 亚克力背景：材质 + 0 alpha 底色必须在创建时就给上，否则首帧会是一块不透明底，
   // 之后运行期再切（set_window_acrylic）也只会看到「材质开了但透不出来」。
   // 不支持的系统（非 Win11 22H2+）直接走原来的不透明窗口。
+  const isMac = process.platform === 'darwin';
   const acrylicOn = WindowMaterial.isSupported() &&
     settings.get('acrylic_background', false) === true;
+
+  const materialOpts = acrylicOn
+    ? (isMac
+        ? { backgroundColor: '#00000000', vibrancy: 'under-window', visualEffectState: 'followWindow' }
+        : { backgroundColor: '#00000000', backgroundMaterial: 'acrylic' })
+    : {};
 
   mainWindow = new BrowserWindow({
     width: 1152,
     height: 864,
     minWidth: 960,
     minHeight: 520,
-    title: 'Project Carminium',
+    title: APP_DISPLAY_NAME,
     icon: appIcon,
     show: false,
     autoHideMenuBar: true,
-    frame: false,
-    ...(acrylicOn ? { backgroundColor: '#00000000', backgroundMaterial: 'acrylic' } : {}),
+    ...(isMac
+      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 12 } }
+      : { frame: false }),
+    ...materialOpts,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -1078,8 +1027,11 @@ function createMainWindow() {
   });
 
   mainWindow.on('closed', () => {
-    if (_probeLogTray) console.log('[main] mainWindow closed → shutdown');
+    if (_probeLogTray) console.log('[main] mainWindow closed');
     mainWindow = null;
+    if (process.platform === 'darwin' && !_quitRequested) {
+      return;
+    }
     if (bridge) bridge.close();
     // 任务栏歌词/小窗都是独立的 BrowserWindow，只要它们还活着
     // window-all-closed 就永远不会触发：主窗一关必须自己走退出流程，
@@ -1140,7 +1092,6 @@ function savePlaybackState() {
 async function initializeApp() {
   try {
     const memMgr = getMemoryManager();
-    memMgr.setOptimizationLevel(_memOptLevel);
     memMgr.start();
 
     const { AppSettings } = require('./settings');
@@ -1155,6 +1106,7 @@ async function initializeApp() {
     const { ThumbarController } = require('./thumbar');
     const { TrackNotifyController } = require('./track_notify');
     const { TaskbarLyricsController } = require('./taskbar_lyrics');
+    const { DesktopLyricsController } = require('./desktop_lyrics');
 
     let NativeRenderer = null;
     try {
@@ -1203,6 +1155,11 @@ async function initializeApp() {
     taskbarLyrics.setBridge(bridge);
     taskbarLyrics.start();
 
+    desktopLyrics = new DesktopLyricsController(player, library, settings);
+    desktopLyrics.setBridge(bridge);
+    desktopLyrics.setShowMain(showMainWindow);
+    desktopLyrics.start();
+
     discordRpc = new DiscordRpcController(player, settings);
     discordRpc.setBridge(bridge);
     discordRpc.start();
@@ -1235,17 +1192,19 @@ async function initializeApp() {
     try {
       const { ipcMain } = require('electron');
       ipcMain.on('theme_palette', (_e, json) => {
-        if (!trayController) return;
         let data = null;
         try { data = JSON.parse(json); } catch { return; }
-        trayController.setPalette(data);
+        // 托盘菜单与桌面歌词都是独立窗口，拿不到主窗 <html> 上的内联变量，
+        // 必须吃同一份推送，否则配色会和主界面分家。
+        if (trayController) trayController.setPalette(data);
+        if (desktopLyrics) desktopLyrics.setPalette(data);
       });
     } catch (e) {
       console.warn('[main] 主题调色板通道注册失败:', e.message);
     }
 
     {
-      const APP_TITLE = 'Project Carminium';
+      const APP_TITLE = APP_DISPLAY_NAME;
       let _titleTimer = null;
 
       function _formatTime(ms) {
@@ -1264,28 +1223,51 @@ async function initializeApp() {
           mainWindow.setTitle(APP_TITLE);
           return;
         }
-        const pos = _formatTime(player.position);
         const title = track.title || '';
         const artist = track.artist || track.album_artist || '';
         let songInfo = title;
         if (artist) songInfo = `${title} - ${artist}`;
+        if (process.platform === 'darwin') {
+          mainWindow.setTitle(`${songInfo} | ${APP_TITLE}`);
+          return;
+        }
+        const pos = _formatTime(player.position);
         mainWindow.setTitle(`${pos} ${songInfo} | ${APP_TITLE}`);
       }
 
       player.on('track_changed', _updateWindowTitle);
       player.on('state_changed', _updateWindowTitle);
-      player.on('position_changed', () => {
-        if (_titleTimer) return;
-        _titleTimer = setTimeout(() => {
-          _titleTimer = null;
-          _updateWindowTitle();
-        }, 1000);
-      });
+      if (process.platform !== 'darwin') {
+        player.on('position_changed', () => {
+          if (_titleTimer) return;
+          _titleTimer = setTimeout(() => {
+            _titleTimer = null;
+            _updateWindowTitle();
+          }, 1000);
+        });
+      }
+    }
+
+    if (process.platform === 'darwin') {
+      _setupMacApplicationMenu();
+      _updateMacDockMenu();
+      player.on('track_changed', _updateMacDockMenu);
+      player.on('state_changed', _updateMacDockMenu);
+      const dockIcon = _loadAppIcon(nativeTheme.shouldUseDarkColors);
+      if (dockIcon && app.dock && app.dock.setIcon) {
+        try { app.dock.setIcon(dockIcon); } catch {  }
+      }
     }
 
     nativeTheme.on('updated', () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.setIcon(_loadAppIcon(nativeTheme.shouldUseDarkColors));
+      const icon = _loadAppIcon(nativeTheme.shouldUseDarkColors);
+      if (!icon) return;
+      if (process.platform === 'darwin') {
+        if (app.dock && app.dock.setIcon) {
+          try { app.dock.setIcon(icon); } catch {  }
+        }
+      } else if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setIcon(icon);
       }
     });
 
@@ -1323,6 +1305,9 @@ function shutdown() {
   // 反过来会先被 stop 的 state_changed 推一次状态。
   try {
     if (taskbarLyrics) taskbarLyrics.dispose();
+  } catch {  }
+  try {
+    if (desktopLyrics) desktopLyrics.dispose();
   } catch {  }
   // 托盘先拆：它的菜单窗口和 player 事件都还挂着，晚拆会往已关闭的窗口推状态
   try {
@@ -1381,8 +1366,10 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   if (_probeLogTray) console.log('[main] window-all-closed');
-  shutdown();
-  app.quit();
+  if (process.platform !== 'darwin') {
+    shutdown();
+    app.quit();
+  }
 });
 
 app.on('before-quit', () => {

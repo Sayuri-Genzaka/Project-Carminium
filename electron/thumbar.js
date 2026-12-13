@@ -159,7 +159,7 @@ class ThumbarController {
 
     const likeBtn = {
       icon: isLiked ? icons.liked : icons.like,
-      tooltip: isLiked ? '取消喜欢' : '喜欢',
+      tooltip: isLiked ? '取消收藏' : '收藏',
       click: act(() => { if (player) player.toggleLiked(); }),
     };
     const prevBtn = {
@@ -178,7 +178,7 @@ class ThumbarController {
       click: act(() => { if (player) player.nextTrack(); }),
     };
 
-    // 版式对齐 Apple Music：收藏独占在最左，中间用透明占位撑开，右边才是三键运输按钮。
+    // 版式：收藏独占在最左，中间用透明占位撑开，右边才是三键运输按钮。
     // 收藏或运输按钮任一侧缺失时都不插占位，否则会凭空多出一个空槽。
     const transport = [];
     if (prevBtn.icon) transport.push(prevBtn);

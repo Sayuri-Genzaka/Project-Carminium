@@ -16,11 +16,11 @@
     <div class="title-bar" id="title-bar">
       <div class="title-bar-left">
         <button class="title-bar-btn title-bar-back" id="title-bar-back" data-i18n-title="common.back" data-i18n-aria-label="common.back">
-          <span class="title-bar-glyph" id="title-bar-back-icon"></span>
+          <span class="title-bar-glyph material-symbols-rounded" id="title-bar-back-icon">arrow_back</span>
         </button>
         <div class="title-bar-logo" id="title-bar-logo"></div>
         <div class="title-bar-title-wrap">
-          <span class="title-bar-title">Project Carminium</span>
+          <span class="title-bar-title" data-app-name>Project Carminium</span>
           <span class="title-bar-version" id="title-bar-version"></span>
         </div>
         <div class="title-bar-busy" id="title-bar-busy" aria-hidden="true">
@@ -32,11 +32,12 @@
       </div>
       <div class="title-bar-center" id="title-bar-gamepad-hints" style="display:none;"></div>
       <div class="title-bar-right">
-        <button class="title-bar-btn title-bar-mini" id="title-bar-mini" data-i18n-title="np.floating" data-i18n-aria-label="np.floating">
-          <span class="material-symbols-rounded">picture_in_picture</span>
-        </button>
-        <button class="title-bar-btn title-bar-settings" id="title-bar-settings" data-i18n-title="nav.settings" data-i18n-aria-label="nav.settings">
-          <span class="material-symbols-rounded">settings</span>
+        <!-- 桌面歌词 / 浮窗 / 设置 / 圆饼可视化统一收进这个菜单入口，条目由 titlebar.js 通过 App.contextMenu.showActions 弹出。 -->
+
+
+
+        <button class="title-bar-btn title-bar-menu" id="title-bar-menu" data-i18n-title="title.menu" data-i18n-aria-label="title.menu" aria-haspopup="menu" aria-expanded="false">
+          <span class="title-bar-glyph title-bar-glyph-app material-symbols-rounded" id="title-bar-menu-icon">more_vert</span>
         </button>
         <button class="title-bar-btn title-bar-min" id="title-bar-min" data-i18n-title="title.minimize" data-i18n-aria-label="title.minimize">
           <span class="title-bar-glyph" id="title-bar-min-icon"></span>
@@ -56,7 +57,14 @@
           <span class="nav-indicator">
             <span class="material-symbols-rounded">auto_awesome</span>
           </span>
-          <span class="nav-label" data-i18n="nav.yourMix">探新</span>
+          <span class="nav-label" data-i18n="nav.yourMix">发现</span>
+        </button>
+        <!-- 漫游不是一页内容：点击由 pages/roam.js 接管（没有 data-page） -->
+        <button class="nav-item" id="nav-roam" data-i18n-aria-label="nav.roam">
+          <span class="nav-indicator">
+            <span class="material-symbols-rounded">explore</span>
+          </span>
+          <span class="nav-label" data-i18n="nav.roam">漫游</span>
         </button>
         <button class="nav-item" data-page="music" id="nav-music" data-i18n-aria-label="nav.music">
           <span class="nav-indicator">
@@ -80,7 +88,7 @@
           <span class="nav-indicator">
             <span class="material-symbols-rounded">folder_open</span>
           </span>
-          <span class="nav-label" data-i18n="nav.folders">文件夹</span>
+          <span class="nav-label" data-i18n="nav.folders">媒体库</span>
         </button>
         <button class="nav-item nav-item-desktop-only" data-page="history" id="nav-history" data-i18n-aria-label="nav.history">
           <span class="nav-indicator">
@@ -153,6 +161,17 @@
         <div class="np-bg-grade" aria-hidden="true"></div>
       </div>
 
+      <!-- Logo 彩蛋：点击标题栏 Logo 后铺满全窗口的 Logo 画面。
+           背景是专辑封面加一点模糊（不用全窗口视图的流体背景），其余子元素由 .np-osu 隐藏。 -->
+      <div class="np-osu-stage" id="np-osu-stage" hidden>
+        <div class="np-osu-backdrop" id="np-osu-backdrop" aria-hidden="true"></div>
+        <canvas class="np-osu-ring" id="np-osu-ring" aria-hidden="true"></canvas>
+        <div class="np-osu-logo" id="np-osu-logo">
+          <div class="np-osu-ripple" id="np-osu-ripple" aria-hidden="true"></div>
+          <div class="np-osu-art" id="np-osu-art" aria-hidden="true"></div>
+        </div>
+      </div>
+
       <div class="np-top-bar">
 
         <button class="np-collapse-btn" id="btn-collapse" data-i18n-title="np.collapse">
@@ -195,7 +214,7 @@
 
       <div class="np-pivot" role="tablist">
         <button class="np-pivot-tab active" data-tab="info" role="tab" aria-selected="true" data-i18n="np.tab.info">音乐信息</button>
-        <button class="np-pivot-tab" data-tab="queue" role="tab" aria-selected="false" data-i18n="np.tab.queue">接下来播放</button>
+        <button class="np-pivot-tab" data-tab="queue" role="tab" aria-selected="false" data-i18n="np.tab.queue">播放队列</button>
         <button class="np-pivot-tab" data-tab="lyrics" role="tab" aria-selected="false" data-i18n="np.tab.lyrics">歌词</button>
         <div class="np-pivot-indicator" id="np-pivot-indicator"></div>
       </div>
@@ -297,6 +316,10 @@
               <button class="np-lyrics-source-option" data-source="qqmusic">
                 <span class="material-symbols-rounded">cloud</span>
                 <span data-i18n="np.lyricsSourceQq">QQ音乐</span>
+              </button>
+              <button class="np-lyrics-source-option" data-source="kugou">
+                <span class="material-symbols-rounded">cloud</span>
+                <span data-i18n="np.lyricsSourceKugou">酷狗音乐</span>
               </button>
               <button class="np-lyrics-source-option" data-source="lrclib">
                 <span class="material-symbols-rounded">cloud</span>
@@ -499,6 +522,8 @@
     <div class="nav-submenu-body" id="nav-playlists-list"></div>
   </div>
 
+  <script src="app_identity.js"></script>
+
   <script src="bridge.js"></script>
 
   <script src="titlebar.js"></script>
@@ -519,6 +544,7 @@
   <script src="pages/card_color.js"></script>
   <script src="pages/context_menu.js"></script>
   <script src="pages/now_playing.js"></script>
+  <script src="pages/roam.js"></script>
   <script src="pages/your_mix.js"></script>
   <script src="pages/yearly_report.js"></script>
   <script src="pages/search.js"></script>
@@ -558,6 +584,8 @@
   <script src="pages/page_dock.js"></script>
 
   <script src="onboarding.js"></script>
+
+  <script src="title_alias.js"></script>
 
   <script src="app.js"></script>
   <script src="ios_adapter.js"></script>

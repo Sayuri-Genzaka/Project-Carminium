@@ -305,7 +305,7 @@
 
     out.artists = _prefixFirst(
       allArtists.filter(function (a) {
-        return App.utils.matchItem(q, a, [{ text: 'name', key: 'sort_key' }]);
+        return App.utils.matchArtist(q, a);
       }),
       function (a) { return a.name || ''; }, q
     );
@@ -389,7 +389,7 @@
 
       let cover;
       if (album.cover_track_id && window.coverUrl) {
-        cover = '<img src="' + window.coverUrl(album.cover_track_id, 512) + '" alt="" loading="lazy">';
+        cover = '<img src="' + window.coverUrl(album.cover_track_id, 256) + '" alt="" loading="lazy">';
       } else {
         cover = '<div class="search-cover-fallback" style="background:' +
           App.utils.hashColor(album.album || '') + '">' +

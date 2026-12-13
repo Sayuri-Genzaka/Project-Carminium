@@ -10,10 +10,10 @@ Carminium — 字体子集化构建脚本
    + icon: 配置 + squeezeIcon 调用），合并手工 extras（动态拼接的保底），
    用 pyftsubset 把 material-symbols-rounded.woff2 子集化到实际用量
    （保留 liga/rlig 连字特性与全部可变轴，视觉完全一致）。
-2. Roboto / Roboto Condensed 16 个 TTF 原样转为 woff2 并做拉丁+西里尔子集化
-   （Roboto 本就不含 CJK，应用内 CJK 走系统字体回退，行为不变）。
-   保留 hinting，渲染逐像素一致。
-3. 输出前后体积对比报告。
+2. 输出前后体积对比报告。
+
+内置 UI 字体（Google Sans / Google Sans Flex / Google Sans Flex Rounded /
+MiSans 系列）已经是可变字体，直接以完整 woff2 随包分发，不再做子集化。
 
 图标遗漏安全网：子集化只保留提取到的图标名连字。若未来新增图标，
 重跑本脚本即可；运行时发现某图标显示为文字即说明需重跑。
@@ -81,9 +81,14 @@ EXTRAS = {
     'play_pause', 'cleaning_services',
     # 关于页 leading icon
     'computer', 'new_releases', 'troubleshoot',
+    # 设置页调试区的按钮图标（buttonIcon / 映射表形式，提取器抓不到）
+    'lock', 'keep',
     # 正在播放功能区（快进/快退/静音/音效/浮窗）+ 设置页功能选择对话框
     'replay', 'forward', 'volume_up', 'volume_off', 'volume_down',
     'graphic_eq', 'check_circle', 'circle', 'radio_button_unchecked',
+    'radio_button_checked', 'check_box', 'check_box_outline_blank',
+    # 标题栏按钮（返回 / 更多 / 最小化 / 最大化 / 还原 / 关闭）
+    'more_vert', 'crop_square', 'filter_none',
 }
 
 # 排除误匹配（非图标的 textContent 赋值等）
@@ -218,38 +223,6 @@ def subset_symbols(icon_names):
     return axes, final_map, missing
 
 
-ROBOTO_RANGES = (
-    'U+0000-024F,'   # Basic Latin + Latin-1 + Latin Extended-A/B
-    'U+0400-052F,'   # Cyrillic + 补充（俄语 UI）
-    'U+1E00-1EFF,'   # Latin Extended Additional
-    'U+2000-206F,'   # 常用标点（引号/破折号/省略号…）
-    'U+20A0-20CF,'   # 货币符号
-    'U+2100-214F,'   # Letterlike（™ 等）
-    'U+2190-21FF,'   # 箭头
-    'U+FEFF,U+FFFD'
-)
-
-
-def convert_roboto():
-    converted = []
-    for fn in sorted(os.listdir(FONTS)):
-        if not fn.endswith('.ttf'):
-            continue
-        if not (fn.startswith('Roboto-') or fn.startswith('RobotoCondensed-')):
-            continue
-        src = os.path.join(FONTS, fn)
-        dst = os.path.join(FONTS, fn[:-4] + '.woff2')
-        run_pyftsubset([
-            src,
-            '--output-file=' + dst,
-            '--flavor=woff2',
-            '--unicodes=' + ROBOTO_RANGES,
-            # 保留 hinting 与全部默认排版特性，渲染与 TTF 逐像素一致
-        ])
-        converted.append((src, dst))
-    return converted
-
-
 def main():
     print('== 提取图标名 ==')
     icons = extract_icon_names()
@@ -263,12 +236,9 @@ def main():
         sys.exit(1)
     print('全部 %d 个图标名连字映射校验通过' % len(icons))
 
-    print('\n== Roboto / Roboto Condensed TTF → woff2（拉丁+西里尔子集）==')
-    converted = convert_roboto()
-
     print('\n== 体积对比 ==')
     total_before = total_after = 0
-    pairs = [(SYMBOLS_IN, SYMBOLS_OUT)] + converted
+    pairs = [(SYMBOLS_IN, SYMBOLS_OUT)]
     for src, dst in pairs:
         b, a = os.path.getsize(src), os.path.getsize(dst)
         total_before += b
@@ -276,8 +246,7 @@ def main():
         print('%46s %8.1fKB → %7.1fKB' % (os.path.basename(src), b / 1024, a / 1024))
     print('%46s %8.1fKB → %7.1fKB' % ('合计', total_before / 1024, total_after / 1024))
     print('\n完成后：')
-    print('  1. 用 material-symbols-rounded.subset.woff2 覆盖 material-symbols-rounded.woff2')
-    print('  2. 删除原 16 个 Roboto*.ttf（style.css 已指向 .woff2）')
+    print('  用 material-symbols-rounded.subset.woff2 覆盖 material-symbols-rounded.woff2')
 
 
 if __name__ == '__main__':
