@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rodio::{buffer::SamplesBuffer, Decoder, OutputStream, Sink, Source};
+use rodio::{Decoder, OutputStream, Sink, Source};
 use serde::de::DeserializeOwned;
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
@@ -343,6 +343,91 @@ fn find_ffmpeg() -> Option<PathBuf> {
     None
 }
 
+struct FfmpegStreamSource {
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl FfmpegStreamSource {
+    fn refill(&mut self) -> bool {
+        if self.eof {
+            return false;
+        }
+        let rem = self.buf.len().saturating_sub(self.pos);
+        if rem > 0 {
+            self.buf.copy_within(self.pos.., 0);
+        }
+        self.buf.resize(16384, 0);
+        let mut total = rem;
+        while total < 2 {
+            match self.stdout.read(&mut self.buf[total..]) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    total += n;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.eof = true;
+                    break;
+                }
+            }
+        }
+        self.buf.truncate(total);
+        self.pos = 0;
+        self.buf.len() >= 2
+    }
+}
+
+impl Iterator for FfmpegStreamSource {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos + 2 > self.buf.len() && !self.refill() {
+            return None;
+        }
+        let sample = i16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
+        self.pos += 2;
+        Some(sample)
+    }
+}
+
+impl Source for FfmpegStreamSource {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn sample_rate(&self) -> u32 {
+        44100
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+
+    fn try_seek(&mut self, _pos: Duration) -> Result<(), rodio::source::SeekError> {
+        Err(rodio::source::SeekError::NotSupported {
+            underlying_source: "ffmpeg stream",
+        })
+    }
+}
+
+impl Drop for FfmpegStreamSource {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn decode_with_ffmpeg(
     input_path: &str,
     headers: &HashMap<String, String>,
@@ -369,17 +454,32 @@ fn decode_with_ffmpeg(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = cmd.output().map_err(|e| format!("ffmpeg ({}) spawn failed: {e}", ffmpeg.display()))?;
-    if !output.status.success() || output.stdout.len() < 4 {
-        let err_msg = String::from_utf8_lossy(&output.stderr);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("ffmpeg ({}) spawn failed: {e}", ffmpeg.display()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
+
+    let mut src = FfmpegStreamSource {
+        child,
+        stdout: BufReader::with_capacity(65536, stdout),
+        buf: Vec::with_capacity(16384),
+        pos: 0,
+        eof: false,
+    };
+
+    if !src.refill() {
+        let mut err_msg = String::new();
+        if let Some(mut stderr) = src.child.stderr.take() {
+            let _ = stderr.read_to_string(&mut err_msg);
+        }
+        let _ = src.child.wait();
         return Err(format!("ffmpeg decode failed: {}", err_msg.trim()));
     }
-    let sample_count = output.stdout.len() / 2;
-    let mut samples = Vec::with_capacity(sample_count);
-    for chunk in output.stdout.chunks_exact(2) {
-        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-    }
-    Ok(Box::new(SamplesBuffer::new(2, 44100, samples)))
+
+    Ok(Box::new(src))
 }
 
 fn resolve_local_path(url: &str) -> Option<String> {
@@ -419,8 +519,7 @@ fn load_audio_source(
                 .map(|d| d.as_secs_f64() * 1000.0 + seek_ms)
                 .unwrap_or(0.0)
         };
-        // Complete WAV buffer in memory is natively seekable in rodio::Sink!
-        return Ok((src, seek_ms, dur, true));
+        return Ok((src, seek_ms, dur, false));
     }
 
     let reader_res: Result<Box<dyn ReadSeek>, String> = if let Some(local) = resolve_local_path(&req.url) {
@@ -481,7 +580,7 @@ fn load_audio_source(
                     .map(|d| d.as_secs_f64() * 1000.0 + seek_ms)
                     .unwrap_or(0.0)
             };
-            Ok((src, seek_ms, dur, true))
+            Ok((src, seek_ms, dur, false))
         }
     }
 }
