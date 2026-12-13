@@ -9,7 +9,7 @@
 <body>
   <!-- 结构与主程序所有浮层同构（.mdx）：外壳 28 圆角 + 8px 壳留白 + 内层同心 20 圆角
        的内容卡。整块是拖动区，工具条是唯一 no-drag 的可交互部分。 -->
-  <div class="dl-root" id="dl-root" data-align="left">
+  <div class="dl-root" id="dl-root" data-align="left" data-tauri-drag-region>
     <div class="dl-panel" id="dl-panel">
       <div class="dl-body" id="dl-body">
         <div class="dl-lines" id="dl-lines">
@@ -74,6 +74,7 @@
       </div>
     </div>
   </div>
+  <script src="bridge.js"></script>
   <script src="pages/desktop_lyrics.js"></script>
 </body>
 </html>

@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="floating.css">
 </head>
 <body>
-  <div class="floating-root mini-root">
+  <div class="floating-root mini-root" data-tauri-drag-region>
     <div class="mini-cover" id="np-cover">
       <span class="material-symbols-rounded" id="np-cover-icon">music_note</span>
       <img id="np-cover-img" src="" alt="" data-i18n-alt="floating.albumCover" hidden>
@@ -50,6 +50,7 @@
 
   <script src="marquee.js"></script>
   <script src="floating_i18n.js"></script>
+  <script src="bridge.js"></script>
   <script src="pages/floating.js"></script>
 </body>
 </html>

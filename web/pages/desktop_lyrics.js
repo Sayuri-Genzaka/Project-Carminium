@@ -601,6 +601,18 @@
     });
   }
 
+  if (api && api.isTauri) {
+    root.addEventListener('mouseenter', function () {
+      if (!config.locked) root.classList.add('is-hovered');
+    });
+    root.addEventListener('mouseleave', function () {
+      root.classList.remove('is-hovered');
+    });
+    if (typeof api.invoke === 'function') {
+      api.invoke('desktop_lyrics_ready');
+    }
+  }
+
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(scheduleMeasure);
   }

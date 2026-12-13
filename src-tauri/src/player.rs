@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_carminium_audio::{
     CarminiumAudioExt, NativeAudioEvent, PlayRequest, TrackMetadata,
 };
@@ -20,6 +20,21 @@ pub fn emit_bridge<R: Runtime>(app: &AppHandle<R>, event: &str, payload: Value) 
             "payload": payload,
         }),
     );
+
+    if let (Some(player), Some(settings), Some(dw)) = (
+        app.try_state::<Arc<PlayerState>>(),
+        app.try_state::<Arc<AppSettings>>(),
+        app.try_state::<Arc<crate::desktop_windows::DesktopWindowsState>>(),
+    ) {
+        if event == "position_changed" {
+            crate::desktop_windows::push_desktop_lyrics_position(app, &player, &settings, &dw);
+        } else if matches!(
+            event,
+            "track_changed" | "playback_state_changed" | "lyrics_changed" | "settings_changed"
+        ) {
+            crate::desktop_windows::push_desktop_lyrics_state(app, &player, &settings, &dw);
+        }
+    }
 }
 
 struct PlayerInner {

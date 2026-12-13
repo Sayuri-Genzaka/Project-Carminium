@@ -203,7 +203,11 @@
           if (!tauriInvoke) return Promise.resolve(undefined);
           return tauriInvoke('dispatch_bridge', { method: method, args: args });
         },
-        sendThemePalette: function () {},
+        sendThemePalette: function (palette) {
+          if (tauriInvoke) {
+            tauriInvoke('dispatch_bridge', { method: 'set_theme_palette', args: [JSON.stringify(palette || null)] });
+          }
+        },
         onBridgeEvent: function (cb) {
           if (tauriEvent && typeof tauriEvent.listen === 'function') {
             tauriEvent.listen('bridge:event', function (evt) {
@@ -216,8 +220,19 @@
         onSmtc: function () { return noopUnsub; },
         onTaskbarLyrics: function () { return noopUnsub; },
         taskbarLyricsSend: function () {},
-        onDesktopLyrics: function () { return noopUnsub; },
-        desktopLyricsCommand: function () {},
+        onDesktopLyrics: function (cb) {
+          if (tauriEvent && typeof tauriEvent.listen === 'function') {
+            tauriEvent.listen('desktop_lyrics:state', function (evt) {
+              if (evt && evt.payload) cb(evt.payload);
+            });
+          }
+          return noopUnsub;
+        },
+        desktopLyricsCommand: function (cmd) {
+          if (tauriInvoke) {
+            tauriInvoke('dispatch_bridge', { method: 'desktop_lyrics_command', args: [String(cmd || '')] });
+          }
+        },
       };
     }
 

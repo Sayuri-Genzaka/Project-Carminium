@@ -956,6 +956,11 @@ pub async fn dispatch_bridge<R: Runtime>(
                     }
                 }
                 settings.update(&patch);
+                if let Some(dw) = app.try_state::<Arc<crate::desktop_windows::DesktopWindowsState>>() {
+                    if patch.keys().any(|k| k == "desktop_lyrics" || k.starts_with("desktop_lyrics_") || k == "theme" || k.contains("font")) {
+                        crate::desktop_windows::sync_desktop_lyrics_window(&app, &player, &settings, &dw);
+                    }
+                }
                 let all_json = dump(&settings.all());
                 emit_bridge(&app, "settings_changed", all_json);
                 if affects_library {
@@ -1007,7 +1012,36 @@ pub async fn dispatch_bridge<R: Runtime>(
                 .unwrap_or(false);
             Value::Bool(max)
         }
-        "toggle_floating_window" => Value::Null,
+        "toggle_floating_window" => {
+            crate::desktop_windows::toggle_floating_window(&app);
+            Value::Null
+        }
+        "close_floating_window" => {
+            crate::desktop_windows::close_floating_window(&app);
+            Value::Null
+        }
+        "desktop_lyrics_ready" => {
+            if let Some(dw) = app.try_state::<Arc<crate::desktop_windows::DesktopWindowsState>>() {
+                crate::desktop_windows::push_desktop_lyrics_state(&app, &player, &settings, &dw);
+            }
+            Value::Null
+        }
+        "desktop_lyrics_command" => {
+            let cmd = arg_str(&args, 0);
+            if let Some(dw) = app.try_state::<Arc<crate::desktop_windows::DesktopWindowsState>>() {
+                crate::desktop_windows::handle_desktop_lyrics_command(&app, &db, &player, &settings, &dw, &cmd);
+            }
+            Value::Null
+        }
+        "set_theme_palette" => {
+            let raw = arg_str(&args, 0);
+            let val: Option<Value> = serde_json::from_str::<Value>(&raw).ok().filter(|v| !v.is_null());
+            if let Some(dw) = app.try_state::<Arc<crate::desktop_windows::DesktopWindowsState>>() {
+                *dw.palette.lock().unwrap() = val;
+                crate::desktop_windows::push_desktop_lyrics_state(&app, &player, &settings, &dw);
+            }
+            Value::Null
+        }
         "toggle_fullscreen" => {
             if let Some(win) = app.get_webview_window("main") {
                 let is_fs = win.is_fullscreen().unwrap_or(false);

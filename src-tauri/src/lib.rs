@@ -3,6 +3,7 @@
 mod bridge;
 mod cover;
 mod db;
+mod desktop_windows;
 mod lyrics;
 mod player;
 mod scanner;
@@ -395,6 +396,17 @@ pub fn run() {
             app.manage(app_settings.clone());
             app.manage(player_state.clone());
             app.manage(app_paths);
+            let dw_state = Arc::new(desktop_windows::DesktopWindowsState::new());
+            app.manage(dw_state.clone());
+
+            if app_settings.get_bool("desktop_lyrics", false) {
+                desktop_windows::sync_desktop_lyrics_window(
+                    app.handle(),
+                    &player_state,
+                    &app_settings,
+                    &dw_state,
+                );
+            }
 
             #[cfg(target_os = "macos")]
             {
