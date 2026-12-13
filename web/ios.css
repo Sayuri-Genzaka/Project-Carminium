@@ -1315,9 +1315,52 @@ html[data-platform="ios"] .now-playing-pane .np-volume {
     color: var(--md-primary);
   }
 
-  /* 12. Yearly Report / Story & Artwork Viewer Mobile Safe-Area Polish */
+  /* 12. Yearly Report / Story / Replay & Roam Mobile Polish */
   html[data-platform="ios"] .yr-report-body {
-    padding: 0 var(--ios-page-px) 28px !important;
+    padding: 4px var(--ios-page-px) 28px !important;
+  }
+  html[data-platform="ios"] .yr-report-body > .yr-banner {
+    --ym-gutter: 0px;
+  }
+  html[data-platform="ios"] .yr-album-grid,
+  html[data-platform="ios"] .yr-stats,
+  html[data-platform="ios"] .yr-genre-list {
+    padding-inline: 0 !important;
+    margin-inline: 0 !important;
+  }
+  html[data-platform="ios"] .yr-replay {
+    background: transparent !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  html[data-platform="ios"] .yr-replay-stage {
+    width: 100% !important;
+    height: 100% !important;
+  }
+  html[data-platform="ios"] .yr-replay-card {
+    width: 100% !important;
+    height: 100% !important;
+    max-width: none !important;
+    aspect-ratio: auto !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+  html[data-platform="ios"] .yr-replay-top {
+    top: calc(14px + var(--ios-safe-top)) !important;
+  }
+  html[data-platform="ios"] .yr-replay-close {
+    top: calc(14px + var(--ios-safe-top)) !important;
+    right: 14px !important;
+  }
+  html[data-platform="ios"] body.roam-active .np-bg::after {
+    display: none !important;
+  }
+  html[data-platform="ios"] body.roam-active .now-playing-pane.fullscreen {
+    padding: var(--ios-safe-top) var(--ios-page-px) calc(20px + var(--ios-safe-bottom)) !important;
+  }
+  html[data-platform="ios"] body.roam-active .now-playing-pane.fullscreen .np-collapse-btn,
+  html[data-platform="ios"] body.roam-active .now-playing-pane.fullscreen .np-content-switch {
+    display: flex !important;
   }
   html[data-platform="ios"] body.yr-story-open .title-bar,
   html[data-platform="ios"] body.yr-story-open .nav-drawer,
