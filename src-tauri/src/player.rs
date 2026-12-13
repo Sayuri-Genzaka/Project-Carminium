@@ -635,28 +635,17 @@ impl PlayerState {
                 rate,
                 track_id,
             } => {
-                let (dur_changed, channel_opt) = {
+                let dur_changed = {
                     let mut inner = self.inner.lock().unwrap();
                     let prev_dur = inner.duration_ms;
                     inner.position_ms = position_ms;
                     if duration_ms > 0.0 {
                         inner.duration_ms = duration_ms;
                     }
-                    let ch = inner.frontend_channel.clone();
-                    ((inner.duration_ms - prev_dur).abs() > 500.0, ch)
+                    (inner.duration_ms - prev_dur).abs() > 500.0
                 };
-                if let Some(ch) = channel_opt {
-                    let _ = ch.send(json!({
-                        "type": "tick",
-                        "positionMs": position_ms,
-                        "durationMs": duration_ms,
-                        "status": status,
-                        "rate": rate,
-                        "trackId": track_id,
-                    }));
-                } else {
-                    emit_bridge(app, "position_changed", json!(position_ms));
-                }
+                emit_bridge(app, "position_changed", json!(position_ms));
+                let _ = (status, rate, track_id);
                 if dur_changed && duration_ms > 0.0 {
                     emit_bridge(app, "duration_changed", json!(duration_ms));
                 }

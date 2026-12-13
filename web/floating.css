@@ -25,7 +25,8 @@
 }
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { width: 100%; height: 100%; overflow: hidden; background: #202020; }
-body { font-family: var(--ui-font); user-select: none; cursor: default; -webkit-font-smoothing: antialiased; }
+body { font-family: var(--ui-font); -webkit-user-select: none; user-select: none; cursor: default; -webkit-font-smoothing: antialiased; }
+img { -webkit-user-drag: none; user-drag: none; }
 button { font: inherit; border: 0; cursor: pointer; -webkit-app-region: no-drag; }
 button:focus-visible, .mini-progress:focus-visible { outline: 2px solid rgba(255,255,255,.9); outline-offset: 2px; }
 [hidden] { display: none !important; }
@@ -41,15 +42,19 @@ html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); }
 .floating-root {
   position: relative; width: 540px; height: 246px; overflow: hidden;
   border-radius: 0; color: #fff; background: #292929;
-  -webkit-app-region: drag; transform-origin: top left;
+  -webkit-app-region: drag; -webkit-user-select: none; user-select: none;
+  transform-origin: top left;
 }
-.mini-cover, .mini-shade { position: absolute; inset: 0; }
+.mini-cover, .mini-shade { position: absolute; inset: 0; pointer-events: none; }
 .mini-cover { display: flex; align-items: center; justify-content: center; background: #343434; }
-.mini-cover img { width: 100%; height: 100%; object-fit: cover; object-position: center; }
+.mini-cover img { width: 100%; height: 100%; object-fit: cover; object-position: center; -webkit-user-drag: none; pointer-events: none; }
 .mini-cover > span { position: absolute; font-size: 72px; color: rgba(255,255,255,.16); }
 .mini-tint { position: absolute; inset: 0; background: transparent; pointer-events: none; transition: background 350ms ease; }
 .mini-shade { background: rgba(0,0,0,.59); pointer-events: none; }
-.mini-brand { position: absolute; left: 23px; top: 17px; width: 40px; height: 40px; border-radius: 50%; }
+.mini-brand { position: absolute; left: 23px; top: 17px; width: 40px; height: 40px; border-radius: 50%; pointer-events: none; -webkit-user-drag: none; }
+html[data-platform="darwin"] .mini-close,
+html[data-platform="darwin"] .mini-brand { display: none; }
+.mini-track { pointer-events: none; }
 .mini-close {
   position: absolute; right: 18px; top: 13px; width: 44px; height: 44px;
   display: grid; place-items: center; color: rgba(255,255,255,.58);

@@ -138,7 +138,9 @@
   };
 
   const NP_SECONDARY_MAX = 5;
-  const NP_SECONDARY_DEFAULT = ['shuffle', 'repeat', 'like', 'audio_mode'];
+  const NP_SECONDARY_DEFAULT = (window.__CARMINIUM_PLATFORM__ === 'win32')
+    ? ['shuffle', 'repeat', 'like', 'audio_mode']
+    : ['shuffle', 'repeat', 'like', 'floating'];
 
   const NP_SECONDARY_ACTIONS = {
     shuffle: {

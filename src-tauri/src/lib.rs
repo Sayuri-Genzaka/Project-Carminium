@@ -87,11 +87,72 @@ fn build_macos_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::
     let next_track = MenuItemBuilder::with_id("next_track", "下一首")
         .accelerator("Cmd+Right")
         .build(app)?;
+    let seek_back = MenuItemBuilder::with_id("seek_back_5", "快退 5 秒")
+        .accelerator("Cmd+Shift+Left")
+        .build(app)?;
+    let seek_fwd = MenuItemBuilder::with_id("seek_fwd_5", "快进 5 秒")
+        .accelerator("Cmd+Shift+Right")
+        .build(app)?;
+    let toggle_like = MenuItemBuilder::with_id("toggle_like", "喜欢 / 取消喜欢")
+        .accelerator("Cmd+L")
+        .build(app)?;
+    let toggle_shuffle = MenuItemBuilder::with_id("toggle_shuffle", "切换随机播放")
+        .accelerator("Cmd+S")
+        .build(app)?;
+    let cycle_repeat = MenuItemBuilder::with_id("cycle_repeat", "切换循环模式")
+        .accelerator("Cmd+R")
+        .build(app)?;
+    let vol_up = MenuItemBuilder::with_id("vol_up", "增大音量")
+        .accelerator("Cmd+Up")
+        .build(app)?;
+    let vol_down = MenuItemBuilder::with_id("vol_down", "减小音量")
+        .accelerator("Cmd+Down")
+        .build(app)?;
 
     let playback_submenu = SubmenuBuilder::new(app, "播放")
         .item(&play_pause)
         .item(&prev_track)
         .item(&next_track)
+        .separator()
+        .item(&seek_back)
+        .item(&seek_fwd)
+        .separator()
+        .item(&toggle_like)
+        .item(&toggle_shuffle)
+        .item(&cycle_repeat)
+        .separator()
+        .item(&vol_up)
+        .item(&vol_down)
+        .build()?;
+
+    let nav_roam = MenuItemBuilder::with_id("nav_roam", "开始漫游").build(app)?;
+    let nav_your_mix = MenuItemBuilder::with_id("nav_your_mix", "精选").build(app)?;
+    let nav_music = MenuItemBuilder::with_id("nav_music", "音乐库").build(app)?;
+    let nav_albums = MenuItemBuilder::with_id("nav_albums", "专辑").build(app)?;
+    let nav_artists = MenuItemBuilder::with_id("nav_artists", "艺术家").build(app)?;
+    let nav_playlists = MenuItemBuilder::with_id("nav_playlists", "歌单").build(app)?;
+    let nav_liked = MenuItemBuilder::with_id("nav_liked", "我喜欢").build(app)?;
+    let nav_yearly = MenuItemBuilder::with_id("nav_yearly", "年度报告").build(app)?;
+    let toggle_mini = MenuItemBuilder::with_id("toggle_mini", "迷你小窗")
+        .accelerator("Cmd+Shift+M")
+        .build(app)?;
+    let toggle_lyrics = MenuItemBuilder::with_id("toggle_desktop_lyrics", "桌面歌词")
+        .accelerator("Cmd+Shift+L")
+        .build(app)?;
+
+    let view_submenu = SubmenuBuilder::new(app, "视图")
+        .item(&nav_roam)
+        .separator()
+        .item(&nav_your_mix)
+        .item(&nav_music)
+        .item(&nav_albums)
+        .item(&nav_artists)
+        .item(&nav_playlists)
+        .item(&nav_liked)
+        .item(&nav_yearly)
+        .separator()
+        .item(&toggle_mini)
+        .item(&toggle_lyrics)
         .build()?;
 
     let window_submenu = SubmenuBuilder::new(app, "窗口")
@@ -106,6 +167,7 @@ fn build_macos_menu(app: &tauri::App) -> tauri::Result<tauri::menu::Menu<tauri::
         .item(&app_submenu)
         .item(&edit_submenu)
         .item(&playback_submenu)
+        .item(&view_submenu)
         .item(&window_submenu)
         .build()
 }
@@ -539,6 +601,81 @@ pub fn run() {
                     let player = app_handle.state::<Arc<PlayerState>>();
                     let db = app_handle.state::<Arc<LibraryDb>>();
                     player.next_track(app_handle, &db, false);
+                }
+                "seek_back_5" | "seek_fwd_5" => {
+                    let player = app_handle.state::<Arc<PlayerState>>();
+                    let pos = player.snapshot().get("position_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let delta = if id == "seek_fwd_5" { 5000.0 } else { -5000.0 };
+                    player.seek(app_handle, (pos + delta).max(0.0));
+                }
+                "toggle_like" => {
+                    let player = app_handle.state::<Arc<PlayerState>>();
+                    let db = app_handle.state::<Arc<LibraryDb>>();
+                    if let Some(tid) = player.snapshot().pointer("/track/id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                        let liked = db.toggle_liked_track(&tid).unwrap_or(false);
+                        emit_bridge(app_handle, "liked_changed", serde_json::json!(liked));
+                    }
+                }
+                "toggle_shuffle" => {
+                    let player = app_handle.state::<Arc<PlayerState>>();
+                    let cur = player.snapshot().get("shuffle").and_then(|v| v.as_bool()).unwrap_or(false);
+                    player.set_shuffle(app_handle, !cur);
+                }
+                "cycle_repeat" => {
+                    let player = app_handle.state::<Arc<PlayerState>>();
+                    let cur = player.snapshot().get("repeat").and_then(|v| v.as_str()).unwrap_or("off").to_string();
+                    let next = match cur.as_str() {
+                        "off" => "all",
+                        "all" => "one",
+                        _ => "off",
+                    };
+                    player.set_repeat(app_handle, next);
+                }
+                "vol_up" | "vol_down" => {
+                    let player = app_handle.state::<Arc<PlayerState>>();
+                    let vol = player.snapshot().get("volume").and_then(|v| v.as_i64()).unwrap_or(80);
+                    let next = if id == "vol_up" { (vol + 10).min(100) } else { (vol - 10).max(0) };
+                    player.set_volume(app_handle, next);
+                }
+                "toggle_mini" => {
+                    desktop_windows::toggle_floating_window(app_handle);
+                }
+                "toggle_desktop_lyrics" => {
+                    let settings = app_handle.state::<Arc<AppSettings>>();
+                    let player = app_handle.state::<Arc<PlayerState>>();
+                    let dw = app_handle.state::<Arc<desktop_windows::DesktopWindowsState>>();
+                    let next = !settings.get_bool("desktop_lyrics", false);
+                    settings.set("desktop_lyrics", serde_json::json!(next));
+                    desktop_windows::sync_desktop_lyrics_window(app_handle, &player, &settings, &dw);
+                    let all_json = serde_json::to_string(&settings.all()).unwrap_or_else(|_| "{}".to_string());
+                    emit_bridge(app_handle, "settings_changed", serde_json::json!(all_json));
+                }
+                "nav_roam" => {
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                        let _ = win.eval("window.App && App.roam && App.roam.start && App.roam.start();");
+                    }
+                }
+                "nav_your_mix" | "nav_music" | "nav_albums" | "nav_artists" | "nav_playlists" | "nav_liked" | "nav_yearly" => {
+                    let page = match id {
+                        "nav_your_mix" => "your_mix",
+                        "nav_music" => "music",
+                        "nav_albums" => "albums",
+                        "nav_artists" => "artists",
+                        "nav_playlists" => "playlists",
+                        "nav_liked" => "liked",
+                        _ => "yearly_report",
+                    };
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    emit_bridge(
+                        app_handle,
+                        "tray_navigate",
+                        serde_json::json!(serde_json::json!({ "page": page }).to_string()),
+                    );
                 }
                 _ => {}
             }

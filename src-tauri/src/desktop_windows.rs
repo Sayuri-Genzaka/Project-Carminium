@@ -27,23 +27,39 @@ pub fn toggle_floating_window<R: Runtime>(app: &AppHandle<R>) {
     }
 
     let app_clone = app.clone();
-    if let Ok(win) = WebviewWindowBuilder::new(app, "floating", WebviewUrl::App("floating.html".into()))
+    let mut builder = WebviewWindowBuilder::new(app, "floating", WebviewUrl::App("floating.html".into()))
         .title("Mini Window | Project Carminium")
         .inner_size(420.0, 191.0)
         .resizable(false)
         .maximizable(false)
         .minimizable(false)
-        .decorations(false)
         .always_on_top(true)
-        .transparent(false)
-        .center()
-        .build()
+        .center();
+
+    #[cfg(target_os = "macos")]
     {
-        win.on_window_event(move |event| {
-            if let WindowEvent::Destroyed = event {
-                emit_bridge(&app_clone, "floating_window_closed", Value::Null);
-            }
-        });
+        builder = builder
+            .decorations(true)
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(14.0, 14.0))
+            .transparent(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.decorations(false).transparent(true);
+    }
+
+    match builder.build() {
+        Ok(win) => {
+            let _ = win.show();
+            win.on_window_event(move |event| {
+                if let WindowEvent::Destroyed = event {
+                    emit_bridge(&app_clone, "floating_window_closed", Value::Null);
+                }
+            });
+        }
+        Err(e) => eprintln!("[desktop_windows] floating build failed: {e}"),
     }
 }
 
@@ -76,7 +92,7 @@ pub fn sync_desktop_lyrics_window<R: Runtime>(
     }
 
     let width = settings.get_f64("desktop_lyrics_width", 760.0).clamp(320.0, 1600.0);
-    if let Ok(win) = WebviewWindowBuilder::new(
+    let mut builder = WebviewWindowBuilder::new(
         app,
         "desktop_lyrics",
         WebviewUrl::App("desktop_lyrics.html".into()),
@@ -89,11 +105,22 @@ pub fn sync_desktop_lyrics_window<R: Runtime>(
     .always_on_top(true)
     .shadow(false)
     .skip_taskbar(true)
-    .center()
-    .build()
+    .visible(true)
+    .center();
+
+    #[cfg(target_os = "macos")]
     {
-        let _ = win.set_ignore_cursor_events(locked);
-        push_desktop_lyrics_state(app, player, settings, state);
+        builder = builder.shadow(false);
+    }
+
+    match builder.build() {
+        Ok(win) => {
+            let _ = win.show();
+            let _ = win.set_always_on_top(true);
+            let _ = win.set_ignore_cursor_events(locked);
+            push_desktop_lyrics_state(app, player, settings, state);
+        }
+        Err(e) => eprintln!("[desktop_windows] desktop_lyrics build failed: {e}"),
     }
 }
 

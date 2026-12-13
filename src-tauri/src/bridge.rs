@@ -1152,10 +1152,25 @@ pub async fn dispatch_bridge<R: Runtime>(
         "memory:get_pressure" => Value::String("normal".to_string()),
         "memory:report_renderer" | "memory:request_cleanup" | "memory:request_gc" => Value::Bool(true),
         "set_window_icon_theme" | "ffmpeg_flow_control" | "set_transition_plan"
-        | "set_automix" | "set_radical_transitions" | "set_output_device"
+        | "set_output_device"
         | "set_vocal_control" | "set_vocal_volume" => Value::Null,
-        "get_automix" | "get_radical_transitions" => Value::Bool(false),
-        "get_crossfade_duration" => json!(0),
+        "set_automix" => {
+            let on = arg_bool(&args, 0, false);
+            settings.set("automix", json!(on));
+            let all_json = dump(&settings.all());
+            emit_bridge(&app, "settings_changed", all_json);
+            Value::Null
+        }
+        "set_radical_transitions" => {
+            let on = arg_bool(&args, 0, false);
+            settings.set("radical_transitions", json!(on));
+            let all_json = dump(&settings.all());
+            emit_bridge(&app, "settings_changed", all_json);
+            Value::Null
+        }
+        "get_automix" => Value::Bool(settings.get_bool("automix", false)),
+        "get_radical_transitions" => Value::Bool(settings.get_bool("radical_transitions", false)),
+        "get_crossfade_duration" => json!(if settings.get_bool("automix", false) { 3000 } else { 0 }),
         "find_video_for_track"
         | "get_track_profile"
         | "get_track_loudness"

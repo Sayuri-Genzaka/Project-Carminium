@@ -216,6 +216,15 @@
     $('btn-prev').addEventListener('click', function () { invoke('prev_track'); });
     $('btn-next').addEventListener('click', function () { invoke('next_track'); });
     $('btn-close').addEventListener('click', function () { invoke('close_floating_window'); });
+    if (api && api.isTauri && window.__TAURI_INTERNALS__ && root) {
+      root.addEventListener('mousedown', function (e) {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest('button, .mini-progress')) return;
+        try {
+          window.__TAURI_INTERNALS__.invoke('plugin:window|start_dragging').catch(function () {});
+        } catch (err) {}
+      });
+    }
 
     els.bar.addEventListener('pointerdown', function (event) {
       if (!duration || event.button !== 0) return;

@@ -464,12 +464,14 @@
               label: _t('settings.wasapiExclusive.label'),
               sub: _t('settings.wasapiExclusive.sub'),
               hotToggle: 'wasapi_exclusive',
+              visible: function () { return window.__CARMINIUM_PLATFORM__ === 'win32'; },
               onChange: function (actualOn) { _applyWasapiExclusive(actualOn); },
             },
             {
               type: 'notice',
               bind: 'wasapi_exclusive_notice',
               showWhen: 'wasapi_exclusive',
+              visible: function () { return window.__CARMINIUM_PLATFORM__ === 'win32'; },
               icon: 'priority_high',
               title: _t('settings.wasapiNotice.title'),
               items: [
@@ -2090,12 +2092,15 @@
   }
 
   var NP_SECONDARY_MAX = 5;
-  var NP_SECONDARY_DEFAULT = ['shuffle', 'repeat', 'like', 'audio_mode'];
+  var _isWin = window.__CARMINIUM_PLATFORM__ === 'win32';
+  var NP_SECONDARY_DEFAULT = _isWin
+    ? ['shuffle', 'repeat', 'like', 'audio_mode']
+    : ['shuffle', 'repeat', 'like', 'floating'];
   var NP_SECONDARY_CANDIDATES = [
     { id: 'shuffle', icon: 'shuffle', labelKey: 'settings.npSecondary.shuffle' },
     { id: 'repeat', icon: 'repeat', labelKey: 'settings.npSecondary.repeat' },
     { id: 'like', icon: 'favorite', labelKey: 'settings.npSecondary.like' },
-    { id: 'audio_mode', icon: 'speaker', labelKey: 'settings.npSecondary.audioMode' },
+    (_isWin ? { id: 'audio_mode', icon: 'speaker', labelKey: 'settings.npSecondary.audioMode' } : null),
     { id: 'seek_back_5', icon: 'replay', labelKey: 'settings.npSecondary.seekBack5', rotate: true },
     { id: 'seek_fwd_5', icon: 'forward', labelKey: 'settings.npSecondary.seekFwd5' },
     { id: 'seek_back_30', icon: 'replay', labelKey: 'settings.npSecondary.seekBack30', rotate: true },
@@ -2104,7 +2109,7 @@
     { id: 'mute', icon: 'volume_up', labelKey: 'settings.npSecondary.mute' },
     { id: 'floating', icon: 'picture_in_picture', labelKey: 'settings.npSecondary.floating' },
     { id: 'fullscreen', icon: 'fullscreen', labelKey: 'settings.npSecondary.fullscreen' },
-  ];
+  ].filter(Boolean);
   function _npCandidate(id) {
     for (var i = 0; i < NP_SECONDARY_CANDIDATES.length; i++) {
       if (NP_SECONDARY_CANDIDATES[i].id === id) return NP_SECONDARY_CANDIDATES[i];
