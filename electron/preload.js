@@ -124,6 +124,24 @@ contextBridge.exposeInMainWorld('__electronAPI', {
     return () => ipcRenderer.removeListener('audio_pcm_next', handler);
   },
 
+  // 人声分离专用的一路 ffmpeg 解码流（与播放用的 main/next 槽位互不影响）
+  onVocalPcm: (callback) => {
+    const handler = (_e, token, data) => callback(
+      token,
+      data instanceof Float32Array ? data : new Float32Array(data)
+    );
+    ipcRenderer.on('vocal_pcm', handler);
+    return () => ipcRenderer.removeListener('vocal_pcm', handler);
+  },
+
+  onVocalDecodeEnd: (callback) => {
+    const handler = (_e, token, error) => callback(token, error || null);
+    ipcRenderer.on('vocal_decode_end', handler);
+    return () => ipcRenderer.removeListener('vocal_decode_end', handler);
+  },
+
+  sendVocalPcmAck: (token, samples) => ipcRenderer.send('vocal_pcm_ack', token, samples),
+
   onAudioFfmpegState: (callback) => {
     const handler = (_e, channel, finished) => callback(channel, finished);
     ipcRenderer.on('audio_ffmpeg_state', handler);

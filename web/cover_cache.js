@@ -371,18 +371,28 @@
     }
   }
 
+  var _attachSeq = 0;
+
   function attachImage(imgEl, trackId, opts) {
     opts = opts || {};
+    var token = String(++_attachSeq);
+    imgEl.dataset.coverCache = '1';
+    imgEl.dataset.coverToken = token;
+    imgEl.dataset.coverTrackId = trackId ? String(trackId) : '';
+    delete imgEl.dataset.coverApplied;
+
     if (!trackId) {
+      delete imgEl.dataset.loading;
       if (opts.onError) opts.onError();
       return;
     }
 
     var size = opts.size;
-    imgEl.dataset.coverCache = '1';
 
     var cached = getCached(trackId, size);
     if (cached) {
+      delete imgEl.dataset.loading;
+      imgEl.dataset.coverApplied = '1';
       imgEl.src = cached;
       return;
     }
@@ -391,9 +401,10 @@
     imgEl.dataset.loading = '1';
 
     _loadCover(trackId, function (url) {
-      if (imgEl.dataset.loading !== '1') return;
+      if (imgEl.dataset.coverToken !== token) return;
       delete imgEl.dataset.loading;
       if (url) {
+        imgEl.dataset.coverApplied = '1';
         imgEl.src = url;
       } else {
         if (opts.onError) opts.onError();
@@ -434,6 +445,9 @@
       img.onerror = null;
       img.removeAttribute('src');
       delete img.dataset.loading;
+      delete img.dataset.coverToken;
+      delete img.dataset.coverTrackId;
+      delete img.dataset.coverApplied;
     });
   }
 
@@ -475,8 +489,8 @@
     pinnedEntries.forEach(function (item) {
       _blobCache.set(item.key, item.entry);
     });
-    _loadingQueue.clear();
-    _pendingCallbacks = {};
+    // 不能丢弃在途加载的回调：后台切歌时正在等的元素（正在播放页封面、迷你封面等）
+    // 一旦回调被清掉就再也收不到新封面，界面会一直停在上一首的封面上。
     _prefetchQueue.length = 0;
     _prefetchQueued.clear();
     _prefetchActive = 0;

@@ -248,7 +248,16 @@ class NativeRenderer extends EventEmitter {
 
     this._seekOffsetMs = 0;
 
+    // 原生输出消费帧数的计数基线：ca_get_consumed_frames() 是自 ca_init/clear
+    // 以来的累计值；重锚时间轴（跨曲、过渡完成、restream）时记录基线，
+    // 让 _currentPositionMs() 始终落在当前曲目的内容坐标上。
+    this._consumedBaseFrames = 0;
+
     this._resumePositionMs = null;
+
+    // 暂停态下 seek 会清掉原生缓冲；下次 play 必须重新预滚，等渲染侧把新位置
+    // 的 PCM 填回来后再启动设备，否则进度会跑在声音前面。
+    this._prerollOnResume = false;
 
     this._nextDurationMs = 0;
     this._nextFilePath = null;
@@ -402,6 +411,8 @@ class NativeRenderer extends EventEmitter {
     this._channels = opts.channels || 2;
     this._bytesPerFrame = (this._channels * 32) / 8;
     this._seekOffsetMs = 0;
+    this._consumedBaseFrames = 0;
+    this._prerollOnResume = false;
 
     const ff = _findFFmpeg();
     if (ff) {
@@ -413,21 +424,25 @@ class NativeRenderer extends EventEmitter {
       ', channels=' + this._channels + ' — audio output disabled');
   }
 
-  async playFile(filePath) {
+  async playFile(filePath, startPositionMs = 0) {
     if (!this._initialized) throw new Error('Renderer not initialized');
     if (!filePath) throw new Error('No file path');
 
     if (!this._decoder) throw new Error('ffmpeg not found (required for audio decoding)');
 
+    const startMs = Math.max(0, Math.round(Number(startPositionMs) || 0));
     this._currentFilePath = filePath;
     this._webAudioBrowserDecode = false;
     this._decoder.stopSlot('main');
     this._decoder.stopSlot('next');
+    this._decoder.stopSlot('vocal');
     this._stopDrainTimer();
     this._nextFilePath = null;
     this._nextDurationMs = 0;
-    this._seekOffsetMs = 0;
+    this._seekOffsetMs = startMs;
+    this._consumedBaseFrames = 0;
     this._resumePositionMs = null;
+    this._prerollOnResume = false;
     if (!this._dummyMode) _f.ca_clear_buffer();
 
     const probe = await this.probeAudio(filePath);
@@ -437,7 +452,7 @@ class NativeRenderer extends EventEmitter {
     const _this = this;
     this._ffmpegDataStarted = false;
     if (this.sendFfmpegState) this.sendFfmpegState('main', false);
-    this._decoder.start('main', filePath, 0,
+    this._decoder.start('main', filePath, startMs / 1000,
        (fa) => {
         if (!_this._ffmpegDataStarted) _this._ffmpegDataStarted = true;
         if (_this.sendPcmToRenderer) _this.sendPcmToRenderer('main', fa);
@@ -540,17 +555,53 @@ class NativeRenderer extends EventEmitter {
     if (this._decoder) this._decoder.resumeStdout(channel);
   }
 
-  _startWithPreroll(prerollMs) {
+  // 人声分离专用解码槽：在 playback 的 main/next 之外另开一路 ffmpeg，
+  // 按需解码成 f32le 立体声 PCM 推给渲染侧 worker。
+  startVocalDecode(filePath, startMs, onPcm, onEnd, onError) {
+    if (!this._decoder) return false;
+    this._decoder.stopSlot('vocal');
+    var seekSec = Math.max(0, Number(startMs) || 0) / 1000;
+    try {
+      this._decoder.start('vocal', filePath, seekSec,
+        function (fa) { if (onPcm) onPcm(fa); },
+        function () { if (onEnd) onEnd(); },
+        function (err) { if (onError) onError(err); });
+    } catch (e) {
+      if (onError) onError(e);
+      return false;
+    }
+    return true;
+  }
+
+  stopVocalDecode() {
+    if (this._decoder) this._decoder.stopSlot('vocal');
+  }
+
+  pauseVocalDecode() {
+    if (this._decoder) this._decoder.pauseStdout('vocal');
+  }
+
+  resumeVocalDecode() {
+    if (this._decoder) this._decoder.resumeStdout('vocal');
+  }
+
+  _startWithPreroll(prerollMs, onStarted) {
     this._cancelPreroll();
     if (!this._initialized) return;
 
-    if (this._dummyMode) return;
+    const notifyStarted = () => {
+      if (typeof onStarted !== 'function') return;
+      try { onStarted(); } catch (e) { console.warn('[wasapi] onStarted callback failed:', e && e.message); }
+    };
+
+    if (this._dummyMode) { notifyStarted(); return; }
 
     const tryStart = () => {
       const r = _f.ca_start();
       if (r !== 0) {
         console.error('[wasapi] ca_start failed:', r);
       }
+      notifyStarted();
     };
 
     const targetMs = typeof prerollMs === 'number' ? prerollMs : this.PREROLL_MS;
@@ -599,10 +650,19 @@ class NativeRenderer extends EventEmitter {
     }
   }
 
-  _startFromPosition(positionMs) {
+  _startFromPosition(positionMs, clearOutput = false) {
     this._resumePositionMs = null;
     if (!this._currentFilePath || this._webAudioBrowserDecode || !this._decoder) return;
     if (this._decoder.isSlotActive('main')) return;
+    // 解码器已不在（暂停过久被上游断开 / 会话恢复等）：原生环形缓冲里残留的
+    // PCM 属于旧时间轴，新流接在后面会重复播一段，消费帧数也是从旧基线累计。
+    // 设备此时本来就是停的，先停稳、清空缓冲并把消费计数归零，让原生位置与
+    // 新流的起点严格对齐。
+    if (!this._dummyMode && (clearOutput || !this._playing)) {
+      try { _f.ca_stop(); } catch {  }
+      try { _f.ca_clear_buffer(); } catch {  }
+      this._consumedBaseFrames = 0;
+    }
     const seekSec = Math.max(0, (positionMs || 0) / 1000);
     this._seekOffsetMs = Math.round(seekSec * 1000);
     this._ffmpegDataStarted = false;
@@ -623,25 +683,34 @@ class NativeRenderer extends EventEmitter {
   // 需要把原曲流重新拉回指定位置。
   restartMainDecoder(positionMs) {
     if (!this._currentFilePath || this._webAudioBrowserDecode || !this._decoder) return false;
+    const wasPlaying = this._playing;
+    this._cancelPreroll();
     this._decoder.stopSlot('main');
-    this._startFromPosition(positionMs);
+    this._startFromPosition(positionMs, true);
+    if (wasPlaying) {
+      this._playing = true;
+      this._paused = false;
+      this._startWithPreroll(this.PREROLL_MS);
+    }
     return true;
   }
 
-  async play() {
+  async play(onStarted) {
     if (!this._initialized) throw new Error('Not initialized');
 
-    const resuming = this._resumePositionMs != null;
-    // 解码器还活着 = 纯恢复：渲染侧缓冲里就有 PCM，可以立刻起设备。
+    const resumePos = this._resumePositionMs;
+    const resuming = resumePos != null;
     const slotAlive = !!(this._decoder && this._decoder.isSlotActive &&
       this._decoder.isSlotActive('main'));
-    this._startFromPosition(this._resumePositionMs);
+    const restartDecoder = resuming && !slotAlive && !this._webAudioBrowserDecode;
+    this._startFromPosition(resumePos, restartDecoder);
 
     this._playing = true;
     this._paused = false;
     this.emit('state_changed', 'playing');
-    // 冷启动 / 需要重新起解码器时仍然预滚；纯恢复不预滚，不让用户白等近一秒。
-    this._startWithPreroll(resuming && slotAlive ? 0 : this.PREROLL_MS);
+    const needsPreroll = !resuming || !slotAlive || this._prerollOnResume;
+    this._prerollOnResume = false;
+    this._startWithPreroll(needsPreroll ? this.PREROLL_MS : 0, onStarted);
   }
 
   async pause() {
@@ -682,9 +751,12 @@ class NativeRenderer extends EventEmitter {
     if (this._decoder) {
       this._decoder.stopSlot('main');
       this._decoder.stopSlot('next');
+      this._decoder.stopSlot('vocal');
     }
     this._nextFilePath = null;
     this._seekOffsetMs = 0;
+    this._consumedBaseFrames = 0;
+    this._prerollOnResume = false;
     if (!this._dummyMode) _f.ca_clear_buffer();
     this.emit('state_changed', 'stopped');
   }
@@ -697,8 +769,11 @@ class NativeRenderer extends EventEmitter {
     this._cancelPreroll();
     if (!this._dummyMode) _f.ca_stop();
     if (this._decoder) this._decoder.stopSlot('main');
+    if (this._decoder) this._decoder.stopSlot('vocal');
     if (!this._dummyMode) _f.ca_clear_buffer();
     this._seekOffsetMs = Math.round(seekSec * 1000);
+    this._consumedBaseFrames = 0;
+    this._resumePositionMs = null;
 
     if (this._currentFilePath && !this._webAudioBrowserDecode && this._decoder) {
       const _this = this;
@@ -716,8 +791,13 @@ class NativeRenderer extends EventEmitter {
     }
 
     if (wasPlaying) {
+      this._prerollOnResume = false;
       this._startWithPreroll();
     } else {
+      // 暂停态 seek：设备停在原地、原生缓冲刚被清空。下次 play 必须以这个
+      // 新位置为恢复点，并先等渲染侧把新位置的 PCM 填回缓冲再起设备。
+      this._resumePositionMs = this._seekOffsetMs;
+      this._prerollOnResume = true;
       this._paused = true;
     }
   }
@@ -758,20 +838,19 @@ class NativeRenderer extends EventEmitter {
     if (!_f.ca_vbe_set_param || !_f.ca_vbe_set_enabled) return;
     const ids = {
       amount: 1,
-      cutoff_hz: 2,
-      harm_low_hz: 3,
-      harm_high_hz: 4,
+      harmonic_balance: 3,
+      harmonic_upper_hz: 4,
       attack_ms: 5,
       release_ms: 6,
-      min_gain: 7,
-      oversample: 8,
-      adaptive: 9,
-      drive: 10,
+      transient_sensitivity: 7,
+      adaptive_strength: 8,
+      output_ceiling_db: 9,
+      enhancement_gain_db: 10,
     };
     const p = this._vbeParams || {};
     for (const key in ids) {
       if (p[key] === undefined) continue;
-      const num = key === 'adaptive' ? (p[key] ? 1 : 0) : Number(p[key]);
+      const num = Number(p[key]);
       if (Number.isFinite(num)) _f.ca_vbe_set_param(ids[key], num);
     }
     _f.ca_vbe_set_enabled(this._vbeEnabled ? 1 : 0);
@@ -839,11 +918,14 @@ class NativeRenderer extends EventEmitter {
     if (this._decoder) {
       this._decoder.stopSlot('main');
       this._decoder.stopSlot('next');
+      this._decoder.stopSlot('vocal');
     }
     this._stopDrainTimer();
     this._nextFilePath = null;
     this._nextDurationMs = 0;
     this._seekOffsetMs = 0;
+    this._consumedBaseFrames = 0;
+    this._prerollOnResume = false;
     if (!this._dummyMode) _f.ca_clear_buffer();
 
     this._durationMs = await this._probeDuration(filePath);
@@ -923,9 +1005,11 @@ class NativeRenderer extends EventEmitter {
     };
   }
 
-  promoteNextToCurrent() {
+  promoteNextToCurrent(positionMs) {
+    const hasAnchor = typeof positionMs === 'number' && isFinite(positionMs) && positionMs >= 0;
     if (!this._nextFilePath && !this._nextReady) {
       console.warn('[wasapi] promoteNextToCurrent: no next track to promote');
+      if (hasAnchor) this.setPlaybackAnchor(positionMs);
       return;
     }
 
@@ -960,6 +1044,12 @@ class NativeRenderer extends EventEmitter {
     } else {
       this._webAudioBrowserDecode = true;
     }
+
+    // 过渡结束时渲染侧的进度坐标已经切到新曲（可能带非零入轨点），原生这边
+    // 的消费帧数仍是跨曲累计的。用引擎给出的入轨位置把原生时间轴重锚，
+    // 之后 _currentPositionMs() 才能和界面使用同一套内容坐标。
+    if (hasAnchor) this.setPlaybackAnchor(positionMs);
+    else this._consumedBaseFrames = 0;
 
     console.log('[wasapi] Promoted next to current:', this._currentFilePath,
       'duration:', this._durationMs + 'ms');
@@ -997,12 +1087,30 @@ class NativeRenderer extends EventEmitter {
     }
   }
 
+  // 把原生播放位置重锚到指定内容坐标（过渡衔接时由渲染侧引擎给出）。
+  setPlaybackAnchor(positionMs) {
+    const pos = Math.max(0, Number(positionMs) || 0);
+    if (this._dummyMode || !this._initialized) {
+      this._seekOffsetMs = pos;
+      this._consumedBaseFrames = 0;
+      return;
+    }
+    try {
+      this._consumedBaseFrames = _f.ca_get_consumed_frames();
+    } catch {
+      this._consumedBaseFrames = 0;
+    }
+    this._seekOffsetMs = pos;
+  }
+
   _currentPositionMs() {
     if (!this._initialized) return this._seekOffsetMs;
     if (this._dummyMode) return this._seekOffsetMs;
     try {
       const frames = _f.ca_get_consumed_frames();
-      return this._seekOffsetMs + Math.round(frames * 1000 / this._sampleRate);
+      const base = this._consumedBaseFrames || 0;
+      const delta = frames >= base ? frames - base : 0;
+      return this._seekOffsetMs + Math.round(delta * 1000 / this._sampleRate);
     } catch {
       return this._seekOffsetMs;
     }

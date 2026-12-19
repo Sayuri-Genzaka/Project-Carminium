@@ -110,6 +110,8 @@ const _DISABLE_FEATURES_AGGRESSIVE = [
   'AlwaysOpenPdfExternally',
   'Screenshot',
   'SiteEngagement',
+  // 隐藏超过 5 分钟后 setInterval 会被压到每分钟一次，进度/歌词直接冻住。
+  'IntensiveWakeUpThrottling',
 ].join(',');
 
 const _ENABLE_FEATURES_MEM = [
@@ -120,6 +122,10 @@ const _ENABLE_FEATURES_MEM = [
 
 app.commandLine.appendSwitch('disable-hang-monitor');
 app.commandLine.appendSwitch('disable-notifications');
+// 渲染侧的播放位置计时器（100ms）驱动进度、歌词、自动切歌；窗口最小化/隐藏到托盘后
+// Chromium 的后台节流会让它降到 1Hz 甚至 1/min，小窗和桌面歌词的进度就停在那。
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-presentation-api');
 app.commandLine.appendSwitch('disable-speech-api');
 app.commandLine.appendSwitch('renderer-process-limit', '1');
@@ -715,6 +721,7 @@ let bridge = null;
 let smtc = null;
 let discordRpc = null;
 let thumbar = null;
+let taskbarCover = null;
 let trayController = null;
 let trackNotify = null;
 let taskbarLyrics = null;
@@ -858,6 +865,7 @@ function showMainWindow(page) {
     if (bridge) bridge.setMainWindow(mainWindow);
     if (smtc) smtc.setMainWindow(mainWindow);
     if (thumbar) thumbar.setWindow(mainWindow);
+    if (taskbarCover) taskbarCover.setWindow(mainWindow);
     if (trackNotify) trackNotify.setWindow(mainWindow);
     if (taskbarLyrics && taskbarLyrics.setMainWindow) taskbarLyrics.setMainWindow(mainWindow);
     return;
@@ -1104,6 +1112,7 @@ async function initializeApp() {
     const { SmtcController } = require('./smtc');
     const { DiscordRpcController } = require('./discord_rpc');
     const { ThumbarController } = require('./thumbar');
+    const { TaskbarCoverController } = require('./taskbar_cover');
     const { TrackNotifyController } = require('./track_notify');
     const { TaskbarLyricsController } = require('./taskbar_lyrics');
     const { DesktopLyricsController } = require('./desktop_lyrics');
@@ -1148,6 +1157,9 @@ async function initializeApp() {
     thumbar = new ThumbarController(player, settings);
     thumbar.setBridge(bridge);
 
+    taskbarCover = new TaskbarCoverController(player, library, settings);
+    taskbarCover.setBridge(bridge);
+
     trackNotify = new TrackNotifyController(player, library, settings, bridge);
     trackNotify.setBridge(bridge);
 
@@ -1168,6 +1180,7 @@ async function initializeApp() {
     bridge.setMainWindow(mainWindow);
     smtc.setMainWindow(mainWindow);
     if (thumbar) thumbar.setWindow(mainWindow);
+    if (taskbarCover) taskbarCover.setWindow(mainWindow);
     if (trackNotify) trackNotify.setWindow(mainWindow);
     if (taskbarLyrics) taskbarLyrics.setMainWindow(mainWindow);
 
@@ -1315,6 +1328,9 @@ function shutdown() {
   } catch {  }
   try {
     if (thumbar) thumbar.dispose();
+  } catch {  }
+  try {
+    if (taskbarCover) taskbarCover.dispose();
   } catch {  }
   try {
     if (trackNotify) trackNotify.dispose();

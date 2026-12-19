@@ -262,6 +262,26 @@ function subsonicTrackId(serverId, subId) {
   return `s${parseInt(serverId, 10)}_${subId}`;
 }
 
+// 内嵌歌词可能是 TTML（Apple Music / AMLL 逐词格式），统一转成增强 LRC 再给播放器
+const _ttmlLyricsCache = new Map();
+function normalizeLyricsText(text) {
+  if (typeof text !== 'string' || text.indexOf('<') < 0) return text;
+  if (!/<tt(?:\s|>)/i.test(text)) return text;
+  const cached = _ttmlLyricsCache.get(text);
+  if (cached !== undefined) return cached;
+  let out = text;
+  try {
+    const conv = require('./lyrics').ttmlToEnhancedLrc(text);
+    if (conv && conv.lrc) out = conv.lrc;
+  } catch {
+  }
+  if (_ttmlLyricsCache.size >= 64) {
+    _ttmlLyricsCache.delete(_ttmlLyricsCache.keys().next().value);
+  }
+  _ttmlLyricsCache.set(text, out);
+  return out;
+}
+
 class MusicLibrary {
   constructor(settings) {
     this._settings = settings;
@@ -901,15 +921,15 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
           const id = tag.id.toLowerCase();
           if (id === 'uslt' || id === '©lyr' || id === 'lyrics' || id === 'unsyncedlyrics') {
             if (!tag.value) continue;
+            let raw = null;
             if (typeof tag.value === 'object' && tag.value !== null) {
               if (typeof tag.value.text === 'string' && tag.value.text) {
-                return tag.value.text;
-              }
-              if (typeof tag.value.descriptor === 'string' && tag.value.descriptor) {
-                return tag.value.descriptor;
+                raw = tag.value.text;
+              } else if (typeof tag.value.descriptor === 'string' && tag.value.descriptor) {
+                raw = tag.value.descriptor;
               }
             }
-            return String(tag.value);
+            return normalizeLyricsText(raw != null ? raw : String(tag.value));
           }
         }
       }
@@ -932,7 +952,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     try {
       const lrcPath = filePath.replace(/\.[^.]+$/, '.lrc');
       if (fs.existsSync(lrcPath)) {
-        return fs.readFileSync(lrcPath, 'utf-8');
+        return normalizeLyricsText(fs.readFileSync(lrcPath, 'utf-8'));
       }
       return this._extractEmbeddedLyrics(metadata);
     } catch {
@@ -942,7 +962,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
   async _extractLrcAsync(filePath, metadata = null) {
     const sidecar = await this._findSidecarLrcAsync(filePath);
-    if (sidecar !== null) return sidecar;
+    if (sidecar !== null) return normalizeLyricsText(sidecar);
     return this._extractEmbeddedLyrics(metadata);
   }
 
@@ -1484,7 +1504,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
          WHERE lyrics IS NOT NULL AND lyrics <> ''
            AND id IN (${slice.map(() => '?').join(',')})`
       ).all(...slice);
-      for (const r of rows) out.set(r.id, r.lyrics);
+      for (const r of rows) out.set(r.id, normalizeLyricsText(r.lyrics));
     }
     return out;
   }
@@ -2165,7 +2185,9 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   }
 
   getTrack(trackId) {
-    return this._db.prepare('SELECT * FROM tracks WHERE id=?').get(trackId) || null;
+    const row = this._db.prepare('SELECT * FROM tracks WHERE id=?').get(trackId) || null;
+    if (row && typeof row.lyrics === 'string') row.lyrics = normalizeLyricsText(row.lyrics);
+    return row;
   }
 
   async resolveDroppedFiles(paths) {
@@ -2522,6 +2544,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
       t.title_alias = alias.zh_title || '';
       t.title_alias_custom = alias.custom || '';
     }
+    if (typeof t.lyrics === 'string') t.lyrics = normalizeLyricsText(t.lyrics);
     return t;
   }
 

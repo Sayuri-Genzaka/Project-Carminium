@@ -349,12 +349,16 @@ let _lyricsCascadePlaying = false;
 
   // ── 音画同步 ────────────────────────────────────────────────────────
   // 频谱是在「信号进输出链路的那一刻」取的，而耳朵听到要晚
-  // `engine.getOutputLatencyMs()`（100ms 分块 + WASAPI 缓冲 + 设备延迟）。
+  // `engine.getOutputLatencyMs()`（100ms 分块 + 原生环形缓冲 + 设备延迟；
+  // 原生播放前要预滚 800ms，稳态缓冲水位也在 800ms 上下，所以总延迟在 900ms 量级）。
   // 视觉却几乎不缓冲 → 律动比声音早整整一个输出延迟，听起来就是"跳不在鼓点上"。
   // 对齐办法：把鼓点包络按时间存一小段，再推迟这个量读出来（引擎给歌词/进度用的是
   // 同一个延迟模型，视觉和歌词因此落在同一个"听到的时刻"上）。
-  var BEAT_COMP_MAX_MS = 400;   // 上限：蓝牙/异常设备别把视觉推得离谱
-  var BEAT_HIST_MS = 900;       // 历史窗口（要大于上限）
+  // 上限只用来挡异常设备：原来给 400ms 比真实输出延迟小一半，视觉会比声音早约 500ms，
+  // 在周期性的拍子上反而会被看成"慢半拍/慢一点"，必须跟引擎自身的 2000ms 上限对齐。
+  var BEAT_COMP_MAX_MS = 2000;  // 与引擎的延迟保护上限一致
+  var BEAT_HIST_MS = 2200;      // 历史窗口（要大于上限）
+  var BEAT_COMP_SNAP_MS = 150;  // 目标延迟跳变超过这个量就立即对齐（正常水位抖动是几十 ms）
   var _beatPulseRaw = 0;        // 未延迟的检测包络
   var _beatPulseHist = [];      // [{t, v}]，t = performance.now()
   var _beatCompMs = 0;          // 实际使用的补偿量（缓动逼近目标）
@@ -362,9 +366,14 @@ let _lyricsCascadePlaying = false;
 
   function _beatCompensationMs() {
     var engine = App.audioEngine;
-    if (!engine || !engine.getOutputLatencyMs) return 0;
+    if (!engine) return 0;
     var ms = 0;
-    try { ms = engine.getOutputLatencyMs() || 0; } catch (e) { return 0; }
+    try {
+      // 优先用原始缓冲水位的实时值：平滑值在卡顿/水位台阶后要很久才追上，
+      // 会表现为"画面卡一下然后律动一直慢半拍"
+      if (engine.getBeatOutputLatencyMs) ms = engine.getBeatOutputLatencyMs() || 0;
+      else if (engine.getOutputLatencyMs) ms = engine.getOutputLatencyMs() || 0;
+    } catch (e) { return 0; }
     if (!(ms > 0)) return 0;
     return Math.min(ms, BEAT_COMP_MAX_MS);
   }
@@ -422,7 +431,8 @@ let _lyricsCascadePlaying = false;
     var engine = App.audioEngine;
     if (!engine || !engine._ctx) return _beatLocalBasePos;
     var rate = (engine._currentSource && engine._currentSource.playbackRate)
-      ? engine._currentSource.playbackRate.value : 1.0;
+      ? engine._currentSource.playbackRate.value
+      : ((engine.userRate > 0) ? engine.userRate : 1.0);
     var elapsed = (engine._ctx.currentTime - _beatLocalBaseTime) * 1000 * rate;
     return _beatLocalBasePos + elapsed;
   }
@@ -624,10 +634,21 @@ let _lyricsCascadePlaying = false;
     //    取长 EMA（1.5s）得到锯齿中值，才是真正的平均排队时长。
     // ② 再按帧限速逼近；延迟真的变化（换设备 / 蓝牙稳定下来）时也平着移动，不瞬跳。
     var compReq = _beatCompensationMs();
-    if (_beatCompReq < 0) _beatCompReq = compReq;
-    else _beatCompReq += (compReq - _beatCompReq) * (1 - Math.exp(-dt / 1500));
+    if (_beatCompReq < 0) {
+      _beatCompReq = compReq;
+      // 首帧直接到位：从 0 按每帧 6ms 爬到 900ms 要 2.5 秒左右，
+      // 开场那几秒整段都错拍；平滑只负责之后设备延迟变化时别瞬跳。
+      _beatCompMs = compReq;
+    } else if (Math.abs(compReq - _beatCompReq) > BEAT_COMP_SNAP_MS) {
+      // 卡顿/欠载后缓冲水位台阶式变化：直接贴到新的真实延迟。
+      // 还按 6ms/帧慢慢挪的话画面会在这几秒里缓慢错相（像卡了一下又跟不上）。
+      _beatCompReq = compReq;
+      _beatCompMs = compReq;
+    } else {
+      _beatCompReq += (compReq - _beatCompReq) * (1 - Math.exp(-dt / 300));
+    }
     var compStep = _beatCompReq - _beatCompMs;
-    var compLim = 6 * Math.max(1, dt / 16.7);
+    var compLim = 24 * Math.max(1, dt / 16.7);
     if (compStep > compLim) compStep = compLim;
     else if (compStep < -compLim) compStep = -compLim;
     _beatCompMs += compStep;
@@ -823,7 +844,7 @@ let _lyricsCascadePlaying = false;
       var c = document.createElement('canvas');
       c.width = N; c.height = N;
       var ctx = c.getContext('2d');
-      if (!ctx) return null;
+      if (!ctx) return { colors: null, lum: 0.5 };
       ctx.drawImage(img, 0, 0, N, N);
       var d = ctx.getImageData(0, 0, N, N).data;
       var map = {}, key, i;
@@ -848,9 +869,10 @@ let _lyricsCascadePlaying = false;
         var hsv = _toHsv(rr, gg, bb);
         buckets.push({ r: rr, g: gg, b: bb, n: e2.n, h: hsv[0], s: hsv[1], v: hsv[2] });
       }
-      // 封面整体亮度：白底/蓝天封面在暗色主题下会整片透亮，压暗厚度要跟着它走
-      _coverLum = lumN ? Math.min(1, lumSum / lumN) : 0.5;
-      if (!buckets.length) return null;
+      // 封面整体亮度：白底/蓝天封面在暗色主题下会整片透亮，压暗厚度要跟着它走。
+      // 只随返回值带出去，不在取色时改全局，避免快速切歌时旧封面的取色把亮度盖回去。
+      var lum = lumN ? Math.min(1, lumSum / lumN) : 0.5;
+      if (!buckets.length) return { colors: null, lum: lum };
 
       // 面积加权的主色相（用 sin/cos 平均，避开 0/360 环绕）
       var hx = 0, hy = 0, wsum = 0;
@@ -897,11 +919,14 @@ let _lyricsCascadePlaying = false;
 
       // 这里只输出封面原始色，明度/饱和度按主题映射放到 _refreshBgColors：
       // 暗色要压暗、亮色要提亮，取色阶段做死了就没法跟着主题变。
-      return picked.slice(0, 5).map(function (c2) {
-        return 'rgb(' + Math.round(c2.r) + ',' + Math.round(c2.g) + ',' + Math.round(c2.b) + ')';
-      });
+      return {
+        colors: picked.slice(0, 5).map(function (c2) {
+          return 'rgb(' + Math.round(c2.r) + ',' + Math.round(c2.g) + ',' + Math.round(c2.b) + ')';
+        }),
+        lum: lum,
+      };
     } catch (e3) {
-      return null;
+      return { colors: null, lum: 0.5 };
     }
   }
 
@@ -1142,7 +1167,9 @@ let _lyricsCascadePlaying = false;
           var nw = img.naturalWidth || img.width;
           var nh = img.naturalHeight || img.height;
           var pal = _extractFluidColors(img);
-          if (!nw || !nh) { resolve({ base: url, surge: url, colors: pal }); return; }
+          var palColors = pal ? pal.colors : null;
+          var palLum = pal ? pal.lum : 0.5;
+          if (!nw || !nh) { resolve({ base: url, surge: url, colors: palColors, lum: palLum }); return; }
           var scale = Math.min(1, BG_BLUR_SOURCE_MAX / Math.max(nw, nh));
           var w = Math.max(1, Math.round(nw * scale));
           var h = Math.max(1, Math.round(nh * scale));
@@ -1150,7 +1177,7 @@ let _lyricsCascadePlaying = false;
           src.width = w;
           src.height = h;
           var sctx = src.getContext('2d');
-          if (!sctx) { resolve({ base: url, surge: url, colors: pal }); return; }
+          if (!sctx) { resolve({ base: url, surge: url, colors: palColors, lum: palLum }); return; }
           sctx.imageSmoothingEnabled = true;
           sctx.imageSmoothingQuality = 'low';
           sctx.drawImage(img, 0, 0, w, h);
@@ -1168,15 +1195,15 @@ let _lyricsCascadePlaying = false;
           var base = bake('blur(' + BG_BAKE_BLUR + 'px) saturate(1.6) brightness(1.05)');
           var surge = bake('blur(' + BG_BAKE_BLUR + 'px) saturate(2.5) brightness(1.28)');
           var result = (base && surge)
-            ? { base: base, surge: surge, colors: pal }
-            : { base: url, surge: url, colors: pal };
+            ? { base: base, surge: surge, colors: palColors, lum: palLum }
+            : { base: url, surge: url, colors: palColors, lum: palLum };
           if (_bgBlurSourceCache.size >= BG_BLUR_CACHE_LIMIT) {
             _bgBlurSourceCache.delete(_bgBlurSourceCache.keys().next().value);
           }
           _bgBlurSourceCache.set(url, result);
           resolve(result);
         } catch (e) {
-          resolve({ base: url, surge: url, colors: null });
+          resolve({ base: url, surge: url, colors: null, lum: 0.5 });
         }
       };
       img.onerror = function () { resolve(null); };
@@ -1218,6 +1245,7 @@ let _lyricsCascadePlaying = false;
       _buildBgBlurSource(url).then(function (bgUrls) {
         if (gen !== _bgGen) return;
         if (bgUrls) {
+          if (typeof bgUrls.lum === 'number') _coverLum = bgUrls.lum;
           if (bgUrls.colors) _applyFluidColors(bgUrls.colors);
           next.style.setProperty('--cover-image-base', 'url("' + bgUrls.base + '")');
           next.style.setProperty('--cover-image-surge', 'url("' + bgUrls.surge + '")');
@@ -1252,17 +1280,27 @@ let _lyricsCascadePlaying = false;
   }
 
   var _coverRate = 1.0;
+  var _pitchSemitones = 0;
   var _rateBadgeTimer = null;
+
+  function _formatPitchText(st) {
+    st = Math.round(parseFloat(st) || 0);
+    if (st === 0) return App.i18n.t('cm.pitchOriginal');
+    var unit = App.i18n.t('cm.pitchUnit');
+    return (st > 0 ? '+' : '') + st + ' ' + unit;
+  }
 
   function _showRateBadge(rate) {
     var badge = document.getElementById('np-cover-rate');
     if (!badge) return;
-    badge.textContent = String(Math.round(rate * 100) / 100) + '×';
+    var txt = String(Math.round(rate * 100) / 100) + '×';
+    if (_pitchSemitones !== 0) txt += ' · ' + _formatPitchText(_pitchSemitones);
+    badge.textContent = txt;
     badge.classList.add('show');
     if (_rateBadgeTimer) clearTimeout(_rateBadgeTimer);
     _rateBadgeTimer = setTimeout(function () {
       badge.classList.remove('show');
-    }, rate === 1.0 ? 800 : 1500);
+    }, (rate === 1.0 && _pitchSemitones === 0) ? 800 : 1500);
   }
 
   function _adjustCoverRate(delta) {
@@ -1271,27 +1309,51 @@ let _lyricsCascadePlaying = false;
       _showRateBadge(next);
       return;
     }
-    _coverRate = next;
-    var engine = App.audioEngine;
-    if (engine) engine.setUserRate(next);
-    App.backend.set_rate(next);
-    _showRateBadge(next);
+    _applyPlaybackRate(next);
   }
 
-  // 倍速的唯一写入口：封面滚轮/双击、更多菜单的倍速子菜单都走这里
+  // 播放倍速（tempo）的唯一写入口：封面滚轮/双击、更多菜单的倍速子菜单都走这里
   function _applyPlaybackRate(rate) {
     var next = Math.max(0.5, Math.min(2.0, Math.round((parseFloat(rate) || 1) * 100) / 100));
     var changed = Math.abs(next - _coverRate) >= 0.001;
     _coverRate = next;
     var engine = App.audioEngine;
-    if (engine) engine.setUserRate(next);
-    App.backend.set_rate(next);
+    if (engine) {
+      if (engine.setTempo) engine.setTempo(next);
+      else engine.setUserRate(next);
+    }
+    App.backend.set_tempo(next);
     if (changed) _showRateBadge(next);
     return next;
   }
 
+  // 音高（pitch）的唯一写入口：更多菜单的音高滑块、Ctrl+滚轮都走这里
+  function _applyPitchSemitones(st, opts) {
+    st = Math.round(parseFloat(st) || 0);
+    st = Math.max(-12, Math.min(12, st));
+    var changed = st !== _pitchSemitones;
+    _pitchSemitones = st;
+    var ratio = Math.pow(2, st / 12);
+    var engine = App.audioEngine;
+    if (engine && engine.setPitch) engine.setPitch(ratio);
+    App.backend.set_pitch(ratio);
+    if (changed || (opts && opts.show)) _showRateBadge(_coverRate);
+    return st;
+  }
+
+  function _adjustPitch(delta) {
+    var next = Math.max(-12, Math.min(12, _pitchSemitones + delta));
+    if (next === _pitchSemitones) {
+      _showRateBadge(_coverRate);
+      return;
+    }
+    _applyPitchSemitones(next);
+  }
+
   np.getPlaybackRate = function () { return _coverRate; };
   np.setPlaybackRate = function (rate) { return _applyPlaybackRate(rate); };
+  np.getPitchSemitones = function () { return _pitchSemitones; };
+  np.setPitchSemitones = function (st) { return _applyPitchSemitones(st, { show: true }); };
   // 全窗口律动循环算出的鼓点包络（0..1，已按输出延迟对齐），Logo 彩蛋直接消费
   np.getBeatPulse = function () { return _beatPulse; };
   // 鼓点检测包络（0..1，鼓点在渲染时刻的读数，未按输出延迟推迟）：
@@ -1305,6 +1367,10 @@ let _lyricsCascadePlaying = false;
 
     cover.addEventListener('wheel', function (e) {
       e.preventDefault();
+      if (e.ctrlKey) {
+        _adjustPitch(e.deltaY < 0 ? 1 : -1);
+        return;
+      }
       var step = e.shiftKey ? 0.01 : 0.05;
       _adjustCoverRate(e.deltaY < 0 ? step : -step);
     }, { passive: false });
@@ -1324,7 +1390,11 @@ let _lyricsCascadePlaying = false;
       while (accum <= -TOUCH_THRESHOLD) { _adjustCoverRate(-0.05); accum += TOUCH_THRESHOLD; }
     }, { passive: false });
 
-    cover.addEventListener('dblclick', function () {
+    cover.addEventListener('dblclick', function (e) {
+      if (e.ctrlKey) {
+        if (_pitchSemitones !== 0) _applyPitchSemitones(0);
+        return;
+      }
       if (_coverRate !== 1.0) _applyPlaybackRate(1.0);
     });
   }
@@ -1386,6 +1456,33 @@ let _lyricsCascadePlaying = false;
         els.btnMore.setAttribute('aria-expanded', 'false');
       });
     }
+
+    // 点击曲目信息里的艺人 / 专辑跳到对应页面（多艺人时取第一位，与曲目列表一致）
+    function _navigateArtist() {
+      var track = App.state && App.state.currentTrack;
+      if (!track || !App.navigate) return;
+      var artists = (track.artists && track.artists.length)
+        ? track.artists
+        : (track.artist ? [track.artist] : []);
+      if (artists.length) App.navigate('artists', { artist: artists[0] });
+    }
+    function _navigateAlbum() {
+      var track = App.state && App.state.currentTrack;
+      if (!track || !track.album || !App.navigate) return;
+      App.navigate('albums', { album: track.album, album_artist: track.album_artist || track.artist || '' });
+    }
+    function _bindInfoLink(el, fn) {
+      if (!el) return;
+      el.addEventListener('click', fn);
+      el.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          fn();
+        }
+      });
+    }
+    _bindInfoLink(els.artist, _navigateArtist);
+    _bindInfoLink(els.album, _navigateAlbum);
 
     els.pivotTabs.forEach(function (tab) {
       tab.addEventListener('click', function () {
@@ -1757,6 +1854,44 @@ let _lyricsCascadePlaying = false;
     return _flyPendingTrack ? _flyPendingTrack.id : null;
   };
 
+  function _loadMainCover(track) {
+    els.coverImg.onload = function() {
+      if (np._lastTrackId !== track.id) return;
+      if (App.state.monetSource !== 'system_wallpaper') {
+        const rgb = App.utils.extractDominantColor(els.coverImg);
+        App.utils.applyDynamicTheme(rgb);
+        App.state.currentDominantRgb = rgb;
+      }
+      els.cover.style.background = '';
+    };
+    els.coverImg.onerror = function() {
+      if (np._lastTrackId !== track.id) return;
+      els.coverImg.style.display = 'none';
+      els.coverIcon.style.display = '';
+      els.cover.style.background = App.utils.hashColor(track.album || track.title);
+      els.coverIcon.style.color = 'rgba(255,255,255,0.9)';
+      App.utils.applyDynamicTheme(null);
+      App.state.currentDominantRgb = null;
+      _setBgCover(null, App.utils.hashColor(track.album || track.title));
+    };
+    App.utils.loadCover(els.coverImg, track.id, 800);
+  }
+
+  // 回前台对齐用：曲目没变但封面还没真正落到元素上（例如后台期间加载被打断）时补载一次。
+  np.ensureCover = function (track) {
+    if (!track || !track.has_cover) return;
+    var id = String(track.id);
+    if (els.coverImg.dataset.coverTrackId === id &&
+        els.coverImg.dataset.coverApplied === '1' &&
+        els.coverImg.getAttribute('src')) {
+      return;
+    }
+    _loadMainCover(track);
+    els.coverImg.style.display = '';
+    els.coverIcon.style.display = 'none';
+    _setBgCover(window.coverUrl ? window.coverUrl(track.id, 384) : null, null);
+  };
+
   function _applyTrack(track) {
     // 直接落内容就作废还在路上的飞入动画，否则它的收尾会用旧曲目盖回来。
     _flyGen++;
@@ -1772,6 +1907,8 @@ let _lyricsCascadePlaying = false;
       _setTitle(els.title, App.i18n.t('common.notPlaying'));
       els.artist.textContent = '—';
       els.album.textContent = '';
+      els.artist.tabIndex = -1;
+      els.album.tabIndex = -1;
       els.coverImg.style.display = 'none';
       els.coverIcon.style.display = '';
       els.cover.style.background = 'var(--md-surface-container)';
@@ -1822,28 +1959,14 @@ let _lyricsCascadePlaying = false;
     _setTitle(els.title, _titleText(track));
     els.artist.textContent = track.artist || App.i18n.t('common.unknownArtist');
     els.album.textContent = track.album || '';
+    els.artist.tabIndex = ((track.artists && track.artists.length) || track.artist) ? 0 : -1;
+    els.album.tabIndex = track.album ? 0 : -1;
     
     if (track.has_cover) {
-      if (!isSameTrack || els.coverImg.style.display === 'none') {
-        els.coverImg.onload = function() {
-          if (App.state.monetSource !== 'system_wallpaper') {
-            const rgb = App.utils.extractDominantColor(els.coverImg);
-            App.utils.applyDynamicTheme(rgb);
-            App.state.currentDominantRgb = rgb;
-          } else {
-          }
-          els.cover.style.background = '';
-        };
-        els.coverImg.onerror = function() {
-          els.coverImg.style.display = 'none';
-          els.coverIcon.style.display = '';
-          els.cover.style.background = App.utils.hashColor(track.album || track.title);
-          els.coverIcon.style.color = 'rgba(255,255,255,0.9)';
-          App.utils.applyDynamicTheme(null);
-          App.state.currentDominantRgb = null;
-          _setBgCover(null, App.utils.hashColor(track.album || track.title));
-        };
-        App.utils.loadCover(els.coverImg, track.id, 800);
+      var coverStale = els.coverImg.dataset.coverTrackId !== String(track.id) ||
+        (els.coverImg.dataset.coverApplied !== '1' && els.coverImg.dataset.loading !== '1');
+      if (!isSameTrack || coverStale || els.coverImg.style.display === 'none') {
+        _loadMainCover(track);
       }
       els.coverImg.style.display = '';
       els.coverIcon.style.display = 'none';
@@ -1871,6 +1994,7 @@ let _lyricsCascadePlaying = false;
       if (track.has_cover) {
         if (!isSameTrack || els.miniCoverImg.style.display === 'none') {
           els.miniCoverImg.onerror = function() {
+            if (np._lastTrackId !== track.id) return;
             els.miniCoverImg.style.display = 'none';
             els.miniCoverIcon.style.display = '';
           };
@@ -1898,6 +2022,7 @@ let _lyricsCascadePlaying = false;
         if (track.has_cover) {
           if (!isSameTrack || els.miniInfoCoverImg.style.display === 'none') {
             els.miniInfoCoverImg.onerror = function() {
+              if (np._lastTrackId !== track.id) return;
               els.miniInfoCoverImg.style.display = 'none';
               els.miniInfoCoverIcon.style.display = '';
             };
@@ -1982,6 +2107,15 @@ let _lyricsCascadePlaying = false;
     return _lyricScrollEls;
   }
 
+  // 歌词占位态：整体包在 Material Shape 容器里
+  function _lyricsPlaceholderHTML(icon, text, hint, searching) {
+    return '<div class="np-lyrics-placeholder md-shape-cookie12' + (searching ? ' lyrics-searching' : '') + '">' +
+      '<span class="material-symbols-rounded">' + icon + '</span>' +
+      '<p>' + text + '</p>' +
+      (hint ? '<p class="np-lyrics-placeholder-hint">' + hint + '</p>' : '') +
+    '</div>';
+  }
+
   function _renderLyrics(track) {
     lyricsData = [];
     lastLyricsIdx = -1;
@@ -2013,18 +2147,14 @@ let _lyricsCascadePlaying = false;
 
     if (!track || !track.lyrics) {
       if (track && !track.lyrics) {
-        els.lyrics.innerHTML =
-          '<div class="np-lyrics-placeholder lyrics-searching">' +
-            '<span class="material-symbols-rounded">progress_activity</span>' +
-            '<p>' + App.i18n.t('np.searchingLyrics') + '</p>' +
-          '</div>';
+        els.lyrics.innerHTML = _lyricsPlaceholderHTML(
+          'progress_activity', App.i18n.t('np.searchingLyrics'), '', true
+        );
         _autoSearchLyrics(track);
       } else {
-        els.lyrics.innerHTML =
-          '<div class="np-lyrics-placeholder">' +
-            '<span class="material-symbols-rounded">lyrics</span>' +
-            '<p>' + App.i18n.t('np.noLyrics') + '</p>' +
-          '</div>';
+        els.lyrics.innerHTML = _lyricsPlaceholderHTML(
+          'lyrics', App.i18n.t('np.noLyrics')
+        );
       }
       _updateLyricsToggleVisibility();
       _updateLyricsSourceBadge();
@@ -2051,11 +2181,9 @@ let _lyricsCascadePlaying = false;
     if (App.utils.isLRC(track.lyrics)) {
       lyricsData = App.utils.parseLRC(processedLyrics);
       if (lyricsData.length === 0) {
-        els.lyrics.innerHTML =
-          '<div class="np-lyrics-placeholder">' +
-            '<span class="material-symbols-rounded">lyrics</span>' +
-            '<p>' + App.i18n.t('np.noLyrics') + '</p>' +
-          '</div>';
+        els.lyrics.innerHTML = _lyricsPlaceholderHTML(
+          'lyrics', App.i18n.t('np.noLyrics')
+        );
         _updateLyricsSourceBadge(true);
         return;
       }
@@ -2070,11 +2198,9 @@ let _lyricsCascadePlaying = false;
         }
       }
       if (displayLines.length === 0) {
-        els.lyrics.innerHTML =
-          '<div class="np-lyrics-placeholder">' +
-            '<span class="material-symbols-rounded">lyrics</span>' +
-            '<p>' + App.i18n.t('np.noLyrics') + '</p>' +
-          '</div>';
+        els.lyrics.innerHTML = _lyricsPlaceholderHTML(
+          'lyrics', App.i18n.t('np.noLyrics')
+        );
         _updateLyricsSourceBadge(true);
         return;
       }
@@ -2196,11 +2322,9 @@ let _lyricsCascadePlaying = false;
     } else {
       var staticLines = App.utils.parseStaticLyrics(processedLyrics);
       if (staticLines.length === 0) {
-        els.lyrics.innerHTML =
-          '<div class="np-lyrics-placeholder">' +
-            '<span class="material-symbols-rounded">lyrics</span>' +
-            '<p>' + App.i18n.t('np.noLyrics') + '</p>' +
-          '</div>';
+        els.lyrics.innerHTML = _lyricsPlaceholderHTML(
+          'lyrics', App.i18n.t('np.noLyrics')
+        );
         _updateLyricsSourceBadge(true);
         return;
       }
@@ -4504,9 +4628,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
   // ── Logo 彩蛋 ────────────────────────────────────────────────────────
   // 点击标题栏 Logo：进入全窗口视图，隐藏页面内所有控件，背景换成专辑封面加一点模糊，
-  // 中央是真实品牌 SVG。外圈频谱和按拍回缩照搬 osu! 的开源实现（ppy/osu，MIT）：
-  // OsuLogo.cs、LogoVisualisation.cs。鼓点包络直接读全窗口律动循环算好的
-  // _beatPulse（已按输出延迟对齐），所以"看到的跳"和"听到的鼓点"在同一时刻。
+  // 中央是真实品牌 SVG。外圈频谱和按拍回缩都照搬 osu! 的开源实现（ppy/osu，MIT）：
+  // LogoVisualisation.cs、OsuLogo.cs 的 OnNewBeat（2% 回缩 + 2 拍 OutQuint 弹回）。
+  // 鼓点包络直接读全窗口律动循环算好的 _beatPulse（已按输出延迟对齐），
+  // 所以"看到的跳"和"听到的鼓点"在同一时刻。
   // 鼠标停在圆饼上时每拍打一声心跳（osu 的 osu-logo-heartbeat）。
   // 点画面任意处或 Esc 退出。
   var EGG_ENTER_MS = 520;                        // 从标题栏 Logo 长到中央圆盘的时长
@@ -4520,6 +4645,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var EGG_VIS_INDEX_CHANGE = 5;                  // osu: index_change
   var EGG_VIS_DECAY = 0.0024;                    // osu: decay_per_millisecond
   var EGG_VIS_DEAD_ZONE = 1 / 600;               // osu: amplitude_dead_zone
+  // 频谱采样快照的历史窗口：analyser 取的是"信号进输出链路时"的频谱，
+  // 比耳朵听到的早一个输出延迟，所以要存一段历史按延迟回读，外圈频谱才和声音/圆饼同拍
+  var EGG_VIS_HIST_MS = 2400;
+  var EGG_VIS_HIST_SLOTS = Math.ceil(EGG_VIS_HIST_MS / EGG_VIS_UPDATE_MS) + 2;
   // osu 读的是 BASS FFT512 的线性幅度（满幅正弦 ≈ 1.0）；WebAudio 的 AnalyserNode
   // 把满幅正弦读成 −13.56 dB（0.21），乘回 4.76 才是同一把尺子
   var EGG_AMP_GAIN = 4.76;
@@ -4530,6 +4659,17 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var EGG_TICK_REARM = 0.15;                      // 落回这个高度以下才允许打下一拍
   var EGG_TICK_GAP_MS = 220;                      // 两拍之间的最小间隔，防一记鼓打两次
   var EGG_METRO_LOOKAHEAD_MS = 180;               // 提前这么多排一声，排下就交给音频时钟（不受帧率影响）
+  // 圆饼按拍回缩照搬 osu! OsuLogo.OnNewBeat（ppy/osu，MIT）：
+  // logoBeatContainer 在 early_activation(60ms) 内按 Easing.Out 缩到 1 - 0.02 * amplitudeAdjust，
+  // 再用 beatLength * 2 按 Easing.OutQuint 回到 1，amplitudeAdjust = min(1, 0.4 + 幅度)；
+  // 涟漪在 beatLength 内按 Easing.OutQuint 外扩 4% * amplitudeAdjust，透明度从 0.15 * amplitudeAdjust 淡出。
+  // 触发点仍取已按输出延迟对齐的鼓点包络，起拍帧就直接落拍，不额外叠慢平滑。
+  var EGG_BEAT_EARLY_MS = 60;                     // osu: early_activation
+  var EGG_BEAT_SHRINK = 0.02;                     // osu: 1 - 0.02 * amplitudeAdjust
+  var EGG_RIPPLE_GROW = 0.04;                     // osu: 1 + 0.04 * amplitudeAdjust
+  var EGG_RIPPLE_ALPHA = 0.15;                    // osu: FadeTo(0.15 * amplitudeAdjust)
+  var EGG_BEAT_TRIGGER = 0.12;                    // 包络抬过这个高度才算一记鼓点
+  var EGG_BEAT_RISE = 0.012;                      // 一帧内至少抬头这么多才算起拍
 
   var _eggActive = false;
   var _eggForcedFullscreen = false;
@@ -4550,7 +4690,15 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var _eggVisOffset = 0;        // 采样旋转偏移（osu indexOffset）
   var _eggVisAcc = 0;
   var _eggSpec = null;          // 线性频点读数（dB），按 analyser 的频点数分配
-  var _eggBeat = 0;
+  var _eggVisHist = null;       // 已采好的频谱快照环形缓冲，每格 Float32Array(EGG_VIS_BARS)
+  var _eggVisHistT = null;      // 每格快照的时间戳（performance.now），-1 = 空
+  var _eggVisHistAt = 0;        // 下一次写入的槽位
+  var _eggBeat = 0;              // 0..1 本拍回缩进度（1 = 压到最沉）
+  var _eggBeatAmp = 0;           // 本拍的 amplitudeAdjust（0.4~1）
+  var _eggBeatStart = -1e9;      // 本拍起拍时刻（performance.now）
+  var _eggBeatLen = 500;         // 没有 BPM 档案时用相邻鼓点间隔估的拍长（ms）
+  var _eggBeatRising = false;    // 上一帧包络是否在抬头（只在抬头首帧起拍）
+  var _eggPrevPulse = 0;         // 上一帧读到的鼓点包络（用来找抬头的那一帧）
   var _eggHover = false;         // 鼠标是否停在圆饼上（悬停时打心跳声）
   var _eggTickArmed = true;      // 没有 BPM 时退回鼓点检测：包络落回低位后重新上膛
   var _eggLastTickAt = 0;        // 上一声心跳的时刻（鼓点回退用）
@@ -4622,9 +4770,21 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
     if (!_eggVis) _eggVis = new Float32Array(EGG_VIS_BARS);
     else _eggVis.fill(0);
+    if (!_eggVisHist) {
+      _eggVisHist = [];
+      for (var vh = 0; vh < EGG_VIS_HIST_SLOTS; vh++) _eggVisHist.push(new Float32Array(EGG_VIS_BARS));
+      _eggVisHistT = new Array(EGG_VIS_HIST_SLOTS);
+    }
+    for (var vj = 0; vj < EGG_VIS_HIST_SLOTS; vj++) _eggVisHistT[vj] = -1;
+    _eggVisHistAt = 0;
     _eggVisOffset = 0;
     _eggVisAcc = 0;
     _eggBeat = 0;
+    _eggBeatAmp = 0;
+    _eggBeatStart = -1e9;
+    _eggBeatLen = 500;
+    _eggBeatRising = false;
+    _eggPrevPulse = 0;
     _eggHover = false;
     _eggMetroReset();
     _eggDiaAcc = 0;
@@ -5001,7 +5161,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
   // 照搬 osu LogoVisualisation：每 50ms 把频谱按 indexOffset 旋转着取最大值，
   // 每帧按 decay_per_millisecond 衰减。旋转让整圈频谱缓慢转起来，而不是定死。
-  function _eggUpdateVisualisation(playing, dt) {
+  // analyser 读到的是信号刚进输出链路时的频谱，比耳朵听到的早一个输出延迟，
+  // 所以采样先存进历史环形缓冲，再推迟 _beatCompMs 回读——外圈频谱、圆饼回缩
+  // 和听到的鼓点才会落在同一时刻。
+  function _eggUpdateVisualisation(playing, dt, now) {
     var engine = App.audioEngine;
     var analyser = engine && engine._analyser;
     var usable = !!(playing && analyser && _eggVis);
@@ -5010,18 +5173,37 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     if (_eggVisAcc > EGG_VIS_UPDATE_MS * 4) _eggVisAcc = EGG_VIS_UPDATE_MS * 4;
     while (_eggVisAcc >= EGG_VIS_UPDATE_MS) {
       _eggVisAcc -= EGG_VIS_UPDATE_MS;
-      if (usable) {
+      if (usable && _eggVisHist && _eggVisHistT) {
         // osu 直接读 FFT512 的前 200 个线性频点（BASS），这里同样是 256 个线性频点；
         // 读 dB 而不是 byte：byte 在 −30 dB 就顶死，线性幅度全被压成 1.0
         var bins = analyser.frequencyBinCount;
         if (!_eggSpec || _eggSpec.length !== bins) _eggSpec = new Float32Array(bins);
         analyser.getFloatFrequencyData(_eggSpec);
+        var writeSlot = _eggVisHist[_eggVisHistAt];
         for (var i = 0; i < EGG_VIS_BARS; i++) {
           var db = _eggSpec[(i + _eggVisOffset) % EGG_VIS_BARS];
-          var target = db > -160 ? Math.pow(10, db / 20) * EGG_AMP_GAIN : 0;
-          // osu 只负责抬升，下降交给每帧衰减
-          if (target > _eggVis[i]) _eggVis[i] = target;
+          writeSlot[i] = db > -160 ? Math.pow(10, db / 20) * EGG_AMP_GAIN : 0;
         }
+        _eggVisHistT[_eggVisHistAt] = now;
+        _eggVisHistAt = (_eggVisHistAt + 1) % EGG_VIS_HIST_SLOTS;
+
+        // 找出"现在正听到的那一刻"对应的快照（<= now - 延迟 里最新的一个）
+        var targetT = now - Math.max(0, _beatCompMs);
+        var best = -1, bestT = -1;
+        for (var k = 0; k < EGG_VIS_HIST_SLOTS; k++) {
+          var st = _eggVisHistT[k];
+          if (st >= 0 && st <= targetT && st > bestT) { best = k; bestT = st; }
+        }
+        if (best >= 0) {
+          var snap = _eggVisHist[best];
+          for (var b = 0; b < EGG_VIS_BARS; b++) {
+            // osu 只负责抬升，下降交给每帧衰减
+            if (snap[b] > _eggVis[b]) _eggVis[b] = snap[b];
+          }
+        }
+      } else if (_eggVisHistT) {
+        // 暂停/断档：作废旧快照，恢复后不要回放暂停前那一段频谱
+        for (var z = 0; z < EGG_VIS_HIST_SLOTS; z++) _eggVisHistT[z] = -1;
       }
       _eggVisOffset = (_eggVisOffset + EGG_VIS_INDEX_CHANGE) % EGG_VIS_BARS;
     }
@@ -5067,10 +5249,48 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     var st = App.state.playbackState;
     var playing = st === 'playing' || st === 'loading';
 
-    // 鼓点包络直接用全窗口律动循环的读数（已按输出延迟对齐）
-    var pulse = 0;
-    if (playing && np.getBeatPulse) pulse = np.getBeatPulse() || 0;
-    _eggBeat += (pulse - _eggBeat) * (1 - Math.exp(-dt / (pulse > _eggBeat ? 18 : 170)));
+    // 鼓点包络直接用全窗口律动循环的读数（已按输出延迟对齐）。
+    // 包络开始抬头的那一帧就是"听到的鼓点"：记下起拍时刻与幅度，交给下面按 osu 的节奏演完。
+    var pulse = playing && np.getBeatPulse ? (np.getBeatPulse() || 0) : 0;
+    var rising = pulse > EGG_BEAT_TRIGGER && pulse > _eggPrevPulse + EGG_BEAT_RISE;
+    if (rising) {
+      var ampNow = Math.min(1, 0.4 + pulse);
+      if (!_eggBeatRising) {
+        if (_eggBeatStart > 0) {
+          var gap = now - _eggBeatStart;
+          if (gap > 220 && gap < 1400) _eggBeatLen += (gap - _eggBeatLen) * 0.25;
+        }
+        // osu 的 OnNewBeat 会提前 early_activation 触发，让 60ms 的 Easing.Out 正好在
+        // 拍点上缩到位；这里靠已对齐到"听到时刻"的包络起拍，检测到就已经到拍点了，
+        // 所以直接把动画时钟拨到收尾处，从最大回缩开始弹回，不再往后叠 60ms。
+        _eggBeatStart = now - EGG_BEAT_EARLY_MS;
+        _eggBeatAmp = ampNow;
+      } else if (ampNow > _eggBeatAmp) {
+        _eggBeatAmp = ampNow;
+      }
+    }
+    _eggBeatRising = rising;
+    _eggPrevPulse = pulse;
+
+    // osu OsuLogo.OnNewBeat：logoBeatContainer 在 early_activation 内按 Easing.Out
+    // 缩到 1 - 0.02 * amplitudeAdjust，再用 beatLength * 2 按 Easing.OutQuint 回到 1。
+    // osu.Framework 的 Easing.Out 是 OutQuad：1 - (1 - t)^2。
+    var tempoNow = App.getCurrentTempo ? App.getCurrentTempo() : null;
+    var curTrack = App.state && App.state.currentTrack;
+    var beatLen = (tempoNow && tempoNow.bpm > 0 && (!curTrack || !tempoNow.trackId || tempoNow.trackId === curTrack.id))
+      ? 60000 / tempoNow.bpm : _eggBeatLen;
+    var age = now - _eggBeatStart;
+    var shrinkProg = 0;
+    if (age >= 0 && _eggBeatAmp > 0) {
+      if (age < EGG_BEAT_EARLY_MS) {
+        var tIn = age / EGG_BEAT_EARLY_MS;
+        shrinkProg = 1 - (1 - tIn) * (1 - tIn);
+      } else {
+        var tOut = Math.min(1, (age - EGG_BEAT_EARLY_MS) / (beatLen * 2));
+        shrinkProg = Math.pow(1 - tOut, 5);
+      }
+    }
+    _eggBeat = shrinkProg;
 
     // 悬停圆饼时的节拍器：按 AutoMix 的 BPM / 拍点网格打；没有档案才退回鼓点检测
     if (_eggHover && playing) {
@@ -5081,12 +5301,13 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     }
 
     _eggSyncCover();
-    _eggUpdateVisualisation(playing, dt);
+    _eggUpdateVisualisation(playing, dt, now);
 
-    // osu OsuLogo：beat 容器 ×0.98、振幅容器最多 ×0.976，叠加约 4.4% 的按拍回缩
-    var scale = 1 - _eggBeat * 0.044;
+    // osu 的按拍回缩：满拍最多 2% * amplitudeAdjust
+    var scale = 1 - EGG_BEAT_SHRINK * _eggBeatAmp * shrinkProg;
 
     var discSize = _eggDiscSize(w, h);
+    var discParentScale = scale;
     if (_eggDiscEl) {
       // 入场：从标题栏 Logo 的位置和尺寸长到正中央，与按拍回缩叠加
       if (_eggSrcRect && !_eggSrcOffset) {
@@ -5097,15 +5318,22 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       }
       var fromScale = _eggSrcRect ? Math.max(0.03, _eggSrcRect.width / discSize) : 0.35;
       var s = fromScale + (scale - fromScale) * ease;
+      discParentScale = s;
       var dx = _eggSrcOffset ? _eggSrcOffset.x * (1 - ease) : 0;
       var dy = _eggSrcOffset ? _eggSrcOffset.y * (1 - ease) : 0;
       _eggDiscEl.style.transform = 'translate3d(' + dx.toFixed(2) + 'px,'
         + dy.toFixed(2) + 'px,0) scale(' + s.toFixed(4) + ')';
     }
-    // 涟漪是 logo 的子元素，入场/按拍回缩由父级带；这里只叠它自己的放大与淡出
+    // osu 的 ripple：beatLength 内按 Easing.OutQuint 外扩 4% * amplitudeAdjust，
+    // 透明度从 0.15 * amplitudeAdjust 淡出。它挂在 logo 里面会跟着父级一起缩，
+    // 所以自己乘 1 / scale 抵消父级，才是 osu 里独立外扩的那圈白环。
     if (_eggRippleEl) {
-      _eggRippleEl.style.transform = 'scale(' + (1 + _eggBeat * 0.04).toFixed(4) + ')';
-      _eggRippleEl.style.opacity = (0.15 * _eggBeat * ease).toFixed(3);
+      var tRip = (age >= 0 && _eggBeatAmp > 0) ? Math.min(1, age / beatLen) : 1;
+      var easeRip = 1 - Math.pow(1 - tRip, 5);
+      var ripScale = 1 + EGG_RIPPLE_GROW * _eggBeatAmp * easeRip;
+      var ownScale = discParentScale > 0 ? ripScale / discParentScale : ripScale;
+      _eggRippleEl.style.transform = 'scale(' + ownScale.toFixed(4) + ')';
+      _eggRippleEl.style.opacity = (EGG_RIPPLE_ALPHA * _eggBeatAmp * (1 - easeRip) * ease).toFixed(3);
     }
     // 盘内菱形线纹上浮：慢速漂，鼓点越密浮得越快；循环周期是视窗高 1073
     if (_eggDiaMove) {
@@ -5781,11 +6009,9 @@ function _updateLyricsSourceBadge() {
     if (!track) return;
 
     if (els.lyrics) {
-      els.lyrics.innerHTML =
-        '<div class="np-lyrics-placeholder lyrics-searching">' +
-          '<span class="material-symbols-rounded">progress_activity</span>' +
-          '<p>' + App.i18n.t('np.searchingLyrics') + '</p>' +
-        '</div>';
+      els.lyrics.innerHTML = _lyricsPlaceholderHTML(
+        'progress_activity', App.i18n.t('np.searchingLyrics'), '', true
+      );
     }
 
     _autoSearchGen++;
@@ -5806,11 +6032,9 @@ function _updateLyricsSourceBadge() {
     if (!track) return;
 
     if (els.lyrics) {
-      els.lyrics.innerHTML =
-        '<div class="np-lyrics-placeholder lyrics-searching">' +
-          '<span class="material-symbols-rounded">progress_activity</span>' +
-          '<p>' + App.i18n.t('np.loadingEmbeddedLyrics') + '</p>' +
-        '</div>';
+      els.lyrics.innerHTML = _lyricsPlaceholderHTML(
+        'progress_activity', App.i18n.t('np.loadingEmbeddedLyrics'), '', true
+      );
     }
 
     App.utils.call('get_embedded_lyrics', track.id).then(function (res) {
@@ -5821,11 +6045,9 @@ function _updateLyricsSourceBadge() {
         App.utils.call('apply_lyrics_temporary', track.id, res);
       } else {
         if (els.lyrics) {
-          els.lyrics.innerHTML =
-            '<div class="np-lyrics-placeholder">' +
-              '<span class="material-symbols-rounded">lyrics</span>' +
-              '<p>' + App.i18n.t('np.noEmbeddedLyrics') + '</p>' +
-            '</div>';
+          els.lyrics.innerHTML = _lyricsPlaceholderHTML(
+            'lyrics', App.i18n.t('np.noEmbeddedLyrics')
+          );
         }
         _updateLyricsSourceBadge(true);
       }
@@ -6197,12 +6419,11 @@ function _updateLyricsSourceBadge() {
 
   function _showAutoSearchFailed() {
     if (!els.lyrics) return;
-    els.lyrics.innerHTML =
-      '<div class="np-lyrics-placeholder">' +
-        '<span class="material-symbols-rounded">lyrics</span>' +
-        '<p>' + App.i18n.t('np.noLyrics') + '</p>' +
-        '<p class="np-lyrics-placeholder-hint">' + App.i18n.t('np.lyricsSearchHint') + '</p>' +
-      '</div>';
+    els.lyrics.innerHTML = _lyricsPlaceholderHTML(
+      'lyrics',
+      App.i18n.t('np.noLyrics'),
+      App.i18n.t('np.lyricsSearchHint')
+    );
     _updateLyricsSourceBadge(true);
   }
 

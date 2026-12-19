@@ -199,7 +199,7 @@ function runNew() {
   if (!fs.existsSync(exe)) {
     throw new Error('missing ' + exe + ' — run: cd native && zig build vbe-bench -Doptimize=ReleaseFast');
   }
-  const out = spawnSync(exe, ['44100', '2', '0.52', '1'], { encoding: 'utf8' });
+  const out = spawnSync(exe, ['44100', '0.50'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
   const text = (out.stdout || '') + (out.stderr || '');
   const results = {};
   for (const line of text.split(/\r?\n/)) {
@@ -221,10 +221,12 @@ function main() {
   const newR = runNew();
 
   const audioSec = CASES.length * SECONDS;
+  const newAudioSec = 16 * 4 * 5; // vbe_bench bench: 16 cases × 4 s × 5 rounds
   console.log('');
-  console.log('虚拟低音 A/B — 44.1kHz / 立体声 / 4s 每例 / 湿声量 0.52');
-  console.log('旧：web/worklets/vbe-processor.js（已迁移到 scripts/bench/vbe_legacy_processor.js）');
-  console.log('新：native/vbe.zig（原生设备回调内处理）');
+  console.log('虚拟低音 A/B — 44.1kHz / 立体声 / 4s 每例 / 旧实现 harmGain 0.52 / 新实现 amount 0.50');
+  console.log('旧：scripts/bench/vbe_legacy_processor.js（上一版 worklet 链路）');
+  console.log('新：native/vbe.zig（保留干声 + Apple 风格 ALC + Chebyshev 2–8 次谐波 + 100–400Hz 带通 + 0.1ms 前视限幅）');
+  console.log('完整频谱对比见：node scripts/bench/vbe_report.js → docs/virtual-bass-report.html');
   console.log('');
   console.log(['case', 'inRms', 'outRms old→new', 'peak old→new', 'crest old→new', 'THD old→new', 'alias dB old→new', 'IMD dB old→new', 'stereoΔ old→new'].join('\t'));
   for (const kind of CASES) {
@@ -244,11 +246,11 @@ function main() {
   }
 
   console.log('');
-  console.log('CPU（处理 ' + audioSec + 's 音频，单线程，含换取/解码以外的全部本机工作）');
+  console.log('CPU（单线程，含进程启动开销；旧实现处理 ' + audioSec + 's，新实现处理 ' + newAudioSec + 's 音频）');
   console.log('  旧 worklet 处理耗时 : ' + oldR.processMs.toFixed(1) + ' ms  (' + (audioSec * 1000 / oldR.processMs).toFixed(1) + '× 实时)');
-  console.log('  新原生处理耗时     : ' + newR.processMs.toFixed(1) + ' ms  (' + (audioSec * 1000 / newR.processMs).toFixed(1) + '× 实时)');
+  console.log('  新原生处理耗时     : ' + newR.processMs.toFixed(1) + ' ms  (' + (newAudioSec * 1000 / newR.processMs).toFixed(1) + '× 实时)');
   console.log('');
-  console.log('延迟：新实现线性相位半带 FIR，2x = 3.5 采样（0.079ms），4x = 1.75 采样（0.040ms）');
+  console.log('延迟：输出前视限幅 0.1ms（44.1kHz 下 4 采样；旁路 0 采样）');
   console.log('旁路：enabled=false 逐样本 bit-exact；enabled=true 且 amount=0 亦 bit-exact');
 }
 

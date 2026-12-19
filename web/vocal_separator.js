@@ -1,242 +1,418 @@
 (function () {
   'use strict';
 
-  // 端侧人声分离（UVR MDX-Net）。
+  // 端侧人声分离调度（渲染侧）。
   //
-  // 只在资源足够时启用：有 WebGPU，或 CPU ≥ 8 核且内存 ≥ 8G；否则 probe() 返回 ok=false，
-  // 上层回退到中置提取（实时、零依赖）。
+  // 所有重活都在 workers/vocal_worker.js 里：模型加载、STFT/ONNX 推理、重叠相加。
+  // 这里只做三件事：
+  //   1. 按 worker 的请求把原始 PCM 切片喂过去（已解码的整轨 AudioBuffer，或主进程单独
+  //      起的一路 ffmpeg 流式解码）；
+  //   2. 把 worker 逐块产出的伴奏/人声 PCM 回调给 AudioEngine，边算边播；
+  //   3. 管理模型文件缓存（主进程落盘，只下载一次）与取消/释放。
   //
-  // ORT 与分离库都放在 vendor/ 下本地加载（不走 npm/网络取 JS），但 ORT 的 wasm 运行时与
-  // 模型权重仍然是首次联网下载（模型约 30MB，缓存在 CacheStorage 里）。离线、加载失败、
-  // 显存/内存不足时一律 reject，让上层退回中置提取，不影响正常播放。
-  //
-  // 模型推理没有取消/释放接口，所以「跨曲目」串行执行；切歌时旧任务的结果直接丢弃（按序号判断），
-  // 免得连着切十首还要排队跑十次。
-  //
-  // 单曲内部按 chunk 批处理（见 BATCH_WEBGPU）：MDX 把音轨切成 ~5.9s 的块逐块推理，
-  // batch=1 时 GPU 基本是 launch-bound（每块几十个 kernel 启动，算力远没吃满），
-  // 把 2 块并成一次推理通常能拿到 1.6-1.9×，代价是显存/内存里的张量翻一倍。
+  // 所有失败都不抛到播放链路：回调 onError，由上层退回中置提取。
+  // 模型加载/推理运行时在开启期间常驻，避免每首歌都重新编译 WebGPU 会话。
 
-  var ORT_SRC = 'vendor/ort.all.min.js';
-  var LIB_SRC = 'vendor/web-audio-separation.js';
-  var MODEL_NAME = 'UVR_MDXNET_KARA_2';
-
-  // 一次推理塞几个 chunk。
-  // - WebGPU：2 是甜点，3 以上显存涨得快、iGPU 容易 OOM；
-  // - wasm 回退：batch 只多占内存不加算力（单线程 wasm 本来就是算力上限），保持 1。
-  // 可用 window.__vocalBatchSize 覆盖，方便真机上 A/B 测。
-  var BATCH_WEBGPU = 2;
-
-  // Stem 本身已经很大。播放期间由 AudioEngine 持有当前曲目，不再额外缓存
-  // 已处理曲目，避免切歌或再次开启时留下整首歌的两份 PCM。
-  var CACHE_MAX = 0;
-
-  var _lib = null;
-  var _libPromise = null;
-  var _separator = null;
-  var _forceWasm = false;
-  // 批处理失败过一次（模型固定 batch=1 导出、或显存撑不住）就永久退回 1
-  var _batchUnsupported = false;
-  var _seq = 0;
-  var _running = null;
-  var _cache = new Map();
-
-  function _loadScript(src) {
-    return new Promise(function (resolve, reject) {
-      var el = document.createElement('script');
-      el.src = src;
-      el.onload = function () { resolve(); };
-      el.onerror = function () { reject(new Error('脚本加载失败: ' + src)); };
-      document.head.appendChild(el);
-    });
-  }
+  var _worker = null;
+  var _workerBroken = false;
+  var _jobSeq = 0;
+  var _streamTokenSeq = 0;
+  var _activeJob = null;
+  var _modelUrlPromise = null;
+  var _ipcInstalled = false;
 
   function probe() {
     var gpu = false;
     try { gpu = !!navigator.gpu; } catch (e) { }
     var cores = navigator.hardwareConcurrency || 0;
-    // deviceMemory 是 Chromium 私有字段，且上限只报 8
+    // deviceMemory 是 Chromium 私有字段，上限只报 8
     var mem = navigator.deviceMemory || 0;
     return {
       ok: gpu || (cores >= 8 && mem >= 8),
       gpu: gpu,
+      realtime: gpu,
       cores: cores,
       memoryGb: mem,
     };
   }
 
-  function _ensureLib() {
-    if (_lib) return Promise.resolve(_lib);
-    if (_libPromise) return _libPromise;
-    _libPromise = _loadScript(ORT_SRC).then(function () {
-      // 动态 import 以文档为基准解析，vocal_separator.js 与 vendor/ 同级
-      return import(new URL(LIB_SRC, document.baseURI).href);
-    }).then(function (mod) {
-      _lib = mod;
-      return mod;
-    }).catch(function (e) {
-      _libPromise = null;
-      throw e;
+  function _ensureModelUrl() {
+    if (_modelUrlPromise) return _modelUrlPromise;
+    var api = window.__electronAPI;
+    if (!api || typeof api.invoke !== 'function') return Promise.resolve('');
+    var p = api.invoke('get_vocal_model_url').then(function (url) {
+      return typeof url === 'string' ? url : '';
+    }, function (err) {
+      _modelUrlPromise = null;
+      throw err;
     });
-    return _libPromise;
+    _modelUrlPromise = p;
+    return p;
   }
 
-  function _preferredBatch() {
-    if (_batchUnsupported || _forceWasm) return 1;
-    var override = Number(window.__vocalBatchSize);
-    if (isFinite(override) && override >= 1) return Math.floor(override);
-    return BATCH_WEBGPU;
-  }
-
-  function _makeSeparator(mod, onProgress, batchSize) {
-    var sep = mod.createSeparator(MODEL_NAME, {
-      common: {
-        // 显式指定 stem 名后，separate() 的返回顺序固定为 [vocals, instrumental]
-        // （库内部先写 secondary 再写 primary）
-        secondaryStemName: 'vocals',
-        primaryStemName: 'instrumental',
-        outputFormat: 'wav',
-        logLevel: 'warn',
-        onProgress: onProgress,
-      },
-      mdx: {
-        executionProviders: _forceWasm ? ['wasm'] : ['webgpu', 'wasm'],
-        batchSize: batchSize || 1,
-      },
-    });
-    sep.onProgress = onProgress;
-    return sep;
-  }
-
-  // 跑一次推理；batch>1 出错（模型不支持动态 batch / 显存不够）就退回 1 再跑一遍。
-  // 同一个 session 换个 batch 是安全的——每次 separate() 都会重新建输入张量，
-  // 所以不用 dispose，省掉一次模型重建（缓存命中也要 1-2s）和显存重分配。
-  function _separateOnce(mod, mediaUrl, progress) {
-    function attempt(batch) {
-      if (!_separator) {
-        console.info('[vocal] 分离会话建立: batch=' + batch +
-          ' backend=' + (_forceWasm ? 'wasm' : 'webgpu'));
-        _separator = _makeSeparator(mod, progress, batch);
-      } else {
-        _separator.onProgress = progress;
-      }
-      return _separator.separate(mediaUrl, 'vocal');
+  function _ensureWorker() {
+    if (_worker && !_workerBroken) return _worker;
+    if (_workerBroken && _worker) {
+      try { _worker.terminate(); } catch (_) { }
+      _worker = null;
     }
+    _workerBroken = false;
+    var w = new Worker('workers/vocal_worker.js');
+    w.onmessage = function (e) { _onWorkerMessage(e.data || {}); };
+    w.onerror = function (e) {
+      console.warn('[vocal] worker error:', (e && (e.message || e.reason)) || e);
+      if (_worker === w) {
+        _worker = null;
+        _workerBroken = true;
+      }
+      try { w.terminate(); } catch (_) { }
+      var job = _activeJob;
+      if (job) _failJob(job, new Error('vocal worker crashed'));
+    };
+    _worker = w;
+    return w;
+  }
 
-    var batch = _preferredBatch();
-    if (batch <= 1) return attempt(1);
-    return attempt(batch).catch(function (err) {
-      console.warn('[vocal] batch=' + batch + ' 推理失败，退回 1:', err && err.message);
-      _batchUnsupported = true;
-      return attempt(1);
+  function _installIpc() {
+    if (_ipcInstalled) return;
+    var api = window.__electronAPI;
+    if (!api || typeof api.onVocalPcm !== 'function') return;
+    _ipcInstalled = true;
+    api.onVocalPcm(function (token, data) {
+      var job = _activeJob;
+      if (!job || job.cancelled || !job.stream || job.stream.token !== token) return;
+      _forwardStreamPcm(job, data);
+    });
+    if (typeof api.onVocalDecodeEnd === 'function') {
+      api.onVocalDecodeEnd(function (token, err) {
+        var job = _activeJob;
+        if (!job || job.cancelled || !job.stream || job.stream.token !== token) return;
+        var st = job.stream;
+        if (st.ended) return;
+        st.ended = true;
+        if (err) {
+          _failJob(job, new Error('vocal decode failed: ' + err));
+          return;
+        }
+        // ffmpeg 实际帧数可能比元数据时长略短：补零到总帧数，让 chunk 流程能正常收尾
+        if (st.deliverAbs < job.totalFrames) {
+          var gap = job.totalFrames - st.deliverAbs;
+          if (gap > job.sampleRate * 2) {
+            console.warn('[vocal] stream decode short by ' + gap + ' frames, padding zeros');
+          }
+          _padStreamZeros(job, st.deliverAbs, job.totalFrames);
+        }
+      });
+    }
+  }
+
+  function _postInput(job, absStart, left, right) {
+    var w = _worker;
+    if (!w || job.cancelled) return;
+    try {
+      w.postMessage({
+        type: 'input',
+        jobId: job.id,
+        startFrame: absStart,
+        left: left.buffer,
+        right: right.buffer,
+      }, [left.buffer, right.buffer]);
+    } catch (e) {
+      _failJob(job, e);
+    }
+  }
+
+  function _deliverBufferInput(job, fromFrame, toFrame) {
+    var buf = job.audioBuffer;
+    if (!buf) return;
+    var ch = buf.numberOfChannels || 1;
+    var L = buf.getChannelData(0);
+    var R = ch > 1 ? buf.getChannelData(1) : L;
+    var from = Math.max(0, Math.floor(fromFrame || 0));
+    var to = Math.min(buf.length, Math.floor(toFrame || 0));
+    var SLICE = 65536;
+    for (var f = from; f < to; f += SLICE) {
+      if (job.cancelled) return;
+      var n = Math.min(SLICE, to - f);
+      var l = L.slice(f, f + n);
+      var r = R.slice(f, f + n);
+      _postInput(job, f, l, r);
+    }
+  }
+
+  function _forwardStreamPcm(job, data) {
+    var st = job.stream;
+    if (!st || st.ended && st.deliverAbs >= job.totalFrames) return;
+    if (!data || !data.length) return;
+    var arr = data instanceof Float32Array ? data : new Float32Array(data);
+    var frames = Math.floor(arr.length / 2);
+    if (frames <= 0) return;
+    var remain = job.totalFrames - st.deliverAbs;
+    if (remain <= 0) return;
+    if (frames > remain) frames = remain;
+    var SLICE = 65536;
+    var off = 0;
+    while (off < frames && !job.cancelled) {
+      var n = Math.min(SLICE, frames - off);
+      var left = new Float32Array(n);
+      var right = new Float32Array(n);
+      for (var i = 0; i < n; i++) {
+        left[i] = arr[(off + i) * 2];
+        right[i] = arr[(off + i) * 2 + 1];
+      }
+      var absStart = st.deliverAbs;
+      st.deliverAbs += n;
+      _postInput(job, absStart, left, right);
+      off += n;
+    }
+  }
+
+  function _padStreamZeros(job, fromAbs, toAbs) {
+    var SLICE = 65536;
+    for (var f = fromAbs; f < toAbs; f += SLICE) {
+      if (job.cancelled) return;
+      var n = Math.min(SLICE, toAbs - f);
+      _postInput(job, f, new Float32Array(n), new Float32Array(n));
+    }
+    if (job.stream) job.stream.deliverAbs = toAbs;
+  }
+
+  function _ackStream(job, consumedLocal) {
+    var st = job.stream;
+    if (!st) return;
+    var consumedAbs = job.startFrame + Math.max(0, Math.floor(consumedLocal || 0));
+    if (consumedAbs <= st.ackedAbs) return;
+    var delta = consumedAbs - st.ackedAbs;
+    st.ackedAbs = consumedAbs;
+    var api = window.__electronAPI;
+    if (api && typeof api.sendVocalPcmAck === 'function') {
+      try { api.sendVocalPcmAck(st.token, delta * 2); } catch (_) { }
+    }
+  }
+
+  function _startStreamDecode(job) {
+    _installIpc();
+    var api = window.__electronAPI;
+    if (!api || typeof api.invoke !== 'function') {
+      _failJob(job, new Error('vocal decode IPC unavailable'));
+      return;
+    }
+    var st = job.stream;
+    var startMs = Math.round(job.startFrame / job.sampleRate * 1000);
+    api.invoke('vocal_decode_start', {
+      token: st.token,
+      filePath: st.path,
+      startMs: startMs,
+    }).then(function (ok) {
+      if (!ok) _failJob(job, new Error('vocal decode unavailable'));
+    }, function (err) {
+      _failJob(job, err || new Error('vocal decode start failed'));
     });
   }
 
-  function getCached(filePath) {
-    if (!filePath) return null;
-    return _cache.get(filePath) || null;
+  function _stopStreamDecode(job) {
+    if (!job || !job.stream || job.stream.stopped) return;
+    job.stream.stopped = true;
+    var api = window.__electronAPI;
+    if (api && typeof api.invoke === 'function') {
+      try {
+        var p = api.invoke('vocal_decode_stop', job.stream.token);
+        if (p && p.catch) p.catch(function () { });
+      } catch (_) { }
+    }
   }
 
-  function clearCache() {
-    _cache.clear();
+  function _postRun(job) {
+    if (!job || job.cancelled || job.failed || job.done) return;
+    var w = _worker;
+    if (!w || !job.workerStarted) return;
+    try {
+      w.postMessage({ type: 'run', jobId: job.id, untilFrame: job.untilFrame });
+    } catch (_) { }
   }
 
-  function release() {
-    // Invalidate in-flight and queued work immediately. Defer freeing the
-    // runtime until active inference has left it, avoiding use-after-release.
-    ++_seq;
-    clearCache();
-    var active = _running || Promise.resolve();
-    var old = _separator;
-    _separator = null;
-    return active.catch(function () {}).then(function () {
-      return old && typeof old.dispose === 'function' ? old.dispose() : undefined;
+  function _failJob(job, err) {
+    if (!job || job.cancelled || job.failed || job.done) return;
+    job.failed = true;
+    _stopStreamDecode(job);
+    if (_activeJob === job) _activeJob = null;
+    var cb = job.callbacks && job.callbacks.onError;
+    if (cb) {
+      try { cb(err || new Error('vocal job failed')); } catch (_) { }
+    }
+  }
+
+  function _cancelJob(job) {
+    if (!job || job.cancelled) return;
+    job.cancelled = true;
+    _stopStreamDecode(job);
+    if (_worker && job.workerStarted && !_workerBroken) {
+      try { _worker.postMessage({ type: 'cancel', jobId: job.id }); } catch (_) { }
+    }
+    if (_activeJob === job) _activeJob = null;
+  }
+
+  function _kickJob(job) {
+    _ensureModelUrl().then(function (modelUrl) {
+      if (job.cancelled || job.failed) return;
+      var w = _ensureWorker();
+      if (!w) throw new Error('vocal worker unavailable');
+      w.postMessage({
+        type: 'start',
+        jobId: job.id,
+        sampleRate: job.sampleRate,
+        startFrame: job.startFrame,
+        totalFrames: job.totalFrames,
+        modelUrl: modelUrl || undefined,
+      });
+      job.workerStarted = true;
+      _postRun(job);
+      if (job.stream) {
+        if (!job.stream.path) {
+          _failJob(job, new Error('missing stream path'));
+          return;
+        }
+        _startStreamDecode(job);
+      }
+    }).catch(function (err) {
+      _failJob(job, err);
     });
   }
 
-  function releaseRuntime() {
-    var old = _separator;
-    _separator = null;
-    return old && typeof old.dispose === 'function' ? old.dispose() : Promise.resolve();
+  function _onWorkerMessage(m) {
+    var job = _activeJob;
+    if (!job || m.jobId !== job.id || job.cancelled) return;
+    switch (m.type) {
+      case 'ready': {
+        job.ready = true;
+        var onReady = job.callbacks && job.callbacks.onReady;
+        if (onReady) {
+          try { onReady(); } catch (_) { }
+        }
+        _postRun(job);
+        break;
+      }
+      case 'need-input': {
+        if (job.audioBuffer) {
+          _deliverBufferInput(job, m.fromFrame, m.toFrame);
+        } else if (job.stream && job.stream.ended && job.stream.deliverAbs < job.totalFrames) {
+          _padStreamZeros(job, job.stream.deliverAbs, job.totalFrames);
+        }
+        break;
+      }
+      case 'input-ack': {
+        if (job.stream) _ackStream(job, m.consumedLocal);
+        break;
+      }
+      case 'output': {
+        if (m.frames > 0 && job.callbacks && job.callbacks.onOutput) {
+          try {
+            job.callbacks.onOutput({
+              startFrame: m.startFrame,
+              frames: m.frames,
+              inst: new Float32Array(m.inst),
+              voc: new Float32Array(m.voc),
+              workMs: m.workMs || 0,
+              producedEnd: m.producedEnd,
+            });
+          } catch (e) {
+            console.warn('[vocal] onOutput failed:', e && e.message);
+          }
+        }
+        break;
+      }
+      case 'idle': {
+        break;
+      }
+      case 'done': {
+        job.done = true;
+        _stopStreamDecode(job);
+        var cb = job.callbacks && job.callbacks.onDone;
+        if (cb) {
+          try { cb(m.producedEnd); } catch (_) { }
+        }
+        break;
+      }
+      case 'error': {
+        _failJob(job, new Error(m.message || 'vocal worker error'));
+        break;
+      }
+    }
   }
 
   /**
-   * 分离一首本地曲目。
-   * @param {string} filePath 本地文件路径（当缓存键用）
-   * @param {string} mediaUrl 可被 fetch 的完整 URL（媒体服务器的 /media/<id>）
-   * @param {(stage:string, fraction:number)=>void} onProgress
-   * @returns {Promise<{vocalsUrl:string, instrumentalUrl:string}|null>} 切歌后返回 null
+   * 启动一路流式分离任务。
    *
-   * 只返回两个 stem 的 WAV blob URL，不在分离器里解码：解码成整轨 AudioBuffer
-   * 会让播放侧长期持有两份整轨 PCM。调用方按自己的播放方式消费——
-   * 缓冲路径整轨解码，流式路径按块读。
+   * @param {object} opts
+   *   - sampleRate: 44100
+   *   - totalFrames: 源曲目总帧数
+   *   - startFrame: 从哪一帧开始分离（通常为当前播放位置）
+   *   - audioBuffer: 已解码的整轨 AudioBuffer（buffer 路径）或 null
+   *   - streamPath: 流式路径下的源文件路径（交给主进程 ffmpeg 另起一路解码）
+   *   - callbacks: { onReady, onOutput, onDone, onError }
+   * @returns {{id:number, runUntil:function(number), cancel:function()}}
    */
-  function separate(filePath, mediaUrl, onProgress) {
-    var cached = getCached(filePath);
-    if (cached) return Promise.resolve(cached);
-
-    var mySeq = ++_seq;
-
-    function run() {
-      // 排到队时已经切到别的歌：直接放弃，不浪费一次推理
-      if (mySeq !== _seq) return Promise.resolve(null);
-
-      var progress = function (stage, fraction) {
-        if (mySeq !== _seq) return;
-        if (onProgress) {
-          // Library reports {stage, fraction}; normalize to the callback shape
-          // AudioEngine consumes, while keeping compatibility with string calls.
-          if (stage && typeof stage === 'object') onProgress(stage.stage, stage.fraction);
-          else onProgress(stage, fraction);
-        }
+  function startJob(opts) {
+    opts = opts || {};
+    if (_activeJob) _cancelJob(_activeJob);
+    var id = ++_jobSeq;
+    var totalFrames = Math.max(0, Math.floor(opts.totalFrames || 0));
+    var startFrame = Math.max(0, Math.min(totalFrames, Math.floor(opts.startFrame || 0)));
+    var job = {
+      id: id,
+      sampleRate: opts.sampleRate || 44100,
+      totalFrames: totalFrames,
+      startFrame: startFrame,
+      untilFrame: startFrame,
+      audioBuffer: opts.audioBuffer || null,
+      stream: null,
+      callbacks: opts.callbacks || {},
+      workerStarted: false,
+      ready: false,
+      done: false,
+      failed: false,
+      cancelled: false,
+    };
+    if (!job.audioBuffer) {
+      job.stream = {
+        token: ++_streamTokenSeq,
+        path: opts.streamPath || opts.filePath || '',
+        deliverAbs: startFrame,
+        ackedAbs: startFrame,
+        ended: false,
+        stopped: false,
       };
-
-      return _ensureLib().then(function (mod) {
-        return _separateOnce(mod, mediaUrl, progress).catch(function (err) {
-          // WebGPU 在部分机器上"能探测到但不能用"，这一种情况重试一次纯 wasm
-          if (_forceWasm || !probe().gpu) throw err;
-          _forceWasm = true;
-          var failedSeparator = _separator;
-          _separator = null;
-          console.warn('[vocal] WebGPU 推理失败，改用 wasm 重试:', err && err.message);
-          // 首次 WebGPU 会话可能已经分配了大量显存/工作区；重试前必须
-          // 显式释放，不能只把 JavaScript 引用设为 null。
-          var disposeFailed = failedSeparator && typeof failedSeparator.dispose === 'function'
-            ? failedSeparator.dispose().catch(function (disposeErr) {
-              console.warn('[vocal] WebGPU 失败会话释放失败:', disposeErr && disposeErr.message);
-            }) : Promise.resolve();
-          return disposeFailed.then(function () { return _ensureLib(); }).then(function (mod2) {
-            return _separateOnce(mod2, mediaUrl, progress);
-          });
-        });
-      }).then(function (urls) {
-        // 排队期间又切了歌/发了新请求：放弃，不当作失败
-        if (!urls) return null;
-        if (urls.length < 2) throw new Error('分离结果不完整');
-        if (mySeq !== _seq) return null;
-        progress('writing-output', 1);
-        return { vocalsUrl: urls[0], instrumentalUrl: urls[1] };
-      }).then(function (result) {
-        if (!result) return null;
-        // 模型权重和 WebGPU/WASM 工作区只用于这一次离线分离。播放阶段
-        // 只保留当前歌曲的 stem，立刻回收运行时，避免模型常驻数百 MB。
-        return releaseRuntime().catch(function (e) {
-          console.warn('[vocal] 分离运行时释放失败:', e && e.message);
-        }).then(function () { return result; });
-      });
     }
+    _activeJob = job;
+    _kickJob(job);
+    return {
+      id: id,
+      runUntil: function (frame) {
+        if (job.cancelled || job.failed || job.done) return;
+        var f = Math.max(0, Math.floor(Number(frame) || 0));
+        if (f > job.untilFrame) job.untilFrame = f;
+        _postRun(job);
+      },
+      cancel: function () { _cancelJob(job); },
+    };
+  }
 
-    // 串行：不管上一个成功还是失败，都接着往下排
-    var p = (_running || Promise.resolve()).then(run, run);
-    _running = p.then(function () { }, function () { });
-    return p;
+  function release() {
+    if (_activeJob) _cancelJob(_activeJob);
+    var w = _worker;
+    _worker = null;
+    _workerBroken = false;
+    _modelUrlPromise = null;
+    if (w) {
+      try { w.postMessage({ type: 'release' }); } catch (_) { }
+      try { w.terminate(); } catch (_) { }
+    }
+    return Promise.resolve();
   }
 
   window.VocalSeparator = {
     probe: probe,
-    separate: separate,
-    getCached: getCached,
-    clearCache: clearCache,
+    startJob: startJob,
     release: release,
   };
 })();

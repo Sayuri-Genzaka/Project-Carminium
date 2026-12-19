@@ -991,6 +991,12 @@
     return (v % 1 === 0 ? v.toFixed(1) : String(v)) + '×';
   }
 
+  function _formatPitch(st) {
+    st = Math.round(parseFloat(st) || 0);
+    if (st === 0) return App.i18n.t('cm.pitchOriginal');
+    return (st > 0 ? '+' : '') + st + ' ' + App.i18n.t('cm.pitchUnit');
+  }
+
   function _repeatLabel(mode) {
     if (mode === 'one') return App.i18n.t('cm.orderOne');
     if (mode === 'all') return App.i18n.t('cm.orderAll');
@@ -1011,6 +1017,52 @@
         }
       },
     });
+  }
+
+  function _showPitchSubmenu(itemEl) {
+    _hideSubmenu();
+    ++submenuGeneration;
+    var cur = (App.nowPlaying && App.nowPlaying.getPitchSemitones)
+      ? App.nowPlaying.getPitchSemitones() : 0;
+
+    var list = document.createElement('div');
+    list.className = 'md-seglist context-submenu-list';
+
+    var row = document.createElement('div');
+    row.className = 'context-menu-item context-menu-vocal-volume context-submenu-pitch';
+    row.innerHTML =
+      '<div class="context-menu-vocal-vol-head">' +
+        '<span class="material-symbols-rounded">tune</span>' +
+        '<span class="context-menu-text">' + App.utils.esc(App.i18n.t('cm.pitchShift')) + '</span>' +
+        '<span class="context-menu-value context-submenu-pitch-value"></span>' +
+      '</div>' +
+      '<input type="range" class="settings-slider context-menu-vocal-slider" min="-12" max="12" step="1">';
+
+    var slider = row.querySelector('input');
+    var valueEl = row.querySelector('.context-submenu-pitch-value');
+    function sync(st) {
+      st = Math.max(-12, Math.min(12, Math.round(st)));
+      slider.value = String(st);
+      slider.style.setProperty('--slider-val', (((st + 12) / 24) * 100) + '%');
+      valueEl.textContent = _formatPitch(st);
+    }
+    sync(cur);
+    row.addEventListener('click', function (e) { e.stopPropagation(); });
+    slider.addEventListener('input', function () {
+      var st = parseInt(slider.value, 10);
+      if (!isFinite(st)) st = 0;
+      sync(st);
+      if (App.nowPlaying && App.nowPlaying.setPitchSemitones) {
+        App.nowPlaying.setPitchSemitones(st);
+      }
+    });
+
+    list.appendChild(row);
+    submenuEl.innerHTML = '';
+    submenuEl.appendChild(list);
+    submenuEl.style.display = 'flex';
+    _cancelSubmenuHide();
+    _positionSubmenu(itemEl);
   }
 
   function _showOrderSubmenu(itemEl) {
@@ -1284,6 +1336,14 @@
         value: _formatRate(npRate),
         hasSubmenu: true, submenuType: 'speed',
       });
+      var npPitch = (App.nowPlaying && App.nowPlaying.getPitchSemitones)
+        ? App.nowPlaying.getPitchSemitones() : 0;
+      items.push({
+        id: 'pitch_shift', icon: 'tune',
+        text: App.i18n.t('cm.pitchShift'),
+        value: _formatPitch(npPitch),
+        hasSubmenu: true, submenuType: 'pitch',
+      });
       items.push({
         id: 'play_order', icon: 'repeat',
         text: App.i18n.t('cm.playOrder'),
@@ -1474,6 +1534,8 @@
               _showArtistSubmenu(trackArtists, el);
             } else if (item.submenuType === 'speed') {
               _showSpeedSubmenu(el);
+            } else if (item.submenuType === 'pitch') {
+              _showPitchSubmenu(el);
             } else if (item.submenuType === 'order') {
               _showOrderSubmenu(el);
             } else {

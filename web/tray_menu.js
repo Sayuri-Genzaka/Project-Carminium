@@ -48,6 +48,26 @@
       quit: '結束 Carminium',
       unknownArtist: '未知演出者',
     },
+    'zh-HK': {
+      empty: '尚未播放任何曲目',
+      emptySub: '請從主視窗中選擇一首曲目',
+      prev: '上一首',
+      next: '下一首',
+      play: '播放',
+      pause: '暫停',
+      like: '喜歡這首',
+      liked: '取消喜歡',
+      shuffle: '隨機播放',
+      orderOff: '順序播放',
+      orderAll: '清單循環',
+      orderOne: '單曲循環',
+      floating: '浮動視窗',
+      desktopLyrics: '桌面歌詞',
+      show: '顯示主視窗',
+      settings: '設定',
+      quit: '結束 Carminium',
+      unknownArtist: '未知藝人',
+    },
     ja: {
       empty: '再生中の曲はありません',
       emptySub: 'メイン画面から曲を選んでください',
@@ -68,6 +88,26 @@
       quit: 'Carminium を終了',
       unknownArtist: '不明なアーティスト',
     },
+    ko: {
+      empty: '재생 중인 곡이 없습니다',
+      emptySub: '기본 창에서 곡을 선택하세요',
+      prev: '이전 곡',
+      next: '다음 곡',
+      play: '재생',
+      pause: '일시정지',
+      like: '이 곡 좋아요',
+      liked: '좋아요 취소',
+      shuffle: '셔플 재생',
+      orderOff: '순차 재생',
+      orderAll: '목록 반복',
+      orderOne: '한 곡 반복',
+      floating: '미니 창',
+      desktopLyrics: '데스크톱 가사',
+      show: '기본 창 표시',
+      settings: '설정',
+      quit: 'Carminium 종료',
+      unknownArtist: '알 수 없는 아티스트',
+    },
     en: {
       empty: 'Nothing playing',
       emptySub: 'Pick a track from the main window',
@@ -87,6 +127,26 @@
       settings: 'Settings',
       quit: 'Quit Carminium',
       unknownArtist: 'Unknown artist',
+    },
+    fr: {
+      empty: 'Aucune lecture en cours',
+      emptySub: 'Choisissez une piste dans la fenêtre principale',
+      prev: 'Précédent',
+      next: 'Suivant',
+      play: 'Lire',
+      pause: 'Pause',
+      like: 'Aimer cette piste',
+      liked: 'Retirer la mention J’aime',
+      shuffle: 'Lecture aléatoire',
+      orderOff: 'Dans l’ordre',
+      orderAll: 'Répéter la liste',
+      orderOne: 'Répéter la piste',
+      floating: 'Mini-fenêtre',
+      desktopLyrics: 'Paroles sur le bureau',
+      show: 'Afficher la fenêtre principale',
+      settings: 'Paramètres',
+      quit: 'Quitter Carminium',
+      unknownArtist: 'Artiste inconnu',
     },
     ru: {
       empty: 'Ничего не воспроизводится',
@@ -173,6 +233,7 @@
     var ui = (next.uiFont || '').trim();
     if (ui) root.style.setProperty('--ui-font', ui);
     else root.style.removeProperty('--ui-font');
+    root.classList.toggle('font-default', !!next.uiFontDefault);
 
     var families = splitFontFamilies(next.jpFontList);
     if (!families.length) families = JP_UI_DEFAULT_STACK;

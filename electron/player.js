@@ -32,11 +32,17 @@ class MusicPlayer extends EventEmitter {
 
     this._nativePlayToken = 0;
 
+    // 暂停恢复时把渲染侧进度显示对齐到原生设备真正停下的位置：
+    // resume 命令与 resume_started 事件用同一个 token 配对。
+    this._resumeTokenSeq = 0;
+    this._pendingResumeToken = 0;
+
     this._dummyModeNotified = false;
 
     this._tempo = 1.0;
     this._pitch = 1.0;
-    this._rate = 1.0;
+    this._tempoPitchActiveCache = false;
+    this._restartingStreaming = false;
 
     this._original_queue = [];
     this._queue = [];
@@ -234,24 +240,27 @@ class MusicPlayer extends EventEmitter {
    * 渲染层只保留有界的 PCM 环形缓冲就能播放，不必把整首曲子 decodeAudioData
    * 成 AudioBuffer（4 分钟立体声约 80MB）。以下功能依赖整段缓冲，命中时自动
    * 回退到原来的整曲解码路径：
-   *   - 人声分离（需要按整曲对齐伴奏/人声）
    *   - 扩展特效（倒放、混响片段从完整 buffer 截取）
-   *   - 变速 / 变调 / 倍速（走整段 buffer 的 playbackRate 与 SoundTouch）
+   * 独立变速 / 变调由流式 worklet 实时处理，反而必须走流式链路，所以这时忽略
+   * stream_local_decode 开关强制流式。
+   * 人声分离现在由 worker 从当前播放位置起流式处理、主进程另开一路 ffmpeg 按需
+   * 解码，不再依赖整曲 AudioBuffer，所以流式链路保持可用。
    * 没有 FFmpeg 时同样回退，避免本地曲目直接播不出来。
-   *
-   * 默认关闭：整曲解码是当前验证过的稳定链路，流式待单独验证后再打开。
    *
    * @param {object} track 当前曲目
    * @returns {boolean} 是否用流式解码
    */
   _shouldStreamLocal(track) {
+    if (!this._renderer || !this._renderer._decoder) return false;
+    if (this._radicalTransitions) return false;
+    if (this._tempoPitchActive()) return true;
     if (!this._settings) return false;
     if (this._settings.get('stream_local_decode', true) !== true) return false;
-    if (!this._renderer || !this._renderer._decoder) return false;
-    if (this._vocalControl) return false;
-    if (this._radicalTransitions) return false;
-    if (this._tempo !== 1.0 || this._pitch !== 1.0 || this._rate !== 1.0) return false;
     return true;
+  }
+
+  _tempoPitchActive() {
+    return Math.abs(this._tempo - 1) > 1e-6 || Math.abs(this._pitch - 1) > 1e-6;
   }
 
   _needsFFmpegForTrack(track) {
@@ -290,6 +299,34 @@ class MusicPlayer extends EventEmitter {
     });
   }
 
+  /**
+   * 整曲缓冲模式（关闭流式解码 / 无 FFmpeg 回退）下开启变速变调时，
+   * 改用流式链路重新起播并保持当前位置，让 worklet 的 DSP 生效。
+   *
+   * @param {number} positionMs 重新起播的位置
+   */
+  _restartForStreaming(positionMs) {
+    const track = this.currentTrack;
+    if (!track || !this._renderer || !this._renderer.isInitialized) return;
+    if (!this._webAudioEnabled) return;
+    if (this._fe_state !== 'playing' && this._fe_state !== 'paused') return;
+    // 已经在流式链路里：worklet 参数会原地更新，不需要重新起播
+    if (this._renderer._webAudioBrowserDecode !== true) return;
+    if (!this._shouldStreamLocal(track)) return;
+    if (this._restartingStreaming) return;
+    const paused = this._fe_state !== 'playing';
+    try {
+      this._renderer.cancelPreloadNext();
+    } catch (_) {}
+    this._emitAudioControl('clear_next');
+    this._restartingStreaming = true;
+    this._playNative(track, paused, Math.max(0, Math.round(positionMs) || 0)).catch((e) => {
+      console.warn('[player] restart for streaming failed:', e.message);
+    }).finally(() => {
+      this._restartingStreaming = false;
+    });
+  }
+
 
   _handleAudioPositionTick(ms) {
     this._fe_position = ms;
@@ -321,7 +358,7 @@ class MusicPlayer extends EventEmitter {
   _handleGaplessSwitch(mixerPositionMs, engineDurationMs) {
     this._inCrossfade = false;
     if (this._renderer && this._renderer.promoteNextToCurrent) {
-      this._renderer.promoteNextToCurrent();
+      this._renderer.promoteNextToCurrent(mixerPositionMs);
     }
 
     if (this._repeat !== 'one') {
@@ -753,7 +790,7 @@ class MusicPlayer extends EventEmitter {
       if (this._webAudioEnabled && !needsFFmpeg) {
         info = await this._renderer.setupForBrowserDecode(filePath);
       } else {
-        info = await this._renderer.playFile(filePath);
+        info = await this._renderer.playFile(filePath, startPositionMs);
       }
       if (myToken !== this._nativePlayToken) return;
 
@@ -876,7 +913,7 @@ class MusicPlayer extends EventEmitter {
     const filePath = this._resolvePlayablePath(nextTrack);
     if (!filePath) return;
 
-    if (this._tempo !== 1.0 || this._pitch !== 1.0 || this._rate !== 1.0) {
+    if (this._tempoPitchActive()) {
       return;
     }
 
@@ -1014,7 +1051,7 @@ class MusicPlayer extends EventEmitter {
 
   _onCrossfadeComplete(mixerPositionMs, engineDurationMs) {
     if (this._renderer && this._renderer.promoteNextToCurrent) {
-      this._renderer.promoteNextToCurrent();
+      this._renderer.promoteNextToCurrent(mixerPositionMs);
     }
 
     if (this._repeat !== 'one') {
@@ -1112,16 +1149,41 @@ class MusicPlayer extends EventEmitter {
   play() {
     if (this._renderer && this._renderer.isInitialized) {
       const r = this._renderer;
+      const resumePosRaw = r._resumePositionMs;
       // 只有解码器真的会被重启时（槽位已死）才需要渲染侧重锚：节点里残留的 PCM
       // 属于旧时间轴，新流接在后面会重复播放。暂停时解码器保持存活，恢复直接续上。
       const slotAlive = !!(r._decoder && r._decoder.isSlotActive && r._decoder.isSlotActive('main'));
-      const restream = r._webAudioBrowserDecode === false && r._resumePositionMs != null && !slotAlive;
+      const restream = r._webAudioBrowserDecode === false && resumePosRaw != null && !slotAlive;
+      // 原生位置是真正被设备播出的位置：渲染侧恢复时用它校准显示进度，
+      // 否则「渲染消耗帧数 - 延迟估计」的滞后会让进度条/歌词领先于声音。
+      const syncing = resumePosRaw != null && !r.isDummyMode;
+      let token = 0;
+      if (syncing) {
+        token = ++this._resumeTokenSeq;
+        this._pendingResumeToken = token;
+      }
       this.emit('audio_control', JSON.stringify({
         action: 'resume',
         restream: restream,
-        positionMs: restream ? Math.round(r._resumePositionMs) : 0,
+        positionMs: restream ? Math.round(resumePosRaw) : 0,
+        resumePositionMs: syncing ? Math.round(resumePosRaw) : null,
+        resumeToken: token,
       }));
-      r.play();
+      if (syncing) {
+        r.play(() => {
+          if (token !== this._pendingResumeToken) return;
+          this._pendingResumeToken = 0;
+          let playedPos = Math.round(resumePosRaw);
+          try { playedPos = Math.max(0, Math.round(r._currentPositionMs())); } catch {  }
+          this.emit('audio_control', JSON.stringify({
+            action: 'resume_started',
+            token: token,
+            positionMs: playedPos,
+          }));
+        });
+      } else {
+        r.play();
+      }
       return;
     }
     // Session restore can leave a queue + current track that nobody ever
@@ -1137,8 +1199,14 @@ class MusicPlayer extends EventEmitter {
 
   pause() {
     if (this._renderer) {
-      this.emit('audio_control', JSON.stringify({ action: 'pause' }));
-      this._renderer.pause();
+      const r = this._renderer;
+      this._pendingResumeToken = 0;
+      r.pause();
+      const pausedPos = r._resumePositionMs;
+      this.emit('audio_control', JSON.stringify({
+        action: 'pause',
+        positionMs: (pausedPos != null && !r.isDummyMode) ? Math.round(pausedPos) : undefined,
+      }));
       return;
     }
   }
@@ -1258,37 +1326,48 @@ class MusicPlayer extends EventEmitter {
   }
 
 
-  setTempo(tempo) {
-    this._tempo = Math.max(0.25, Math.min(4.0, parseFloat(tempo) || 1.0));
-    const stActive = (this._tempo !== 1.0 || this._pitch !== 1.0 || this._rate !== 1.0);
-    if (this._automixEnabled) {
-      this.emit('audio_control', JSON.stringify({ action: 'set_crossfade', enabled: !stActive }));
+  _applyTempoPitch() {
+    const active = this._tempoPitchActive();
+    const wasActive = !!this._tempoPitchActiveCache;
+    this._tempoPitchActiveCache = active;
+    if (active && !wasActive) {
+      // 进入变速/变调：预载好的下一首/过渡计划不再适用，清掉避免残留解码器
+      try {
+        if (this._renderer && this._renderer.cancelPreloadNext) this._renderer.cancelPreloadNext();
+      } catch (_) {}
+      this._emitAudioControl('clear_next');
     }
-    if (stActive) this._restartForBufferMode(this._fe_position);
+    // 变速/变调开启时停掉 AutoMix 交叉淡变（过渡里的临时变速会互相打架）
+    if (this._automixEnabled) {
+      this.emit('audio_control', JSON.stringify({ action: 'set_crossfade', enabled: !active }));
+    }
+    this.emit('audio_control', JSON.stringify({ action: 'set_tempo_pitch', tempo: this._tempo, pitch: this._pitch }));
+    if (active) {
+      this._restartForStreaming(this._fe_position);
+    } else if (this._automixEnabled && this._fe_state === 'playing') {
+      this._preloadNextTrack();
+    }
   }
 
+  // tempo：播放速度（0.5–2.0×），保持音高不变
+  setTempo(tempo) {
+    this._tempo = Math.max(0.5, Math.min(2.0, parseFloat(tempo) || 1.0));
+    this._applyTempoPitch();
+  }
+
+  // pitch：音高倍率（0.5–2.0，1.0 为原调），保持速度不变
   setPitch(pitch) {
-    this._pitch = Math.max(0.25, Math.min(4.0, parseFloat(pitch) || 1.0));
-    const stActive = (this._tempo !== 1.0 || this._pitch !== 1.0 || this._rate !== 1.0);
-    if (this._automixEnabled) {
-      this.emit('audio_control', JSON.stringify({ action: 'set_crossfade', enabled: !stActive }));
-    }
-    if (stActive) this._restartForBufferMode(this._fe_position);
+    this._pitch = Math.max(0.5, Math.min(2.0, parseFloat(pitch) || 1.0));
+    this._applyTempoPitch();
   }
 
   setRate(rate) {
-    this._rate = Math.max(0.25, Math.min(4.0, parseFloat(rate) || 1.0));
-    const stActive = (this._tempo !== 1.0 || this._pitch !== 1.0 || this._rate !== 1.0);
-    if (this._automixEnabled) {
-      this.emit('audio_control', JSON.stringify({ action: 'set_crossfade', enabled: !stActive }));
-    }
-    this.emit('audio_control', JSON.stringify({ action: 'set_rate', value: this._rate }));
-    if (stActive) this._restartForBufferMode(this._fe_position);
+    this.setTempo(rate);
   }
 
-  get tempo() { return this._renderer ? this._renderer.tempo : 1.0; }
-  get pitch() { return this._renderer ? this._renderer.pitch : 1.0; }
-  get rate() { return this._rate; }
+  get tempo() { return this._tempo; }
+  get pitch() { return this._pitch; }
+  get rate() { return this._tempo; }
 
   get isPlaying() { return this._fe_state === 'playing'; }
 

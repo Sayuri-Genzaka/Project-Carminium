@@ -10,6 +10,12 @@
   <link rel="stylesheet" href="m3e_loading.css">
 </head>
 <body>
+  <svg class="md-shape-defs" aria-hidden="true" focusable="false">
+    <defs>
+      <clipPath id="md-shape-cookie12" clipPathUnits="objectBoundingBox"><path d="M0.5 0.00515C0.52561 0.00515 0.55123 0.01546 0.57001 0.03608C0.59493 0.06343 0.6335 0.07376 0.66875 0.06254C0.7219 0.04561 0.7781 0.07805 0.79001 0.13255C0.79792 0.16869 0.82615 0.19693 0.8623 0.20483C0.91679 0.21675 0.94923 0.27294 0.93231 0.32609C0.92108 0.36135 0.93142 0.39992 0.95877 0.42484C1 0.4624 1 0.52729 0.95877 0.56485C0.93142 0.58978 0.92108 0.62834 0.93231 0.6636C0.94923 0.71675 0.91679 0.77294 0.8623 0.78486C0.82615 0.79277 0.79792 0.821 0.79001 0.85715C0.7781 0.91164 0.7219 0.94408 0.66875 0.92716C0.6335 0.91593 0.59493 0.92626 0.57001 0.95361C0.53244 0.99485 0.46756 0.99485 0.42999 0.95361C0.40507 0.92626 0.3665 0.91593 0.33125 0.92716C0.2781 0.94408 0.2219 0.91164 0.20999 0.85715C0.20208 0.821 0.17385 0.79277 0.1377 0.78486C0.08321 0.77294 0.05077 0.71675 0.06769 0.6636C0.07892 0.62834 0.06858 0.58978 0.04123 0.56485C0 0.52729 0 0.4624 0.04123 0.42484C0.06858 0.39992 0.07892 0.36135 0.06769 0.32609C0.05077 0.27294 0.08321 0.21675 0.1377 0.20483C0.17385 0.19693 0.20208 0.16869 0.20999 0.13255C0.2219 0.07805 0.2781 0.04561 0.33125 0.06254C0.3665 0.07376 0.40507 0.06343 0.42999 0.03608C0.44877 0.01546 0.47439 0.00515 0.5 0.00515Z"/></clipPath>
+    </defs>
+  </svg>
+
   <div class="app-root" id="app-root">
 
     <div class="title-bar" id="title-bar">
@@ -229,8 +235,8 @@
           <div class="np-info">
             <div class="np-text">
               <p class="np-title" id="np-title">未在播放</p>
-              <p class="np-artist" id="np-artist">—</p>
-              <p class="np-album" id="np-album"></p>
+              <p class="np-artist np-link" id="np-artist" role="link" tabindex="-1">—</p>
+              <p class="np-album np-link" id="np-album" role="link" tabindex="-1"></p>
             </div>
             <button class="np-more-btn" id="np-more-btn" type="button"
                     data-i18n-title="np.more" data-i18n-aria-label="np.more"
@@ -267,7 +273,7 @@
         <div class="np-panel np-panel--lyrics" data-panel="lyrics">
           <div class="np-lyrics-wrap" id="np-lyrics-wrap">
             <div class="np-lyrics" id="np-lyrics">
-              <div class="np-lyrics-placeholder">
+              <div class="np-lyrics-placeholder md-shape-cookie12">
                 <span class="material-symbols-rounded">lyrics</span>
                 <p data-i18n="np.noLyrics">暂无歌词</p>
               </div>

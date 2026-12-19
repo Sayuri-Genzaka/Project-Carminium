@@ -163,25 +163,28 @@ function scanContentBounds(taskbarHwnd, taskbarWidth, trayLeft) {
       const e = eOut.readBigUInt64LE(0);
       if (!e) continue;
 
-      const rb = Buffer.alloc(16);
-      const hr = _vtCall(e, 43, api.proto.getRect, rb);
-      _release(e);
-      if (hr !== 0) continue;
+      try {
+        const rb = Buffer.alloc(16);
+        const hr = _vtCall(e, 43, api.proto.getRect, rb);
+        if (hr !== 0) continue;
 
-      const x = rb.readInt32LE(0);
-      const y = rb.readInt32LE(4);
-      const x2 = rb.readInt32LE(8);
-      const y2 = rb.readInt32LE(12);
-      const w = x2 - x;
-      if (w <= 0 || y2 <= y) continue;
-      if (x >= trayLeft) continue;
-      if (w > taskbarWidth * 0.8) continue;
+        const x = rb.readInt32LE(0);
+        const y = rb.readInt32LE(4);
+        const x2 = rb.readInt32LE(8);
+        const y2 = rb.readInt32LE(12);
+        const w = x2 - x;
+        if (w <= 0 || y2 <= y) continue;
+        if (x >= trayLeft) continue;
+        if (w > taskbarWidth * 0.8) continue;
 
-      left = found ? Math.min(left, x) : x;
-      right = found ? Math.max(right, x2) : x2;
-      top = found ? Math.min(top, y) : y;
-      bottom = found ? Math.max(bottom, y2) : y2;
-      found = true;
+        left = found ? Math.min(left, x) : x;
+        right = found ? Math.max(right, x2) : x2;
+        top = found ? Math.min(top, y) : y;
+        bottom = found ? Math.max(bottom, y2) : y2;
+        found = true;
+      } finally {
+        _release(e);
+      }
     }
 
     const bounds = found && right > left ? { left, right, top, bottom } : null;

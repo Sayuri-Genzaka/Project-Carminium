@@ -6,6 +6,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { pathToFileURL } = require('url');
 const AppDisplayName = require('./app_display_name');
 
 let LoudnessAnalyzer = null;
@@ -806,6 +807,120 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     this._pcmPaused.next = false;
   }
 
+  async _ensureVocalModelUrl() {
+    const modelUrl = 'https://huggingface.co/AI4future/RVC/resolve/main/UVR_MDXNET_KARA_2.onnx';
+    const fileName = 'UVR_MDXNET_KARA_2.onnx';
+    const MIN_BYTES = 40 * 1024 * 1024;
+    let dir;
+    try {
+      const { resolveCacheDir } = require('./cache_dir');
+      dir = path.join(resolveCacheDir(this._settings), 'vocal_models');
+    } catch (_) {
+      dir = path.join(app.getPath('userData'), 'vocal_models');
+    }
+    const file = path.join(dir, fileName);
+    try {
+      const st = await fs.promises.stat(file);
+      if (st.size > MIN_BYTES) return pathToFileURL(file).href;
+    } catch (_) { }
+    if (this._vocalModelPromise) return this._vocalModelPromise;
+    this._vocalModelPromise = (async () => {
+      await fs.promises.mkdir(dir, { recursive: true });
+      const resp = await net.fetch(modelUrl, { redirect: 'follow' });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + resp.statusText);
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length < MIN_BYTES) throw new Error('模型文件不完整');
+      const tmp = file + '.part';
+      await fs.promises.writeFile(tmp, buf);
+      await fs.promises.rename(tmp, file);
+      console.log('[vocal] model cached:', file, buf.length + ' bytes');
+      return pathToFileURL(file).href;
+    })().finally(() => {
+      this._vocalModelPromise = null;
+    });
+    return this._vocalModelPromise;
+  }
+
+  _vocalWindowSamples() {
+    const r = this._player && this._player._renderer;
+    const sr = (r && r._sampleRate) || 44100;
+    return Math.round(sr * 2 * 10);   // 10 秒立体声交织采样
+  }
+
+  _vocalLowWater() {
+    const r = this._player && this._player._renderer;
+    const sr = (r && r._sampleRate) || 44100;
+    // 高水位会随单块处理(约 5.9s 输入)释放一次确认，低水位必须接近窗口上限，
+    // 否则确认后仍在低水位之上，ffmpeg 不恢复，worker 等不到下一个 chunk 的输入。
+    return Math.round(sr * 2 * 8);
+  }
+
+  _startVocalDecode(opts) {
+    const token = opts && opts.token;
+    const filePath = opts && opts.filePath;
+    const startMs = Math.max(0, Math.round(Number(opts && opts.startMs) || 0));
+    const renderer = this._player && this._player._renderer;
+    if (!renderer || typeof renderer.startVocalDecode !== 'function') return false;
+    if (!filePath) return false;
+    this._stopVocalDecode();
+    const state = { token: token, outstanding: 0, paused: false };
+    this._vocalDecode = state;
+    const self = this;
+    const ok = renderer.startVocalDecode(filePath, startMs, (fa) => {
+      if (self._vocalDecode !== state) return;
+      state.outstanding += fa.length;
+      if (self._mainWindow && !self._mainWindow.isDestroyed()) {
+        self._mainWindow.webContents.send('vocal_pcm', token, fa);
+      }
+      if (!state.paused && state.outstanding > self._vocalWindowSamples()) {
+        state.paused = true;
+        try { renderer.pauseVocalDecode(); } catch (_) { }
+      }
+    }, () => {
+      if (self._vocalDecode !== state) return;
+      self._vocalDecode = null;
+      if (self._mainWindow && !self._mainWindow.isDestroyed()) {
+        self._mainWindow.webContents.send('vocal_decode_end', token, null);
+      }
+    }, (err) => {
+      if (self._vocalDecode !== state) return;
+      self._vocalDecode = null;
+      if (self._mainWindow && !self._mainWindow.isDestroyed()) {
+        self._mainWindow.webContents.send('vocal_decode_end', token, String((err && err.message) || err || 'decode failed'));
+      }
+    });
+    if (!ok) {
+      this._vocalDecode = null;
+      return false;
+    }
+    return true;
+  }
+
+  _stopVocalDecode(token) {
+    const st = this._vocalDecode;
+    if (!st) return;
+    if (token != null && st.token !== token) return;
+    this._vocalDecode = null;
+    const renderer = this._player && this._player._renderer;
+    if (renderer && typeof renderer.stopVocalDecode === 'function') {
+      try { renderer.stopVocalDecode(); } catch (_) { }
+    }
+  }
+
+  _ackVocalDecode(token, samples) {
+    const st = this._vocalDecode;
+    if (!st || st.token !== token) return;
+    const n = Math.max(0, samples | 0);
+    st.outstanding = Math.max(0, st.outstanding - n);
+    if (st.paused && st.outstanding < this._vocalLowWater()) {
+      st.paused = false;
+      const renderer = this._player && this._player._renderer;
+      if (renderer && typeof renderer.resumeVocalDecode === 'function') {
+        try { renderer.resumeVocalDecode(); } catch (_) { }
+      }
+    }
+  }
+
   _sendFfmpegState(channel, finished) {
     const k = channel === 'next' ? 'next' : 'main';
     if (!finished) {
@@ -1097,6 +1212,20 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       const renderer = this._player && this._player._renderer;
       if (!renderer || typeof renderer.restartMainDecoder !== 'function') return false;
       return renderer.restartMainDecoder(Math.max(0, Number(positionMs) || 0));
+    });
+
+    // 端侧人声分离模型：首次下载后落盘缓存，后续直接给 worker 本地 file URL，
+    // 避免每次开启都重新从 HuggingFace 拉 50MB 权重。
+    ipcMain.handle('get_vocal_model_url', () => this._ensureVocalModelUrl());
+
+    // 人声分离专用的一路 ffmpeg 解码（流式曲目用），带自己的在途窗口
+    ipcMain.handle('vocal_decode_start', (_e, opts) => this._startVocalDecode(opts));
+    ipcMain.handle('vocal_decode_stop', (_e, token) => {
+      this._stopVocalDecode(token);
+      return true;
+    });
+    ipcMain.on('vocal_pcm_ack', (_e, token, samples) => {
+      this._ackVocalDecode(token, samples);
     });
 
     ipcMain.on('decode_audio_file', async (_e, filePath) => {
@@ -2788,6 +2917,8 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       ...(icon ? { icon } : {}),
       webPreferences: {
         preload: path.join(__dirname, 'preload.js'),
+        // 小窗的进度刷新用 rAF 合并，被遮住/最小化时不能被节流，否则进度会停。
+        backgroundThrottling: false,
       },
     };
   }

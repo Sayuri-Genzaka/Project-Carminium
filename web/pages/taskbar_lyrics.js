@@ -123,6 +123,7 @@
   }
 
   coverImg.addEventListener('error', function () {
+    if (!track || !track.cover || coverImg.getAttribute('src') !== track.cover) return;
     coverImg.hidden = true;
     coverFallback.hidden = false;
   });

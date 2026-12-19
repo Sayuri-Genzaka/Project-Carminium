@@ -87,6 +87,15 @@
   var FLY_OUT_EASE = 'cubic-bezier(0.3, 0, 0.8, 0.15)';
   var FLY_IN_EASE = 'cubic-bezier(0.3, 1.25, 0.44, 1)';
   var flyGen = 0;
+  var flyPendingTrack = null;
+  var flyOutAnims = [];
+  function cancelFlyOutAnims(list) {
+    var target = list || flyOutAnims;
+    for (var i = 0; i < target.length; i++) {
+      try { target[i].cancel(); } catch (e) { }
+    }
+    if (target === flyOutAnims) flyOutAnims = [];
+  }
   function flyItems() {
     return [
       { el: els.cover, delay: 0 },
@@ -104,6 +113,10 @@
       : 'transparent';
   }
   function applyTrack(next) {
+    // 直接落内容就作废还在路上的飞入动画，否则它的收尾会用旧曲目盖回来。
+    flyGen++;
+    flyPendingTrack = null;
+    cancelFlyOutAnims();
     track = next || null;
     var lastTrackId = track ? track.id : null;
     duration = track ? Number(track.duration_ms) || 0 : 0;
@@ -113,12 +126,25 @@
     els.artist.textContent = track ? (track.artist || App.i18n.t('common.unknownArtist')) : '—';
     markJpKana(els.artist);
     els.coverImg.hidden = true;
+    els.coverImg.onload = null;
+    els.coverImg.onerror = null;
     els.coverImg.removeAttribute('src');
     els.coverIcon.hidden = false;
     els.tint.style.background = 'transparent';
     if (track && track.has_cover) {
-      els.coverImg.onload = function () { els.coverImg.hidden = false; els.coverIcon.hidden = true; setTintFromImage(els.coverImg); };
-      els.coverImg.onerror = function () { els.coverImg.hidden = true; els.coverIcon.hidden = false; els.tint.style.background = 'transparent'; };
+      var trackId = track.id;
+      els.coverImg.onload = function () {
+        if (!track || track.id !== trackId) return;
+        els.coverImg.hidden = false;
+        els.coverIcon.hidden = true;
+        setTintFromImage(els.coverImg);
+      };
+      els.coverImg.onerror = function () {
+        if (!track || track.id !== trackId) return;
+        els.coverImg.hidden = true;
+        els.coverIcon.hidden = false;
+        els.tint.style.background = 'transparent';
+      };
       els.coverImg.crossOrigin = 'anonymous';
       els.coverImg.src = coverBase + '/cover/' + encodeURIComponent(track.id) + '?size=1024';
     }
@@ -128,6 +154,8 @@
   }
   function playTrackFly(next) {
     var myGen = ++flyGen;
+    // 动画期间可能又换了歌：记下最新那首，收尾时按它重绘。
+    flyPendingTrack = next;
     var items = flyItems();
     var outAnims = items.map(function (it) {
       return it.el.animate([
@@ -135,9 +163,15 @@
         { transform: 'translateY(-32%)', opacity: 0 }
       ], { duration: 170, delay: Math.round(it.delay * 0.4), easing: FLY_OUT_EASE, fill: 'forwards' });
     });
+    flyOutAnims = outAnims;
     Promise.all(outAnims.map(function (a) { return a.finished.catch(function () {}); })).then(function () {
-      if (myGen !== flyGen) return;
-      applyTrack(next);
+      if (myGen !== flyGen) {
+        cancelFlyOutAnims(outAnims);
+        return;
+      }
+      var target = flyPendingTrack || next;
+      flyPendingTrack = null;
+      applyTrack(target);
       items.forEach(function (it) {
         it.el.getAnimations().forEach(function (a) { a.cancel(); });
         it.el.animate([
@@ -150,7 +184,8 @@
   function updateTrack(next) {
     var isNewTrack = !!next && track && next.id != null && next.id !== track.id;
     var reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-    if (isNewTrack && !reduced) playTrackFly(next);
+    // 隐藏/最小化时没有帧，Web Animations 的 finished 不会 resolve，封面会一直停在旧曲目
+    if (isNewTrack && !reduced && !document.hidden) playTrackFly(next);
     else applyTrack(next);
   }
   function updateState(next) {
@@ -187,6 +222,8 @@
     // 日语 UI 字体开关（字段里出现假名时整段换成日文字体）
     var jpOn = r.classList.contains('jp-ui-font');
     root.classList.toggle('jp-ui-font', jpOn);
+    // 与主窗一致：内置字体规则集时曲目信息用圆体
+    root.classList.toggle('font-default', r.classList.contains('font-default'));
     markJpKana(els.title);
     markJpKana(els.artist);
   }

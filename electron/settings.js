@@ -65,6 +65,8 @@ const DEFAULTS = {
   smtc_lyrics: false,
 
   taskbar_thumb_controls: true,
+  // 任务栏悬停预览：开启时用专辑封面替换实时窗口缩略图
+  taskbar_cover_preview: true,
   // 关闭主窗口＝收进系统托盘继续播放（后台常驻）。托盘菜单由 electron/tray.js 自绘。
   background_tray: true,
   tray_hint_shown: false,
@@ -135,16 +137,7 @@ const DEFAULTS = {
   spatial_tail: 60,
 
   vbe_enabled: false,
-  vbe_amount: 52,
-  vbe_cutoff: 120,
-  vbe_harm_low: 120,
-  vbe_harm_high: 400,
-  vbe_attack: 8,
-  vbe_release: 120,
-  vbe_min_gain: 0.08,
-  vbe_oversample: 2,
-  vbe_adaptive: true,
-  vbe_drive: 2.2,
+  vbe_amount: 50,
   // Background scans and remote refreshes can be expensive, so opt in.
   library_auto_refresh: false,
   library_auto_watch: true,
@@ -176,7 +169,7 @@ function normalizeLegacySettings(data) {
     data.automix = true;
     migrated = true;
   }
-  for (const legacy of ['automix_v2', 'automix_wsola', 'gapless']) {
+  for (const legacy of ['automix_v2', 'automix_wsola', 'gapless', 'vbe_cutoff']) {
     if (legacy in data) {
       delete data[legacy];
       migrated = true;

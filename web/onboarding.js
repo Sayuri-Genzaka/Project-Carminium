@@ -54,11 +54,14 @@
   }
 
   var LANGUAGES = [
-    { value: 'zh-CN', native: '简体中文',  english: 'Simplified Chinese' },
-    { value: 'zh-TW', native: '繁體中文',  english: 'Traditional Chinese' },
-    { value: 'ja',    native: '日本語',    english: 'Japanese' },
-    { value: 'en',    native: 'English',   english: 'English' },
-    { value: 'ru',    native: 'Русский',   english: 'Russian' },
+    { value: 'zh-CN', native: '简体中文',        english: 'Simplified Chinese' },
+    { value: 'zh-TW', native: '繁體中文（台灣）', english: 'Traditional Chinese (Taiwan)' },
+    { value: 'zh-HK', native: '繁體中文（香港）', english: 'Traditional Chinese (Hong Kong)' },
+    { value: 'ja',    native: '日本語',          english: 'Japanese' },
+    { value: 'ko',    native: '한국어',          english: 'Korean' },
+    { value: 'en',    native: 'English',        english: 'English' },
+    { value: 'fr',    native: 'Français',       english: 'French' },
+    { value: 'ru',    native: 'Русский',        english: 'Russian' },
   ];
 
   var COLOR_SCHEMES = [
@@ -350,8 +353,11 @@
   var WELCOME_LANGS = [
     { welcome: '欢迎使用',         next: '下一步' },
     { welcome: '歡迎使用',         next: '下一步' },
+    { welcome: '歡迎使用',         next: '下一步' },
     { welcome: 'ようこそ',         next: '次へ' },
+    { welcome: '환영합니다',       next: '다음' },
     { welcome: 'Welcome',          next: 'Next' },
+    { welcome: 'Bienvenue',        next: 'Suivant' },
     { welcome: 'Добро пожаловать', next: 'Далее' },
   ];
   var _typingTimer = null;

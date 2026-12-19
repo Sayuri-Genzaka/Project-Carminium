@@ -464,7 +464,7 @@ owner_email: params.owner_email || null,
     const list = document.getElementById('playlist-track-list');
     if (!list) return;
     const currentId = App.state.currentTrack ? App.state.currentTrack.id : null;
-    list.querySelectorAll('.vl-track-row-wrapper, [data-track-id]').forEach(function (el) {
+    list.querySelectorAll('.track-row').forEach(function (el) {
       if (el.dataset.trackId === currentId) {
         el.classList.add('playing');
       } else {

@@ -57,9 +57,12 @@
               sub: _t('settings.language.sub'),
               options: [
                 { value: 'zh-CN', label: '简体中文(Simplified Chinese)' },
-                { value: 'zh-TW', label: '繁體中文(Traditional Chinese,Taiwan)' },
+                { value: 'zh-TW', label: '繁體中文（台灣）(Traditional Chinese, Taiwan)' },
+                { value: 'zh-HK', label: '繁體中文（香港）(Traditional Chinese, Hong Kong)' },
                 { value: 'ja', label: '日本語(Japanese)' },
+                { value: 'ko', label: '한국어(Korean)' },
                 { value: 'en', label: 'English(English)' },
+                { value: 'fr', label: 'Français(French)' },
                 { value: 'ru', label: 'Русский(Russian)' },
               ],
               onApply: function (val) { _applyLanguage(val); },
@@ -882,6 +885,12 @@
               bind: 'taskbar_thumb_controls',
               label: _t('settings.thumbar.label'),
               sub: _t('settings.thumbar.sub'),
+            },
+            {
+              type: 'toggle',
+              bind: 'taskbar_cover_preview',
+              label: _t('settings.taskbarCoverPreview.label'),
+              sub: _t('settings.taskbarCoverPreview.sub'),
             },
             {
               type: 'toggle',
@@ -3006,11 +3015,15 @@
 
   function _applyUiFont(val) {
     var root = document.documentElement;
-    if (val && val.trim()) {
-      root.style.setProperty('--ui-font', val.trim());
+    var trimmed = val && val.trim ? val.trim() : '';
+    if (trimmed) {
+      root.style.setProperty('--ui-font', trimmed);
     } else {
       root.style.removeProperty('--ui-font');
     }
+    // 与 app.js 同一口径：内置规则集才挂 font-default，自定义字体不换圆体
+    var def = App.utils && App.utils.DEFAULT_FONT_STACK;
+    root.classList.toggle('font-default', !trimmed || trimmed === def);
   }
 
   function _applyLyricsFont(val) {

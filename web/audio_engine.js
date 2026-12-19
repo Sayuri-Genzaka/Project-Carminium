@@ -66,18 +66,9 @@
       this._vbeEnabled = false;
 
       // 虚拟低音的 DSP 在原生引擎（carminium_audio.dll）里，渲染侧只负责把
-      // 参数通过 IPC 送过去。这里保留一份镜像，用于音量/余量估算和重连后重发。
+      // 参数通过 IPC 送过去。这里保留一份镜像，用于重连后重发。
       this._vbeParams = {
-        amount: 0.52,
-        cutoff_hz: 120,
-        harm_low_hz: 120,
-        harm_high_hz: 400,
-        attack_ms: 8,
-        release_ms: 120,
-        min_gain: 0.08,
-        oversample: 2,
-        adaptive: true,
-        drive: 2.2,
+        amount: 0.50,
       };
 
       this._compressor = null;
@@ -120,6 +111,12 @@
       this._fadeSuspendAt = null;
       this._FADE_OUT_SEC = 0.14;
       this._FADE_IN_SEC = 0.20;
+
+      // 暂停/恢复同步：暂停时用原生设备真正停下的位置冻结进度，恢复时等设备
+      // 真正起播（resume_started）后再按原生位置校准显示延迟。
+      this._resumeSync = null;
+      this._earlyResumeStarted = null;
+      this._pausedPositionMs = null;
 
       this._SAFETY_MAX_GAIN = 0.398;
 
@@ -222,6 +219,7 @@
       this._tempoDiagLogged = false;
 
       this._userRate = 1.0;
+      this._userPitch = 1.0;
 
       this._crossfadeOutNode = null;
 
@@ -248,21 +246,32 @@
       this._dllBufferLatencyMs = 0;
       // 平滑后的原生缓冲延迟（-1 = 还没收到第一次上报）
       this._dllLatencySmoothed = -1;
+      // 主进程最近一次上报的原生缓冲水位（未平滑），校准延迟估计的基准
+      this._lastDllLatencyRaw = null;
+      // 固定延迟补偿：把“估算延迟”与“渲染消耗差 - 原生位置”之间的结构性
+      // 误差（输出管线的累积器/设备延迟）一次性校准掉，避免每首歌开头和每次
+      // 暂停续播后进度条持续领先或落后于实际声音。
+      this._latencyCalibrationMs = 0;
+      // 是否已经做过一次实测校准（只有暂停续播的 resume_started 会给到原生播放位置）
+      this._latencyCalibrated = false;
 
       this._xfadeAnchor = null;
 
       // ── 人声控制 ──────────────────────────────────────────────────────
-      // 两种实现共用一条链路：中置提取是实时 DSP（永远可用），端侧模型分离结果
-      // 覆盖上来后切到「伴奏 + 人声 stem」双源播放。模型不可用/资源不足时只保留中置提取。
+      // 两种实现共用一条链路：中置提取是实时 DSP（永远可用），端侧模型分离在 worker
+      // 里从当前播放位置起逐块流式处理，先算出的部分先接管播放。模型不可用/资源不足
+      // 时只保留中置提取。
       this._vocalControlEnabled = false;
       this._vocalVolume = 1;          // 0..1，1 = 原样
       this._vocalChain = null;        // 中置提取节点组（ctx 重建后要重新建）
       this._vocalStereo = true;       // 单声道素材不做中置提取（会把左右算错）
-      this._vocalStems = null;        // { vocals, instrumental }（AudioBuffer）
-      this._vocalAux = null;          // 模型人声轨的播放源 { source, gain }
-      // 流式下的模型人声：两个 stem 的 WAV 按块读进「伴奏主节点 + 人声节点」，
-      // 播放侧不再持有整轨 PCM。主进程的原曲 PCM 此时直接丢弃且不再确认，
-      // 在途窗口自然顶满、ffmpeg 自动暂停。
+      this._vocalStems = null;        // 旧整轨 stem 缓冲（保留字段但不再使用）
+      this._vocalAux = null;
+      // 分离任务（尚未切到 stem 播放时也存在）：{ handle, chunks, producedEnd, speed, ... }
+      this._vocalJob = null;
+      this._vocalMonitorTimer = null;
+      // 已经切到模型 stem 播放时的状态：伴奏走主节点、人声走独立节点，均由 worker
+      // 输出按块喂入；主进程的原曲 PCM 此时直接丢弃且不再确认，ffmpeg 自己会停。
       this._vocalStream = null;
       this._vocalStreamToken = 0;
       this._vocalTrackId = '';
@@ -309,12 +318,18 @@
         latencyHint: 'playback',
       };
 
-      if (this._nullSink) ctxOpts.sinkId = { type: 'none' };
+      // Windows 下 Chromium 的 WASAPI 输出流会注册 IAudioSessionControl 通知；
+      // 切换输出设备/独占模式重建 AudioContext 时该 COM 对象会在 Chromium 侧泄漏。
+      // 实际出声走原生 WASAPI，这里的 AudioContext 只负责音频图运算，统一用静音 sink
+      // 避免 Chromium 再打开一条硬件输出流。
+      const _isWin = ((window.__electronAPI && window.__electronAPI.platform) || '') === 'win32';
+      if (this._nullSink || _isWin) ctxOpts.sinkId = { type: 'none' };
       this._ctx = new AudioContext(ctxOpts);
       this._initPromise = (async () => {
         const workletBase = 'worklets/';
         // spatial_core 必须先进全局：两个 worklet 都直接引用 SpatialCore
         await this._ctx.audioWorklet.addModule('spatial_core.js');
+        await this._ctx.audioWorklet.addModule(workletBase + 'tempo_pitch_dsp.js');
         await Promise.all([
           this._ctx.audioWorklet.addModule(workletBase + 'output-capture-processor.js'),
           this._ctx.audioWorklet.addModule(workletBase + 'streaming-pcm-processor.js'),
@@ -520,6 +535,11 @@
       this._vocalChain = null;
       this._vocalAux = null;
       this._eqBandGains = new Array(16).fill(0);
+      this._latencyCalibrationMs = 0;
+      this._latencyCalibrated = false;
+      this._lastDllLatencyRaw = null;
+      this._dllLatencySmoothed = -1;
+      this._dllBufferLatencyMs = 0;
     }
 
     // 主进程在解码前会告知真实声道数与布局；节点按这个数建，通道数变了就重建。
@@ -742,6 +762,8 @@
           layout: fmt.layout || '',
           params: this._spatialParams,
           sampleRate: this._ctx.sampleRate,
+          tempo: this._userRate,
+          pitch: this._userPitch,
         },
       });
       node.__channels = fmt.channels || 2;
@@ -767,8 +789,9 @@
             }
           }
           if (data.type === 'position') {
-            self._streamingConsumedFrames = data.consumedFrames;
+            self._streamingConsumedFrames = (data.sourceFrames != null) ? data.sourceFrames : data.consumedFrames;
             self._notifyConsumed('current', data.consumedFrames);
+            if (self._vocalStream) self._vocalWakeStream();
           }
 
           if (data.type === 'flow_pause' || data.type === 'flow_resume') {
@@ -787,7 +810,7 @@
             self._nextStreamingEnded = true;
           }
           if (data.type === 'position') {
-            self._nextStreamingConsumedFrames = data.consumedFrames;
+            self._nextStreamingConsumedFrames = (data.sourceFrames != null) ? data.sourceFrames : data.consumedFrames;
             self._notifyConsumed('next', data.consumedFrames);
           }
 
@@ -847,7 +870,7 @@
       if (cached) {
         this._currentBuffer = cached;
         this._vocalStereo = cached.numberOfChannels >= 2;
-        this._vocalStems = this._cachedStemsFor(filePath);
+        this._vocalStems = null;
         this._applyVocalRouting();
         this._isPlaying = true;
         this._createAndStartSource(cached, seekOffsetMs || 0, gen, true);
@@ -868,7 +891,7 @@
 
         this._currentBuffer = audioBuffer;
         this._vocalStereo = audioBuffer.numberOfChannels >= 2;
-        this._vocalStems = this._cachedStemsFor(filePath);
+        this._vocalStems = null;
         this._applyVocalRouting();
         this._cache.set(filePath, audioBuffer);
         this._isPlaying = true;
@@ -893,6 +916,7 @@
       this._resumeAfterLoad = false;
       this._isPaused = paused;
       if (paused) {
+        this._pausedPositionMs = this._seekOffsetMs;
         // 以暂停态起步：主增益先钉到 0，之后 resume() 才有 0→1 的淡入
         this._rampFade(0, 0);
         if (this._ctx) this._ctx.suspend();
@@ -975,8 +999,7 @@
       this._sourceStartCtxTime = this._ctx.currentTime;
       this._streamingSwitchPending = false;
       this._streamingStartedAt = performance.now();
-      // 流式路径拿不到整轨 buffer：stem 改走分块喂入（见 _startVocalStemStream），
-      // 所以这里不再把模型人声判死，只在分离结果就绪前用中置提取。
+      // 分离在 worker 里从当前位置起流式处理，结果就绪前先用中置提取。
       this._vocalStems = null;
       this._vocalStereo = (this._sourceFormat.main.channels || 2) >= 2;
       this._applyVocalRouting();
@@ -1029,15 +1052,11 @@
     }
 
     _createAndStartSource(buffer, offsetMs, generation, isMain) {
-      // 模型分离就绪时主源放伴奏，人声另起一路 aux 单独控音量
-      var stems = (isMain && this._vocalControlEnabled && this._vocalStems &&
-        this._vocalStems.instrumental) ? this._vocalStems : null;
-      var playBuffer = stems ? stems.instrumental : buffer;
-      const source = new AudioBufferSourceNode(this._ctx, { buffer: playBuffer });
+      const source = new AudioBufferSourceNode(this._ctx, { buffer: buffer });
       const gain = this._ctx.createGain();
       gain.gain.value = this._effectiveVolume();
 
-      this._connectDeckSource(source, gain, playBuffer);
+      this._connectDeckSource(source, gain, buffer);
       gain.connect(this._effectsInput || this._outputNode);
 
       const offsetSec = (offsetMs || 0) / 1000;
@@ -1054,8 +1073,6 @@
 
         this._tlSeed(this._sourceStartCtxTime, offsetMs || 0, this._userRate);
         this._xfadeAnchor = null;
-
-        if (stems) this._startVocalAux(stems.vocals, offsetMs || 0);
       }
 
       source.onended = () => {
@@ -1078,7 +1095,13 @@
     }
 
     setUserRate(rate) {
-      rate = Math.max(0.5, Math.min(2.0, parseFloat(rate) || 1.0));
+      return this.setTempo(rate);
+    }
+
+    // 播放速度（tempo）：流式路径交给 worklet 做保持音高的时间伸缩；
+    // 整曲缓冲路径（无 FFmpeg / 关闭流式解码时）仍用 playbackRate 兜底。
+    setTempo(tempo) {
+      var rate = Math.max(0.5, Math.min(2.0, parseFloat(tempo) || 1.0));
       if (this._ctx && this._currentSource && this._currentSource.playbackRate) {
         var now = this._ctx.currentTime;
 
@@ -1095,12 +1118,42 @@
         if (this.onPositionTick) this.onPositionTick(this.getCurrentPositionMs());
       }
       this._userRate = rate;
+      this._pushTempoPitch();
+    }
+
+    // 音高倍率（pitch）：1.0 为原调，0.5 = 低八度，2.0 = 高八度。
+    setPitch(pitch) {
+      var p = Math.max(0.5, Math.min(2.0, parseFloat(pitch) || 1.0));
+      this._userPitch = p;
+      this._pushTempoPitch();
+    }
+
+    setTempoPitch(tempo, pitch) {
+      var rate = Math.max(0.5, Math.min(2.0, parseFloat(tempo) || 1.0));
+      var p = Math.max(0.5, Math.min(2.0, parseFloat(pitch) || 1.0));
+      this.setTempo(rate);
+      this.setPitch(p);
+    }
+
+    _pushTempoPitch() {
+      var msg = { type: 'tempo_pitch', tempo: this._userRate, pitch: this._userPitch };
+      var nodes = [this._currentStreamingNode, this._nextStreamingNode];
+      if (this._vocalStream && this._vocalStream.vocalsNode) nodes.push(this._vocalStream.vocalsNode);
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if (!n) continue;
+        try { n.port.postMessage(msg); } catch (_) {}
+      }
     }
 
     get userRate() { return this._userRate; }
+    get userPitch() { return this._userPitch; }
 
     stop() {
       var wasCrossfading = this._crossfadeActive;
+      this._cancelResumeSync();
+      this._earlyResumeStarted = null;
+      this._pausedPositionMs = null;
       this._fadeSuspendAt = null;      // 作废还没落地的 suspend
       if (this._fadeSuspendTimer) {
         clearTimeout(this._fadeSuspendTimer);
@@ -1121,15 +1174,13 @@
       this._safeDisconnect(this._currentGain);
       this._safeDisconnect(this._nextGain);
 
-      this._disposeStreamingNode(this._currentStreamingNode, this._currentStreamingGain);
-      this._disposeStreamingNode(this._nextStreamingNode, this._nextStreamingGain);
-
       this._vbeInvoke('reset_vbe');
 
       this.notifyMainPromoted();
-      this._stopVocalStemStream({ restore: false });
-      this._stopVocalAux();
-      this._vocalStems = null;
+      this._stopVocalAll();
+
+      this._disposeStreamingNode(this._currentStreamingNode, this._currentStreamingGain);
+      this._disposeStreamingNode(this._nextStreamingNode, this._nextStreamingGain);
 
       this._discardPendingPcm(this._pendingStreamingPcm, 'current');
       this._discardPendingPcm(this._pendingNextStreamingPcm, 'next');
@@ -1187,15 +1238,76 @@
       }
     }
 
-    pause() {
+    pause(pausedPositionMs) {
       if (this._isPlaying && !this._isPaused && this._ctx) {
         this._isPaused = true;
+        this._cancelResumeSync();
+        this._earlyResumeStarted = null;
         this._stopPositionTimer();
+        // 原生设备已经停在了它自己消费到的位置：进度显示必须冻结在同一个点，
+        // 而不是停在渲染侧「多消费了一段淡出/预缓冲」的坐标上。
+        if (typeof pausedPositionMs === 'number' && isFinite(pausedPositionMs)) {
+          this._pausedPositionMs = Math.max(0, pausedPositionMs);
+          if (this.onPositionTick) this.onPositionTick(Math.round(this._pausedPositionMs));
+        } else if (this._pausedPositionMs == null) {
+          this._pausedPositionMs = this.getCurrentPositionMs();
+        }
         this._fadeOutAndSuspend();
         return;
       }
       // 还在加载（初始化/解码）时收到暂停：加载完成后再落实。
       if (this._loadInFlight) this._resumeAfterLoad = false;
+    }
+
+    _cancelResumeSync() {
+      var sync = this._resumeSync;
+      if (!sync) return;
+      if (sync.timer) clearTimeout(sync.timer);
+      this._resumeSync = null;
+    }
+
+    // 恢复起播时用原生设备位置校准显示延迟：raw 是渲染侧未补偿的进度
+    // （已包含预缓冲/淡出尾巴/输出管线），played 是原生设备真正播到的内容位置。
+    // 两者的差就是此刻真实的「渲染领先量」，把它折算进固定补偿，后续两边以
+    // 相同速率推进就能一直对齐。
+    _calibrateOutputLatency(rawPositionMs, playedPositionMs) {
+      var raw = Number(rawPositionMs);
+      var played = Number(playedPositionMs);
+      if (!isFinite(raw) || !isFinite(played)) return;
+      var desired = Math.max(0, raw - played);
+      var outLat = this._ctxOutputLatencyMs();
+      var refDll = (typeof this._lastDllLatencyRaw === 'number' && isFinite(this._lastDllLatencyRaw))
+        ? Math.max(0, this._lastDllLatencyRaw)
+        : Math.max(0, this._dllLatencySmoothed >= 0 ? this._dllLatencySmoothed : this._dllBufferLatencyMs);
+      // 直接把平滑值钉到最近一次真实水位，保证基准项与校准时刻一致；
+      // 之后主进程继续上报的水位变化仍会被平滑跟踪。
+      this._dllLatencySmoothed = refDll;
+      this._dllBufferLatencyMs = refDll;
+      this._latencyCalibrationMs = desired - (refDll + 100 + outLat);
+      this._latencyCalibrated = true;
+      this._posHighWater = -1;
+    }
+
+    _finishResumeSync(nativePositionMs) {
+      var sync = this._resumeSync;
+      if (!sync) return;
+      if (sync.timer) clearTimeout(sync.timer);
+      this._resumeSync = null;
+      var target = (typeof nativePositionMs === 'number' && isFinite(nativePositionMs))
+        ? Math.max(0, nativePositionMs) : sync.positionMs;
+      var raw = this.getRenderPositionMs();
+      this._calibrateOutputLatency(raw, target);
+      if (this.onPositionTick) this.onPositionTick(Math.round(target));
+      this._startPositionTimer();
+    }
+
+    notifyResumeStarted(token, nativePositionMs) {
+      if (this._resumeSync && (token == null || token === this._resumeSync.token)) {
+        this._finishResumeSync(nativePositionMs);
+        return;
+      }
+      // 事件可能先于 resume 命令到达同一个渲染主线程：先记下，resume 时消费。
+      this._earlyResumeStarted = { token: token, positionMs: nativePositionMs };
     }
 
     // 主音量包络的当前值：按自己排的曲线算，不依赖 AudioParam.value 的读取语义。
@@ -1305,7 +1417,7 @@
       this._rampFade(1, this._FADE_IN_SEC);
     }
 
-    resume(restreamPositionMs) {
+    resume(restreamPositionMs, resumePositionMs, resumeToken) {
       if (this._isPlaying && this._isPaused && this._ctx) {
         this._isPaused = false;
         if (typeof restreamPositionMs === 'number' && this._currentStreamingNode && !this._vocalStream) {
@@ -1320,6 +1432,34 @@
           this._streamingBaselinePending = true;
           this._ackSentFrames.main = 0;
         }
+        this._cancelResumeSync();
+        var early = this._earlyResumeStarted;
+        this._earlyResumeStarted = null;
+        var hasAnchor = typeof resumePositionMs === 'number' && isFinite(resumePositionMs);
+        if (hasAnchor) {
+          var sync = {
+            token: (resumeToken === undefined ? 0 : resumeToken),
+            positionMs: Math.max(0, resumePositionMs),
+            timer: null,
+          };
+          this._resumeSync = sync;
+          this._pausedPositionMs = sync.positionMs;
+          // 声音还没真正开始（重起解码器时还有约 800ms 预滚）：进度先钉在暂停点，
+          // 等 resume_started 再按原生位置校准并启动计时器，避免预滚期间进度空跑。
+          if (this.onPositionTick) this.onPositionTick(Math.round(sync.positionMs));
+          this._fadeInAndResume();
+          if (early && early.token === sync.token) {
+            this._finishResumeSync(early.positionMs);
+          } else {
+            var self = this;
+            sync.timer = setTimeout(function () {
+              if (self._resumeSync !== sync) return;
+              self._resumeSync = null;
+              self._startPositionTimer();
+            }, 1200);
+          }
+          return;
+        }
         this._startPositionTimer();
         this._fadeInAndResume();
         return;
@@ -1333,7 +1473,15 @@
       if (this._currentBuffer) {
         positionMs = Math.min(positionMs, this._currentBuffer.duration * 1000);
       }
+      // 模型分离中的旧任务与旧位置绑定，seek 后直接作废，落到新位置再重新开始
+      var hadVocalStream = !!this._vocalStream;
+      if (hadVocalStream || this._vocalJob) {
+        this._cancelVocalJob();
+        if (hadVocalStream) this._teardownVocalStream();
+      }
       this._stopExpansionEffect();
+      this._cancelResumeSync();
+      this._earlyResumeStarted = null;
 
       var liveDeck = (!this._currentBuffer && this._currentStreamingGain) ? this._currentStreamingGain : null;
       this._disposeWash(this._currentWash, liveDeck);
@@ -1370,19 +1518,13 @@
       this._nextStreamingPrimed = false;
 
       if (!this._currentBuffer && this._currentStreamingNode) {
-        if (this._vocalStream) {
-          // stem 接管中：主进程的原曲流不用动，让 stem 直接从新位置继续读
-          this._vbeInvoke('reset_vbe');
-          this._restartVocalStemStreamAt(positionMs);
-          this._stopPositionTimer();
-          return;
-        }
         // clear 会丢掉节点里已缓冲的 PCM：先把这部分确认给主进程
         this._ackResidue('current');
         this._currentStreamingNode.port.postMessage({ type: 'clear' });
 
         this._vbeInvoke('reset_vbe');
         this._seekOffsetMs = positionMs;
+        this._pausedPositionMs = positionMs;
         this._posHighWater = -1;   // 重锚：让下一次取值直接落在扣过延迟的真实位置
         this._streamingConsumedFrames = 0;
         this._sourceStartCtxTime = this._ctx.currentTime;
@@ -1390,6 +1532,14 @@
 
         this._streamingBaselinePending = true;
         this._stopPositionTimer();
+        // stem 接管期间主路原曲 PCM 一直被丢弃，主进程窗口可能停在未确认状态；
+        // 显式重启一次主解码器，重置窗口并从新位置重新推 PCM。
+        if (hadVocalStream && window.__electronAPI && typeof window.__electronAPI.invoke === 'function') {
+          try { window.__electronAPI.invoke('audio_decoder_restart', Math.round(positionMs)).catch(function () { }); } catch (_) { }
+        }
+        // 暂停态拖动进度条时也要立刻把新位置推给界面
+        if (this.onPositionTick) this.onPositionTick(Math.round(positionMs));
+        if (this._vocalControlEnabled) this._beginVocalSeparation();
         return;
       }
 
@@ -1398,6 +1548,12 @@
       }
 
       const wasPlaying = this._isPlaying && !this._isPaused;
+      // 自然播完后引擎会把 _isPlaying 置为 false，但缓冲仍保留；单曲循环的
+      // seek(0) 就是从这种「已播完」状态重新起播。不恢复播放态的话，源虽然
+      // 在响，getCurrentPositionMs() 却一直返回 _seekOffsetMs（0），进度会
+      // 整轮卡在 0:00。
+      const restartFromEnd = !this._isPlaying && !this._isPaused;
+      if (restartFromEnd) this._isPlaying = true;
 
       this._stopVocalAux();
       this._safeStopSource(this._currentSource);
@@ -1408,6 +1564,7 @@
       this._vbeInvoke('reset_vbe');
 
       this._seekOffsetMs = positionMs;
+      this._pausedPositionMs = positionMs;
       const gen = ++this._generation;
       this._createAndStartSource(this._currentBuffer, positionMs, gen, true);
 
@@ -1415,12 +1572,13 @@
       // 时旧位置覆盖用户刚拖动的位置。
       if (this.onPositionTick) this.onPositionTick(Math.round(positionMs));
 
-      if (wasPlaying) {
+      if (wasPlaying || restartFromEnd) {
         this._resumeContext();
         this._startPositionTimer();
       }
 
       this._scheduleGaplessSwitch();
+      if (this._vocalControlEnabled) this._beginVocalSeparation();
     }
 
     _effectiveVolume() {
@@ -2827,7 +2985,7 @@
           }
         }
         if (data.type === 'position') {
-          self._streamingConsumedFrames = data.consumedFrames;
+          self._streamingConsumedFrames = (data.sourceFrames != null) ? data.sourceFrames : data.consumedFrames;
           self._notifyConsumed('current', data.consumedFrames);
         }
         if (data.type === 'dropped') {
@@ -2857,6 +3015,7 @@
       return !!(plan && (plan.seamless || plan.gaplessFallback) && this._crossfadeEnabled &&
         this._currentBuffer && this._nextBuffer && !this._nextIsStreaming &&
         Math.abs((this._userRate || 1) - 1) < 1e-6 &&
+        Math.abs((this._userPitch || 1) - 1) < 1e-6 &&
         !this._crossfadeActive && !this._pendingBufferToStreamingCrossfade &&
         this._isPlaying && !this._isPaused);
     }
@@ -3124,32 +3283,46 @@
       return this._tlPos;
     }
 
-    _currentLatencyMs() {
-      var total = this._dllBufferLatencyMs + 100;
+    _ctxOutputLatencyMs() {
+      var v = 0;
       if (this._ctx && this._ctx.outputLatency) {
-        total += Math.round(this._ctx.outputLatency * 1000);
+        v = Math.round(this._ctx.outputLatency * 1000);
       } else if (this._ctx && this._ctx.baseLatency) {
-        total += Math.round(this._ctx.baseLatency * 1000);
+        v = Math.round(this._ctx.baseLatency * 1000);
       }
-      // 上限保护：设备被暂停/独占失败时 outputLatency 会飙到秒级，
-      // 全量扣掉会让 UI 进度"冻住"，并且让 AutoMix 的触发点被无限推迟
-      // （getCurrentPositionMs 是所有触发判断的唯一输入）。
-      if (total > 800) {
+      // 单项也设上限：设备异常时 outputLatency 会飙到秒级，不能全量扣掉
+      if (!(v >= 0)) v = 0;
+      if (v > 500) v = 500;
+      return v;
+    }
+
+    _currentLatencyMs() {
+      var total = this._dllBufferLatencyMs + 100 + this._ctxOutputLatencyMs()
+        + (this._latencyCalibrationMs || 0);
+      if (!(total >= 0)) total = 0;
+      // 上限保护：设备暂停/独占失败时延迟会异常膨胀，全量扣掉会让进度"冻住"。
+      // 上限必须高于真实的原生预滚缓冲（800ms 预滚 + 输出累积 + 设备延迟），
+      // 否则校准后的正常延迟也会被截断，进度条会永久领先真实声音。
+      if (total > 2000) {
         if (!this._latencyClampWarned) {
           this._latencyClampWarned = true;
-          console.warn('[AudioEngine] latency compensation clamped:', total, 'ms → 800ms');
+          console.warn('[AudioEngine] latency compensation clamped:', total, 'ms → 2000ms');
         }
-        total = 800;
+        total = 2000;
       }
-      return Math.max(0, total);
+      return total;
     }
 
     getCurrentPositionMs() {
+      if (this._resumeSync) return this._resumeSync.positionMs;
+      if (this._isPaused && typeof this._pausedPositionMs === 'number') {
+        return Math.max(0, this._pausedPositionMs);
+      }
       if (!this._isPlaying) return this._seekOffsetMs;
       var latency = this._currentLatencyMs();
       var pos = -1;
 
-      if (!this._currentBuffer && this._currentStreamingNode) {
+      if ((!this._currentBuffer || this._vocalStream) && this._currentStreamingNode) {
         var elapsedMs = (this._streamingConsumedFrames / this._ctx.sampleRate) * 1000;
         pos = this._seekOffsetMs + elapsedMs - latency;
       } else if (this._ctx) {
@@ -3174,7 +3347,7 @@
     // 一段输出延迟；拿 getCurrentPositionMs() 会把这延迟算两遍。
     getRenderPositionMs() {
       if (!this._isPlaying) return this._seekOffsetMs;
-      if (!this._currentBuffer && this._currentStreamingNode && this._ctx) {
+      if ((!this._currentBuffer || this._vocalStream) && this._currentStreamingNode && this._ctx) {
         return this._seekOffsetMs + (this._streamingConsumedFrames / this._ctx.sampleRate) * 1000;
       }
       return this._ctx ? this._tlPositionNow() : this._seekOffsetMs;
@@ -3185,6 +3358,7 @@
         positionMs: Math.round(this.getCurrentPositionMs()),
         durationMs: this._currentDurationMs || 0,
         rate: this._userRate,
+        pitch: this._userPitch,
         playing: this._isPlaying,
         paused: this._isPaused,
         crossfading: this._crossfadeActive,
@@ -3202,6 +3376,7 @@
 
     setDllBufferLatency(ms) {
       var v = Math.max(0, Number(ms) || 0);
+      this._lastDllLatencyRaw = v;
       // 原生缓冲水位逐块抖动：每推一块 PCM 就更新一次，设备消费又是突发式的。
       // 进度 = 渲染位置 − 延迟，直接拿瞬时水位去扣，进度条会跟着缓冲一起跳。
       // 这里只保留趋势，且**下降跟得快、上升跟得慢**：
@@ -3227,6 +3402,39 @@
     // 视觉律动要对齐"听到的声音"时也用它（now_playing 的 _beatCompensationMs）。
     getOutputLatencyMs() {
       try { return this._currentLatencyMs(); } catch (e) { return 0; }
+    }
+
+    // 给视觉律动用的实时输出延迟：原生环形缓冲直接用主进程最近一次上报的原始水位，
+    // 不走 `_dllBufferLatencyMs` 那套为了保护进度条不往回跳的慢速平滑
+    // （它上涨时每次上报最多只加 3ms，缓冲水位一旦跳高要二三十秒才追得上，
+    // 期间律动/视觉会一直和听到的声音错开）。这里拿到的是当前真实排队量，
+    // 卡顿后能立刻重新对齐；上限与 `_currentLatencyMs` 一致。
+    getBeatOutputLatencyMs() {
+      try {
+        var dll = (typeof this._lastDllLatencyRaw === 'number' && isFinite(this._lastDllLatencyRaw))
+          ? Math.max(0, this._lastDllLatencyRaw)
+          : Math.max(0, this._dllBufferLatencyMs || 0);
+        var outLat = this._ctxOutputLatencyMs();
+        // 原生 miniaudio 输出侧：WASAPI 默认 3 个设备周期（~10ms/周期）加引擎/硬件，
+        // 约 40ms。它不在环形缓冲水位里，也不在原生 consumed_frames 里，要单独补上。
+        var deviceMs = 40;
+        var total;
+        if (this._latencyCalibrated) {
+          // 已实测校准：跟 `_currentLatencyMs` 同一套口径（实测值扣到"交给 WASAPI"为止），
+          // 再补上设备缓冲到耳朵的那一小段
+          total = dll + 100 + outLat + (this._latencyCalibrationMs || 0) + deviceMs;
+        } else {
+          // 未校准（冷启动）：主进程上报的是「push 这一块之后的环形缓冲水位」，
+          // 水位里已经包含 100ms 分块本身的累积延迟（分块 100ms + 它前面排队的
+          // 水位-100ms = 水位），不能再加 100ms，也不能拿 Chromium 的
+          // ctx.outputLatency 当设备延迟（那是它自己空跑的输出链路，可能上百毫秒），
+          // 只用上面的设备估计。
+          total = dll + deviceMs;
+        }
+        if (!(total >= 0)) total = 0;
+        if (total > 2000) total = 2000;
+        return total;
+      } catch (e) { return 0; }
     }
 
     setCrossfadeEnabled(enabled) {
@@ -3325,15 +3533,6 @@
       } else if (settings.vbe_harm !== undefined) {
         this._vbeParams.amount = Math.max(0, Math.min(1, Number(settings.vbe_harm)));
       }
-      if (settings.vbe_cutoff !== undefined) this._vbeParams.cutoff_hz = Number(settings.vbe_cutoff);
-      if (settings.vbe_harm_low !== undefined) this._vbeParams.harm_low_hz = Number(settings.vbe_harm_low);
-      if (settings.vbe_harm_high !== undefined) this._vbeParams.harm_high_hz = Number(settings.vbe_harm_high);
-      if (settings.vbe_attack !== undefined) this._vbeParams.attack_ms = Number(settings.vbe_attack);
-      if (settings.vbe_release !== undefined) this._vbeParams.release_ms = Number(settings.vbe_release);
-      if (settings.vbe_min_gain !== undefined) this._vbeParams.min_gain = Number(settings.vbe_min_gain);
-      if (settings.vbe_oversample !== undefined) this._vbeParams.oversample = Number(settings.vbe_oversample);
-      if (settings.vbe_adaptive !== undefined) this._vbeParams.adaptive = !!settings.vbe_adaptive;
-      if (settings.vbe_drive !== undefined) this._vbeParams.drive = Number(settings.vbe_drive);
       this._sendVbeParams();
 
       this._normEnabled = !!settings.volume_normalization;
@@ -3490,9 +3689,23 @@
 
     _setVocalStatus(state, progress) {
       this._vocalStatus = { state: state, progress: progress || 0 };
+      if (state !== 'separating') this._vocalLastPct = -1;
       if (this.onVocalStatus) {
         try { this.onVocalStatus(this._vocalStatus); } catch (e) { }
       }
+    }
+
+    _setVocalSeparating(progress) {
+      var p = Math.max(0, Math.min(1, Number(progress) || 0));
+      var pct = Math.round(p * 100);
+      if (this._vocalStatus.state === 'separating') {
+        // 播放位置在走，刚算出的提前量可能短暂回落；进度条只进不退
+        if (this._vocalLastPct >= 0 && pct < this._vocalLastPct) pct = this._vocalLastPct;
+        if (pct === this._vocalLastPct) return;
+        p = pct / 100;
+      }
+      this._vocalLastPct = pct;
+      this._setVocalStatus('separating', p);
     }
 
     setVocalVolume(v) {
@@ -3510,22 +3723,35 @@
       enabled = !!enabled;
       if (this._vocalControlEnabled === enabled) return;
       this._vocalControlEnabled = enabled;
+      var separator = window.VocalSeparator;
       if (!enabled) {
-        // 正在放 stem 时关掉：主源放的是伴奏，必须重建回原曲，否则人声就没了
-        var hadStems = !!this._vocalStems;
-        this._vocalStems = null;
-        // 流式下的 stem 流要把原曲流重新拉回当前播放位置
-        this._stopVocalStemStream({ restore: true });
-        this._stopVocalAux();
-        this._applyVocalRouting();
-        this._setVocalStatus('off');
-        var separator = window.VocalSeparator;
-        if (separator && typeof separator.release === 'function') {
-          separator.release().catch(function (e) {
-            console.warn('[AudioEngine] 人声分离资源释放失败:', e && e.message);
-          });
+        var hadStream = !!this._vocalStream;
+        var hadBuffer = !!this._currentBuffer;
+        var posMs = this._vocalCurrentRenderMs();
+        this._cancelVocalJob();
+        if (hadStream) {
+          if (hadBuffer) {
+            this._teardownVocalStream();
+            this._applyVocalRouting();
+            this._setVocalStatus('off');
+            // 原曲 AudioBufferSource 在切到 stem 时已经停掉，从当前位置重建原曲源
+            var p = this.seek(posMs);
+            if (p && p.catch) p.catch(function () { });
+          } else {
+            this._restoreOriginalStreamFromVocal(posMs);
+          }
+        } else {
+          this._applyVocalRouting();
+          this._setVocalStatus('off');
         }
-        if (hadStems) this._refreshCurrentSource();
+        if (separator && typeof separator.release === 'function') {
+          try {
+            var rp = separator.release();
+            if (rp && rp.catch) rp.catch(function (e) {
+              console.warn('[AudioEngine] 人声分离资源释放失败:', e && e.message);
+            });
+          } catch (e) { }
+        }
         return;
       }
       this._applyVocalRouting();
@@ -3534,219 +3760,486 @@
       this._beginVocalSeparation();
     }
 
-    // 当前曲目 id（分离用媒体服务器的 /media/<id> 取原始文件）
     setVocalTrack(trackId) {
       this._vocalTrackId = trackId || '';
     }
 
-    // 已经是分离过的曲目就直接复用，省掉一次几十秒的推理
-    _cachedStemsFor(filePath) {
-      if (!this._vocalControlEnabled || !this._vocalTrackId) return null;
-      var VS = window.VocalSeparator;
-      return (VS && VS.getCached(filePath)) || null;
+    _vocalCurrentRenderMs() {
+      if (this._isPaused && typeof this._pausedPositionMs === 'number') {
+        return Math.max(0, this._pausedPositionMs);
+      }
+      if (this._vocalStream && this._ctx) {
+        var sr = this._ctx.sampleRate || 44100;
+        return Math.max(0, this._seekOffsetMs + (this._streamingConsumedFrames / sr) * 1000);
+      }
+      return this.getRenderPositionMs();
+    }
+
+    _vocalWakeStream() {
+      var s = this._vocalStream;
+      if (!s) return;
+      if (typeof s._wake === 'function') {
+        var fn = s._wake;
+        s._wake = null;
+        try { fn(); } catch (_) { }
+      }
+    }
+
+    _cancelVocalJob() {
+      if (this._vocalMonitorTimer) {
+        clearInterval(this._vocalMonitorTimer);
+        this._vocalMonitorTimer = null;
+      }
+      var job = this._vocalJob;
+      this._vocalJob = null;
+      if (!job) return;
+      job.cancelled = true;
+      if (job._stream && this._vocalStream === job._stream) {
+        job._stream.jobDone = true;
+        this._vocalWakeStream();
+      }
+      if (job.handle && typeof job.handle.cancel === 'function') {
+        try { job.handle.cancel(); } catch (_) { }
+      }
+      if (job.chunks) job.chunks.length = 0;
+    }
+
+    _stopVocalAll() {
+      var hadStream = !!this._vocalStream;
+      this._cancelVocalJob();
+      if (hadStream) this._teardownVocalStream();
+      this._stopVocalAux();
+      this._vocalStems = null;
+    }
+
+    _teardownVocalStream() {
+      var s = this._vocalStream;
+      if (!s) return;
+      this._vocalStream = null;
+      this._vocalStreamToken++;
+      if (s.job && s.job._stream === s) s.job._stream = null;
+      if (typeof s._wake === 'function') {
+        var wake = s._wake;
+        s._wake = null;
+        try { wake(); } catch (_) { }
+      }
+      if (s.vocalsNode) {
+        try { s.vocalsNode.port.postMessage({ type: 'clear' }); } catch (_) { }
+        try { s.vocalsNode.port.onmessage = null; } catch (_) { }
+        try { s.vocalsNode.port.close(); } catch (_) { }
+        try { s.vocalsNode.disconnect(); } catch (_) { }
+      }
+      if (s.vocalsGain) {
+        try { s.vocalsGain.disconnect(); } catch (_) { }
+      }
+      s.chunks = [];
+      if (this._currentBuffer) {
+        // buffer 路径：主节点是切 stem 时新建的流式节点，回退原曲后不再需要
+        if (this._currentStreamingNode) {
+          if (this._pcmUnacked) this._pcmUnacked.main = 0;
+          this._disposeStreamingNode(this._currentStreamingNode, this._currentStreamingGain);
+          this._currentStreamingNode = null;
+          this._currentStreamingGain = null;
+        }
+        this._streamingConsumedFrames = 0;
+        this._currentStreamingEnded = false;
+        this._streamingBaselinePending = false;
+        this._streamingSwitchPending = false;
+      }
+      this._applyVocalRouting();
+    }
+
+    _restoreOriginalStreamFromVocal(posMs) {
+      var ms = Math.max(0, Math.round(typeof posMs === 'number' ? posMs : this._vocalCurrentRenderMs()));
+      this._teardownVocalStream();
+      if (this._currentStreamingNode) {
+        try { this._currentStreamingNode.port.postMessage({ type: 'clear' }); } catch (_) { }
+        this._seekOffsetMs = ms;
+        this._posHighWater = -1;
+        this._streamingConsumedFrames = 0;
+        this._currentStreamingEnded = false;
+        this._streamingBaselinePending = true;
+        this._ackSentFrames.main = 0;
+        if (this._pcmUnacked) this._pcmUnacked.main = 0;
+        if (window.__electronAPI && window.__electronAPI.invoke) {
+          try {
+            var rp = window.__electronAPI.invoke('audio_decoder_restart', ms);
+            if (rp && rp.catch) rp.catch(function () { });
+          } catch (_) { }
+        }
+        if (this._isPaused) this._pausedPositionMs = ms;
+        if (this.onPositionTick) this.onPositionTick(Math.round(ms));
+      }
+      this._applyVocalRouting();
+      this._setVocalStatus('off');
     }
 
     _beginVocalSeparation() {
       if (!this._vocalControlEnabled) return;
       var filePath = this._currentFilePath;
-      var trackId = this._vocalTrackId;
       var VS = window.VocalSeparator;
-      if (!filePath || !trackId || filePath.indexOf('http') === 0 || !this._vocalStereo) {
-        this._vocalStems = null;
+      if (!filePath || !this._vocalStereo) {
+        this._cancelVocalJob();
         this._applyVocalRouting();
         this._setVocalStatus(this._vocalStereo ? 'center' : 'mono');
         return;
       }
-      // 资源不够（无 WebGPU 且 CPU/内存偏低）直接中置提取，不下载 30MB 模型
+      if (!this._isPlaying) {
+        this._applyVocalRouting();
+        this._setVocalStatus(this._vocalStereo ? 'center' : 'mono');
+        return;
+      }
       if (!VS || !VS.probe().ok) {
+        this._cancelVocalJob();
+        this._applyVocalRouting();
         this._setVocalStatus('center');
         return;
       }
-      var cached = VS.getCached(filePath);
-      if (cached) {
-        var changed = this._vocalStems !== cached;
-        this._vocalStems = cached;
+      // 已有分离任务或已经在播模型 stem：不重复起
+      if (this._vocalJob || this._vocalStream) return;
+      var sr = (this._ctx && this._ctx.sampleRate) || 44100;
+      if (sr !== 44100) {
         this._applyVocalRouting();
-        this._setVocalStatus('model');
-        // playCurrent 已经提前挂好缓存时就不用再重建，避免无谓的断点
-        if (changed) this._refreshCurrentSource();
+        this._setVocalStatus('center');
         return;
       }
-
-      var self = this;
-      this._setVocalStatus('loading-model', 0);
-      var url = (window.__coverBase || '') + '/media/' + encodeURIComponent(trackId);
-      VS.separate(filePath, url,
-        function (stage, fraction) {
-          if (!self._vocalControlEnabled) return;
-          if (self._currentFilePath !== filePath) return;
-          if (stage === 'loading-model') self._setVocalStatus('loading-model', fraction || 0);
-          else self._setVocalStatus('separating', fraction || 0);
-        }
-      ).then(function (result) {
-        if (!result) return;
-        if (!self._vocalControlEnabled) return;
-        if (self._currentFilePath !== filePath) {
-          self._revokeVocalUrls(result);
+      var totalFrames = 0;
+      var startFrame = 0;
+      var audioBuffer = null;
+      var streamPath = '';
+      var posMs = this._isPaused && typeof this._pausedPositionMs === 'number'
+        ? this._pausedPositionMs : this.getRenderPositionMs();
+      if (this._currentBuffer) {
+        if (this._currentBuffer.numberOfChannels < 2 || this._currentBuffer.sampleRate !== 44100) {
+          this._applyVocalRouting();
+          this._setVocalStatus(this._currentBuffer.numberOfChannels < 2 ? 'mono' : 'center');
           return;
         }
-        // 流式播放拿不到整轨 buffer：stem 按块读进流式节点，播放侧不持有整轨 PCM
-        if (!self._currentBuffer && self._currentStreamingNode) {
-          return self._startVocalStemStream(result, filePath);
+        audioBuffer = this._currentBuffer;
+        totalFrames = audioBuffer.length;
+        startFrame = Math.round(posMs / 1000 * 44100);
+      } else if (this._currentStreamingNode) {
+        totalFrames = Math.max(0, Math.round((this._currentDurationMs || 0) / 1000 * 44100));
+        startFrame = Math.round((this._seekOffsetMs + (this._streamingConsumedFrames / 44100) * 1000) / 1000 * 44100);
+        streamPath = filePath;
+        if (totalFrames <= 0) {
+          this._applyVocalRouting();
+          this._setVocalStatus('center');
+          return;
         }
-        // 缓冲路径仍然整轨解码。分离器通过 WAV 往返，解码后可能与本地原文件
-        // 相差少量采样帧；主源和人声 aux 一旦时长/采样率不一致就会逐渐跑偏，
-        // 因此在接管播放前统一到原始 AudioBuffer 的精确时间轴。
-        return Promise.all([
-          self._decodeVocalUrl(result.vocalsUrl),
-          self._decodeVocalUrl(result.instrumentalUrl)
-        ]).then(function (buffers) {
-          if (!self._vocalControlEnabled || self._currentFilePath !== filePath) return;
-          self._vocalStems = self._alignVocalStems({ vocals: buffers[0], instrumental: buffers[1] });
-          self._applyVocalRouting();
-          self._setVocalStatus('model');
-          self._refreshCurrentSource();
-        });
-      }).catch(function (e) {
-        console.warn('[AudioEngine] 人声分离失败，回退中置提取:', e && e.message);
-        if (self._currentFilePath !== filePath) return;
-        self._vocalStems = null;
-        self._applyVocalRouting();
-        if (self._vocalControlEnabled) self._setVocalStatus('unavailable');
-      });
-    }
-
-    _decodeVocalUrl(url) {
+      } else {
+        this._applyVocalRouting();
+        this._setVocalStatus(this._vocalStereo ? 'center' : 'mono');
+        return;
+      }
+      startFrame = Math.max(0, Math.min(totalFrames, startFrame));
+      if (startFrame >= totalFrames) {
+        this._setVocalStatus('separating', 1);
+        return;
+      }
       var self = this;
-      return fetch(url).then(function (r) {
-        if (!r.ok) throw new Error('读取分离结果失败: ' + r.status);
-        return r.arrayBuffer();
-      }).then(function (buf) {
-        return self._ctx.decodeAudioData(buf);
-      }).finally(function () {
-        // 分离器的 WAV Blob 在解码为 AudioBuffer 后不再需要；保留它会让
-        // 一首歌额外占用两份完整的 PCM 数据。
-        if (typeof url === 'string' && url.indexOf('blob:') === 0) {
-          try { URL.revokeObjectURL(url); } catch (_) { }
-        }
+      var job = {
+        generation: this._generation,
+        filePath: filePath,
+        sr: 44100,
+        totalFrames: totalFrames,
+        startFrame: startFrame,
+        audioBuffer: audioBuffer,
+        streamPath: streamPath,
+        chunks: [],
+        producedEnd: startFrame,
+        speed: 0,
+        outputCount: 0,
+        // 无 WebGPU 时只能走单线程 wasm，速度可能跟不上实时，按整曲离线处理
+        slow: !VS.probe().gpu,
+        ready: false,
+        done: false,
+        cancelled: false,
+        leadFrames: Math.round(44100 * 1.5),
+        handle: null,
+        _stream: null,
+      };
+      this._vocalJob = job;
+      this._setVocalStatus('loading-model', 0);
+      job.handle = VS.startJob({
+        sampleRate: 44100,
+        totalFrames: totalFrames,
+        startFrame: startFrame,
+        audioBuffer: audioBuffer,
+        streamPath: streamPath,
+        filePath: filePath,
+        callbacks: {
+          onReady: function () {
+            if (self._vocalJob !== job || !self._vocalControlEnabled) return;
+            job.ready = true;
+            if (!job.slow) self._setVocalSeparating(0);
+            self._vocalTick();
+          },
+          onOutput: function (chunk) {
+            if (self._vocalJob !== job || !self._vocalControlEnabled) return;
+            job.chunks.push({
+              startFrame: chunk.startFrame,
+              frames: chunk.frames,
+              inst: chunk.inst,
+              voc: chunk.voc,
+            });
+            job.producedEnd = Math.max(job.producedEnd, chunk.startFrame + chunk.frames);
+            if (chunk.frames > 0 && chunk.workMs > 0) {
+              job.outputCount++;
+              var instant = (chunk.frames / 44100 * 1000) / chunk.workMs;
+              job.speed = job.speed > 0 ? (job.speed * 0.5 + instant * 0.5) : instant;
+              if (!job._stream && job.outputCount >= 2 && job.speed < 1.35) job.slow = true;
+            }
+            if (job._stream === self._vocalStream) self._vocalWakeStream();
+            self._vocalTick();
+          },
+          onDone: function (producedEnd) {
+            if (self._vocalJob !== job) return;
+            job.done = true;
+            if (typeof producedEnd === 'number') job.producedEnd = Math.max(job.producedEnd, producedEnd);
+            if (job._stream === self._vocalStream) {
+              job._stream.jobDone = true;
+              self._vocalWakeStream();
+              if (self._vocalMonitorTimer) {
+                clearInterval(self._vocalMonitorTimer);
+                self._vocalMonitorTimer = null;
+              }
+              return;
+            }
+            self._vocalTick();
+          },
+          onError: function (err) {
+            if (self._vocalJob !== job) return;
+            self._vocalHandleError(job, err);
+          },
+        },
       });
+      this._vocalMonitorTimer = setInterval(function () {
+        self._vocalTick();
+      }, 100);
+      this._vocalTick();
     }
 
-    _alignVocalStems(stems) {
-      if (!stems || !this._currentBuffer || !this._ctx) return stems;
-      var reference = this._currentBuffer;
-      function align(buffer) {
-        if (!buffer) return buffer;
-        var sameShape = buffer.sampleRate === reference.sampleRate &&
-          buffer.length === reference.length &&
-          buffer.numberOfChannels === reference.numberOfChannels;
-        if (sameShape) return buffer;
-
-        var channels = reference.numberOfChannels;
-        var out = this._ctx.createBuffer(channels, reference.length, reference.sampleRate);
-        var ratio = buffer.length / reference.length;
-        for (var ch = 0; ch < channels; ch++) {
-          var src = buffer.getChannelData(Math.min(ch, buffer.numberOfChannels - 1));
-          var dst = out.getChannelData(ch);
-          for (var i = 0; i < dst.length; i++) {
-            var at = i * ratio;
-            var lo = Math.floor(at);
-            var hi = Math.min(lo + 1, src.length - 1);
-            var frac = at - lo;
-            dst[i] = lo < src.length ? src[lo] + (src[hi] - src[lo]) * frac : 0;
-          }
+    _vocalHandleError(job, err) {
+      if (this._vocalJob !== job) return;
+      console.warn('[AudioEngine] 人声分离失败，回退中置提取:', err && err.message);
+      var stream = job._stream;
+      if (stream && this._vocalStream === stream) {
+        // 已经切到 stem：停止继续生产，把已缓冲的部分播完
+        job.failed = true;
+        job.cancelled = true;
+        stream.jobDone = true;
+        this._vocalJob = null;
+        if (this._vocalMonitorTimer) {
+          clearInterval(this._vocalMonitorTimer);
+          this._vocalMonitorTimer = null;
         }
-        return out;
+        if (job.handle && typeof job.handle.cancel === 'function') {
+          try { job.handle.cancel(); } catch (_) { }
+        }
+        this._vocalWakeStream();
+        return;
       }
-      return { vocals: align.call(this, stems.vocals), instrumental: align.call(this, stems.instrumental) };
+      this._cancelVocalJob();
+      this._vocalStems = null;
+      this._applyVocalRouting();
+      if (this._vocalControlEnabled) this._setVocalStatus('unavailable');
     }
 
-    /* ---------- 流式下的模型人声（stem 分块喂入） ----------
-     * 分离结果是两个 16-bit 立体声 WAV。整轨解码成 AudioBuffer 会让播放侧长期
-     * 持有两份整轨 PCM，所以这里按块读、按块喂进流式节点：
-     *   伴奏 → 主节点（原曲 PCM 同时被丢弃且不确认，主进程窗口顶满后 ffmpeg 自动暂停）
-     *   人声 → 独立节点，音量由 _vocalVolume 控制
-     * 读的速度由 worklet 的 flow_pause / flow_resume 背压住，缓冲始终有界。
-     */
-    async _startVocalStemStream(result, filePath) {
-      if (!this._ctx || !this._currentStreamingNode || !result) return false;
-      this._stopVocalStemStream({ restore: false });
-
-      var blobs;
-      try {
-        blobs = await Promise.all([
-          fetch(result.vocalsUrl).then(function (r) { return r.blob(); }),
-          fetch(result.instrumentalUrl).then(function (r) { return r.blob(); }),
-        ]);
-      } catch (e) {
-        console.warn('[AudioEngine] 读取分离结果失败，回退中置提取:', e && e.message);
-        this._revokeVocalUrls(result);
-        this._fallbackVocalToCenter();
-        return false;
+    _vocalTick() {
+      var job = this._vocalJob;
+      if (!job) return;
+      if (!this._vocalControlEnabled || this._generation !== job.generation ||
+          this._currentFilePath !== job.filePath) {
+        this._cancelVocalJob();
+        return;
       }
-      if (!this._vocalControlEnabled || this._currentFilePath !== filePath || !this._currentStreamingNode) {
-        this._revokeVocalUrls(result);
-        return false;
+      var curMs;
+      if (this._isPaused && typeof this._pausedPositionMs === 'number') {
+        curMs = Math.max(0, this._pausedPositionMs);
+      } else if (this._vocalStream) {
+        curMs = Math.max(0, this._seekOffsetMs + (this._streamingConsumedFrames / 44100) * 1000);
+      } else if (!this._isPlaying) {
+        curMs = Math.max(0, this._seekOffsetMs);
+      } else {
+        curMs = this.getRenderPositionMs();
       }
+      var curFrame = Math.round(curMs / 1000 * 44100);
 
-      var info = await this._parseWavInfo(blobs[1]);
-      if (!info || info.channels !== 2 || info.bitsPerSample !== 16 ||
-          info.sampleRate !== this._ctx.sampleRate || info.frames <= 0) {
-        console.warn('[AudioEngine] 分离结果格式不可用，回退中置提取:', info);
-        this._revokeVocalUrls(result);
-        this._fallbackVocalToCenter();
-        return false;
+      if (job.slow) {
+        job.leadFrames = Math.round(44100 * 1.5);
+      } else if (job.speed >= 2) {
+        job.leadFrames = Math.round(44100 * 1.5);
+      } else {
+        job.leadFrames = Math.round(44100 * 3);
+      }
+      var aheadLimit = Math.max(job.leadFrames + 44100 * 2, Math.round(44100 * 5.5));
+      var target = job.slow ? job.totalFrames : Math.min(job.totalFrames, curFrame + aheadLimit);
+      if (job.handle && !job.done && !job.cancelled) {
+        try { job.handle.runUntil(target); } catch (_) { }
       }
 
-      var sr = this._ctx.sampleRate;
-      var posMs = this._seekOffsetMs + (this._streamingConsumedFrames / sr) * 1000;
-      var startFrame = Math.max(0, Math.min(info.frames - 1, Math.round(posMs / 1000 * info.sampleRate)));
+      if (this._vocalStream) {
+        if (this._vocalStatus.state !== 'model') this._setVocalStatus('model');
+        return;
+      }
+      if (!job.ready) return;
+      if (job.slow) {
+        var span = Math.max(1, job.totalFrames - job.startFrame);
+        this._setVocalSeparating(Math.max(0, Math.min(1, (job.producedEnd - job.startFrame) / span)));
+      } else {
+        this._setVocalSeparating(Math.max(0, Math.min(1, (job.producedEnd - curFrame) / Math.max(1, job.leadFrames))));
+      }
+      // 暂停时只备数据，恢复播放后再切，避免和暂停点的时间轴对不齐
+      if (this._isPaused || !this._isPlaying) return;
+      var remaining = job.totalFrames - curFrame;
+      if (remaining <= Math.round(44100 * 0.4)) return;
+      var doneAll = job.producedEnd >= job.totalFrames;
+      var lead = Math.min(job.leadFrames, remaining);
+      var ahead = job.producedEnd - curFrame;
+      var speedOk = job.slow ? doneAll : (job.speed >= 1.35 || doneAll);
+      if (!speedOk) return;
+      if (ahead < lead && !(doneAll && ahead >= Math.round(44100 * 0.3))) return;
+      var switchFrame = Math.round(this.getRenderPositionMs() / 1000 * 44100);
+      if (job.producedEnd <= switchFrame) return;
+      this._activateVocalStream(job, switchFrame);
+    }
 
+    _activateVocalStream(job, switchFrame) {
+      if (!this._ctx || !this._vocalControlEnabled) return false;
+      var sr = 44100;
+      switchFrame = Math.max(0, Math.min(job.totalFrames, Math.round(switchFrame)));
+      if (job.producedEnd <= switchFrame) return false;
       var stream = {
         token: ++this._vocalStreamToken,
-        filePath: filePath,
-        urls: result,
-        vocalsBlob: blobs[0],
-        instBlob: blobs[1],
-        info: info,
-        startFrame: startFrame,
+        job: job,
+        sr: sr,
+        startFrame: job.startFrame,
+        switchFrame: switchFrame,
+        nextFrame: switchFrame,
+        chunks: job.chunks,
         flow: { main: false, vocal: false },
-        resume: null,
         vocalsNode: null,
         vocalsGain: null,
+        jobDone: job.done,
+        bufferMode: !!this._currentBuffer,
+        _wake: null,
       };
-
-      // 主节点里还留着主进程推来的 PCM：先确认掉（此时 _vocalStream 还没置位），
-      // 再清空并把时间轴重锚到 stem 的入轨帧。
-      this._ackResidue('current');
-      this._pcmUnacked.main = 0;
-      this._currentStreamingNode.port.postMessage({ type: 'clear' });
-      this._seekOffsetMs = Math.round(startFrame / info.sampleRate * 1000);
-      this._posHighWater = -1;   // 重锚：让下一次取值直接落在扣过延迟的真实位置
+      var mainNode = this._currentStreamingNode;
+      if (stream.bufferMode) {
+        // 停掉原曲 AudioBufferSource，改由流式节点播伴奏
+        this._safeStopSource(this._currentSource);
+        this._safeDisconnect(this._currentGain);
+        this._currentSource = null;
+        this._currentGain = null;
+        this._ensureCurrentStreamingNode();
+        mainNode = this._currentStreamingNode;
+        if (!mainNode) return false;
+      }
+      if (!mainNode) return false;
+      if (!stream.bufferMode) {
+        // 原曲流可能还有在途数据：此时 _vocalStream 还没置位，先把余额确认给主进程
+        this._ackResidue('current');
+        if (this._pcmUnacked) this._pcmUnacked.main = 0;
+      }
+      try { mainNode.port.postMessage({ type: 'clear' }); } catch (_) { return false; }
+      // 伴奏/人声两个 worklet 用同一个同步键共享 WSOLA 对齐偏移，避免两路错位
+      try { mainNode.port.postMessage({ type: 'tempo_sync', key: stream.token }); } catch (_) {}
+      this._seekOffsetMs = Math.round(switchFrame / sr * 1000);
+      this._posHighWater = -1;
       this._streamingConsumedFrames = 0;
       this._currentStreamingEnded = false;
       this._streamingBaselinePending = false;
+      this._ackSentFrames.main = 0;
 
-      stream.vocalsNode = this._createLocalStreamingNode();
-      stream.vocalsGain = this._ctx.createGain();
-      stream.vocalsGain.gain.value = this._vocalVolume * this._effectiveVolume();
-      stream.vocalsNode.connect(stream.vocalsGain);
-      stream.vocalsGain.connect(this._effectsInput || this._normGain);
+      var vocalsNode = this._createLocalStreamingNode(stream.token);
+      var vocalsGain = this._ctx.createGain();
+      vocalsGain.gain.value = this._vocalVolume * this._effectiveVolume();
+      vocalsNode.connect(vocalsGain);
+      vocalsGain.connect(this._effectsInput || this._normGain);
+      stream.vocalsNode = vocalsNode;
+      stream.vocalsGain = vocalsGain;
 
+      job._stream = stream;
       this._vocalStream = stream;
       this._vocalStems = null;
       this._applyVocalRouting();
       this._setVocalStatus('model');
 
-      this._pumpVocalStems(stream).catch(function (e) {
-        console.warn('[AudioEngine] stem 分块读取失败:', e && e.message);
+      var self = this;
+      this._pumpVocalStream(stream).catch(function (e) {
+        console.warn('[AudioEngine] stem 播放失败:', e && e.message);
       });
       return true;
     }
 
+    async _pumpVocalStream(stream) {
+      var token = stream.token;
+      var CHUNK_FRAMES = 22050;          // 0.5 秒
+      var MAX_BUFFERED = Math.round(44100 * 3.0); // 最多提前喂给 worklet 3 秒，避免顶爆环形缓冲
+      var self = this;
+      function alive() {
+        return self._vocalStream === stream && stream.token === token;
+      }
+      function waitWake() {
+        return new Promise(function (resolve) { stream._wake = resolve; });
+      }
+      while (alive()) {
+        while (stream.chunks.length) {
+          var first = stream.chunks[0];
+          if (first.startFrame + first.frames <= stream.nextFrame) stream.chunks.shift();
+          else break;
+        }
+        if (!stream.chunks.length) {
+          if (stream.jobDone) break;
+          await waitWake();
+          continue;
+        }
+        var consumed = stream.switchFrame + (this._streamingConsumedFrames || 0);
+        var buffered = stream.nextFrame - consumed;
+        if (buffered >= MAX_BUFFERED || stream.flow.main || stream.flow.vocal) {
+          await waitWake();
+          continue;
+        }
+        var ch = stream.chunks[0];
+        var offset = Math.max(0, stream.nextFrame - ch.startFrame);
+        var available = ch.frames - offset;
+        if (available <= 0) {
+          stream.chunks.shift();
+          continue;
+        }
+        var n = Math.min(CHUNK_FRAMES, available);
+        var room = MAX_BUFFERED - buffered;
+        if (n > room) n = Math.floor(room);
+        if (n < 256) {
+          await waitWake();
+          continue;
+        }
+        var inst, voc;
+        if (offset === 0 && n === ch.frames) {
+          inst = ch.inst;
+          voc = ch.voc;
+          stream.chunks.shift();
+        } else {
+          inst = ch.inst.slice(offset * 2, (offset + n) * 2);
+          voc = ch.voc.slice(offset * 2, (offset + n) * 2);
+          if (offset + n >= ch.frames) stream.chunks.shift();
+        }
+        if (!alive()) return;
+        if (!this._currentStreamingNode) return;
+        this._currentStreamingNode.port.postMessage({ type: 'pcm', samples: inst }, [inst.buffer]);
+        stream.vocalsNode.port.postMessage({ type: 'pcm', samples: voc }, [voc.buffer]);
+        stream.nextFrame += n;
+      }
+      if (!alive()) return;
+      try { this._currentStreamingNode.port.postMessage({ type: 'end' }); } catch (_) { }
+      try { stream.vocalsNode.port.postMessage({ type: 'end' }); } catch (_) { }
+      stream.ended = true;
+    }
+
     // 人声节点的数据完全来自渲染侧本地读取：不确认、不管主进程的 ffmpeg，
     // 只把 worklet 的背压信号转给 reader。
-    _createLocalStreamingNode() {
+    _createLocalStreamingNode(syncKey) {
       var node = new AudioWorkletNode(this._ctx, 'streaming-pcm-processor', {
         numberOfInputs: 0,
         numberOfOutputs: 1,
@@ -3756,6 +4249,9 @@
           layout: '',
           params: this._spatialParams,
           sampleRate: this._ctx.sampleRate,
+          tempo: this._userRate,
+          pitch: this._userPitch,
+          syncKey: syncKey || 0,
         },
       });
       var self = this;
@@ -3772,190 +4268,7 @@
       var s = this._vocalStream;
       if (!s) return;
       s.flow[which] = !!paused;
-      if (!s.flow.main && !s.flow.vocal && s.resume) {
-        var fn = s.resume;
-        s.resume = null;
-        fn();
-      }
-    }
-
-    async _pumpVocalStems(stream) {
-      var token = stream.token;
-      var info = stream.info;
-      var CHUNK_FRAMES = 22050;   // 约 0.5 秒
-      var frame = stream.startFrame;
-      while (frame < info.frames) {
-        if (this._vocalStream !== stream || stream.token !== token) return;
-        var n = Math.min(CHUNK_FRAMES, info.frames - frame);
-        var a = info.dataOffset + frame * info.bytesPerFrame;
-        var b = a + n * info.bytesPerFrame;
-        var pair = await Promise.all([
-          stream.instBlob.slice(a, b).arrayBuffer(),
-          stream.vocalsBlob.slice(a, b).arrayBuffer(),
-        ]);
-        if (this._vocalStream !== stream || stream.token !== token) return;
-        if (!this._currentStreamingNode) return;
-        this._pushVocalChunk(stream.vocalsNode, pair[1]);
-        this._pushVocalChunk(this._currentStreamingNode, pair[0]);
-        frame += n;
-        if (stream.flow.main || stream.flow.vocal) {
-          await new Promise(function (resolve) { stream.resume = resolve; });
-        }
-      }
-      if (this._vocalStream !== stream || stream.token !== token) return;
-      this._currentStreamingNode.port.postMessage({ type: 'end' });
-      stream.vocalsNode.port.postMessage({ type: 'end' });
-      this._revokeVocalUrls(stream.urls);
-    }
-
-    _pushVocalChunk(node, buf) {
-      if (!node || !buf || buf.byteLength < 2) return;
-      var src = new Int16Array(buf);
-      var out = new Float32Array(src.length);
-      for (var i = 0; i < src.length; i++) out[i] = src[i] / 32768;
-      node.port.postMessage({ type: 'pcm', samples: out }, [out.buffer]);
-    }
-
-    _stopVocalStemStream(opts) {
-      var s = this._vocalStream;
-      if (!s) return;
-      this._vocalStream = null;
-      this._vocalStreamToken++;
-      if (s.resume) {
-        var fn = s.resume;
-        s.resume = null;
-        try { fn(); } catch (_) {}
-      }
-      if (s.vocalsNode) {
-        try { s.vocalsNode.port.postMessage({ type: 'clear' }); } catch (_) {}
-        try { s.vocalsNode.port.onmessage = null; } catch (_) {}
-        try { s.vocalsNode.port.close(); } catch (_) {}
-        try { s.vocalsNode.disconnect(); } catch (_) {}
-      }
-      if (s.vocalsGain) {
-        try { s.vocalsGain.disconnect(); } catch (_) {}
-      }
-      this._revokeVocalUrls(s.urls);
-      this._applyVocalRouting();
-
-      if (opts && opts.restore && this._currentStreamingNode) {
-        // 把原曲流重新拉回当前播放位置：主节点清空、时间轴重锚，
-        // 随后主进程从同一位置重新起 ffmpeg。
-        var sr = this._ctx ? this._ctx.sampleRate : 44100;
-        var posMs = Math.max(0, this._seekOffsetMs + (this._streamingConsumedFrames / sr) * 1000);
-        this._currentStreamingNode.port.postMessage({ type: 'clear' });
-        this._seekOffsetMs = Math.round(posMs);
-        this._posHighWater = -1;   // 重锚：让下一次取值直接落在扣过延迟的真实位置
-        this._streamingConsumedFrames = 0;
-        this._currentStreamingEnded = false;
-        this._streamingBaselinePending = true;
-        this._ackSentFrames.main = 0;
-        if (window.__electronAPI && window.__electronAPI.invoke) {
-          window.__electronAPI.invoke('audio_decoder_restart', Math.round(posMs)).catch(function () {});
-        }
-      }
-    }
-
-    // seek / 重新入轨：stem 流从新位置继续读，主进程那边的原曲流照旧会被丢弃
-    _restartVocalStemStreamAt(positionMs) {
-      var s = this._vocalStream;
-      if (!s || !this._currentStreamingNode) return;
-      var info = s.info;
-      var frame = Math.max(0, Math.min(info.frames - 1, Math.round(positionMs / 1000 * info.sampleRate)));
-      s.token = ++this._vocalStreamToken;
-      if (s.resume) {
-        var fn = s.resume;
-        s.resume = null;
-        try { fn(); } catch (_) {}
-      }
-      this._currentStreamingNode.port.postMessage({ type: 'clear' });
-      s.vocalsNode.port.postMessage({ type: 'clear' });
-      this._seekOffsetMs = Math.round(frame / info.sampleRate * 1000);
-      this._posHighWater = -1;   // 重锚：让下一次取值直接落在扣过延迟的真实位置
-      this._streamingConsumedFrames = 0;
-      this._currentStreamingEnded = false;
-      this._streamingBaselinePending = false;
-      this._pumpVocalStems(s).catch(function (e) {
-        console.warn('[AudioEngine] stem 分块读取失败:', e && e.message);
-      });
-    }
-
-    _revokeVocalUrls(result) {
-      if (!result) return;
-      var list = [result.vocalsUrl, result.instrumentalUrl];
-      for (var i = 0; i < list.length; i++) {
-        var u = list[i];
-        if (typeof u === 'string' && u.indexOf('blob:') === 0) {
-          try { URL.revokeObjectURL(u); } catch (_) {}
-        }
-      }
-    }
-
-    _fallbackVocalToCenter() {
-      this._vocalStems = null;
-      this._applyVocalRouting();
-      if (this._vocalControlEnabled) this._setVocalStatus('center');
-    }
-
-    async _parseWavInfo(blob) {
-      var head = new DataView(await blob.slice(0, 4096).arrayBuffer());
-      var tag = function (o) {
-        return String.fromCharCode(head.getUint8(o), head.getUint8(o + 1),
-          head.getUint8(o + 2), head.getUint8(o + 3));
-      };
-      if (head.byteLength < 44 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return null;
-      var off = 12, fmt = null, dataOffset = -1, dataSize = 0;
-      while (off + 8 <= head.byteLength) {
-        var id = tag(off);
-        var size = head.getUint32(off + 4, true);
-        if (id === 'fmt ') {
-          fmt = {
-            channels: head.getUint16(off + 10, true),
-            sampleRate: head.getUint32(off + 12, true),
-            bitsPerSample: head.getUint16(off + 22, true),
-          };
-        } else if (id === 'data') {
-          dataOffset = off + 8;
-          dataSize = Math.min(size, blob.size - dataOffset);
-          break;
-        }
-        off += 8 + size + (size & 1);
-      }
-      if (!fmt || dataOffset < 0 || !(fmt.channels > 0)) return null;
-      var bytesPerFrame = fmt.channels * (fmt.bitsPerSample / 8);
-      if (!(bytesPerFrame > 0)) return null;
-      return {
-        channels: fmt.channels,
-        sampleRate: fmt.sampleRate,
-        bitsPerSample: fmt.bitsPerSample,
-        dataOffset: dataOffset,
-        bytesPerFrame: bytesPerFrame,
-        frames: Math.floor(dataSize / bytesPerFrame),
-      };
-    }
-
-    // 分离完成 / 关闭人声控制后，从当前位置按新状态重建主源（seek 内部会重放；
-    // 暂停态也能重建，seek 不会自动恢复播放）
-    _refreshCurrentSource() {
-      if (!this._currentBuffer) return;
-      // getCurrentPositionMs() 供 UI 使用，会扣输出延迟；重建播放源必须使用
-      // 未补偿的真实时间轴，否则每次接管都会把声音再往前拉一段。
-      var position = this._ctx ? this._tlPositionNow() : this._seekOffsetMs;
-      var p = this.seek(position);
-      if (p && p.catch) p.catch(function () { });
-    }
-
-    _startVocalAux(buffer, offsetMs) {
-      this._stopVocalAux();
-      if (!buffer || !this._ctx) return;
-      var src = new AudioBufferSourceNode(this._ctx, { buffer: buffer });
-      var gain = this._ctx.createGain();
-      gain.gain.value = this._vocalVolume * this._effectiveVolume();
-      src.connect(gain);
-      gain.connect(this._effectsInput || this._normGain);
-      src.start(0, (offsetMs || 0) / 1000);
-      if (this._userRate !== 1.0) src.playbackRate.value = this._userRate;
-      this._vocalAux = { source: src, gain: gain };
+      if (!s.flow.main && !s.flow.vocal) this._vocalWakeStream();
     }
 
     _stopVocalAux() {
@@ -4034,11 +4347,7 @@
         maxBoost += 4;
       }
 
-      if (this._vbeEnabled) {
-        // 新实现只叠加谐波、自带安全限制器，按湿声量留一点余量即可，
-        // 不能再套旧版那套 14dB 级别的大幅预衰减。
-        maxBoost += Math.min(6, 6 * (this._vbeParams.amount || 0.52));
-      }
+      // 虚拟低音自带交叉分频与前瞻限幅，不需要在输入端额外预留衰减。
 
       var gainLin = Math.pow(10, -maxBoost / 20);
 

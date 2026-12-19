@@ -21,7 +21,8 @@
 
   utils.formatDate = function (ts) {
     if (!ts) return '—';
-    return new Date(ts * 1000).toLocaleDateString('zh-CN', {
+    var lang = (window.App && App.i18n && App.i18n.getLang) ? App.i18n.getLang() : 'zh-CN';
+    return new Date(ts * 1000).toLocaleDateString(lang, {
       year: 'numeric', month: 'long', day: 'numeric',
     });
   };
@@ -61,12 +62,6 @@
 
   utils.loadCover = function (imgEl, trackId, size) {
     if (window.CoverCache) {
-      var cached = window.CoverCache.getCached(trackId, size);
-      if (cached) {
-        imgEl.dataset.coverCache = '1';
-        imgEl.src = cached;
-        return;
-      }
       window.CoverCache.attachImage(imgEl, trackId, {
         size: size,
         onError: function () { imgEl.removeAttribute('src'); },

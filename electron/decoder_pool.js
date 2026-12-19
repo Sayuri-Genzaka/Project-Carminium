@@ -11,7 +11,7 @@ class DecoderPool {
     this._sampleRate = 44100;
     this._channels = 2;
 
-    this._slots = { main: null, next: null };
+    this._slots = { main: null, next: null, vocal: null };
 
     this._activeCount = 0;
   }
@@ -185,6 +185,7 @@ class DecoderPool {
   stopAll() {
     this._killSlot('main');
     this._killSlot('next');
+    this._killSlot('vocal');
   }
 
 

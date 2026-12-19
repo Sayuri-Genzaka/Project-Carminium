@@ -45,6 +45,20 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
     this._outL = new Float32Array(128);
     this._outR = new Float32Array(128);
 
+    // 独立变速/变调：tempo 是播放速度（保持音高），pitch 是音高倍率（保持速度）。
+    // 两者都等于 1 时走原来的直通路径，不产生任何额外延迟或开销。
+    this._tempo = (opt.tempo > 0) ? opt.tempo : 1;
+    this._pitch = (opt.pitch > 0) ? opt.pitch : 1;
+    this._syncKey = (opt.syncKey | 0) || 0;
+    this._dsp = null;
+    this._sourceBaseline = 0;
+    this._dspDropFrames = 0;
+    // DSP 内部源坐标 0 对应的全局已消费帧数：播放中途才开启变速/变调时，
+    // 前面的进度已经由直通路径消费掉了，必须把这个起点补回去。
+    this._dspOffset = 0;
+    this._pullFn = (l, r, m) => this._pullStereo(l, r, m);
+    if (this._shouldDsp()) this._ensureDsp();
+
     if (this._channels > 2 && typeof SpatialCore !== 'undefined') {
       this._spatial = new SpatialCore.SpatialEngine({
         sampleRate: this._sr,
@@ -75,15 +89,48 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
         this._ended = false;
         this._consumedFrames = 0;
         this._baseline = 0;
+        this._sourceBaseline = 0;
+        this._dspDropFrames = 0;
+        this._dspOffset = 0;
         this._reportInterval = 0;
         this._paused = false;
         this._flowPaused = false;
         if (this._spatial) this._spatial.reset();
+        if (this._dsp) {
+          if (this._shouldDsp()) this._dsp.reset();
+          else this._dsp = null;
+        }
         break;
       }
       case 'baseline': {
         this._baseline = this._consumedFrames;
+        this._sourceBaseline = this._dsp
+          ? (this._dsp.playedSourceFrames() + this._dspOffset)
+          : this._consumedFrames;
+        this._dspDropFrames = 0;
         this._reportInterval = 0;
+        break;
+      }
+      case 'tempo_sync': {
+        this._syncKey = (data.key | 0) || 0;
+        if (this._dsp) this._dsp.setSyncKey(this._syncKey);
+        break;
+      }
+      case 'tempo_pitch': {
+        const t = parseFloat(data.tempo);
+        const p = parseFloat(data.pitch);
+        if (isFinite(t) && t > 0) this._tempo = t;
+        if (isFinite(p) && p > 0) this._pitch = p;
+        if (this._shouldDsp()) {
+          if (!this._dsp) {
+            this._ensureDsp();
+            this._dspOffset = this._consumedFrames;
+          } else {
+            this._dsp.setParams(this._tempo, this._pitch);
+          }
+        } else if (this._dsp) {
+          this._dsp.setParams(this._tempo, this._pitch);
+        }
         break;
       }
       case 'end': {
@@ -112,6 +159,9 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
           bufferedSeconds: (this._writePos - this._readPos) / this._channels / this._sr,
           droppedSamples: this._droppedSamples,
           lastPeak: this._lastPeak || 0,
+          tempo: this._tempo,
+          pitch: this._pitch,
+          dspActive: !!this._dsp,
         });
         break;
       }
@@ -177,6 +227,7 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
       // 被丢掉的采样等于音频流往前跳了一段：必须计入已消费帧，否则渲染侧算出来的
       // 进度会一直落在实际播放后面（表现为"音频比进度条快"）。
       this._consumedFrames += Math.floor(dropped / ch);
+      if (this._dsp) this._dspDropFrames += Math.floor(dropped / ch);
       // 丢掉的采样永远不会出现在 position 回报里，必须单独确认，
       // 否则主进程的在途窗口降不下来、ffmpeg 输出会被永久暂停。
       this.port.postMessage({ type: 'dropped', samples: dropped });
@@ -186,6 +237,55 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
       this._flowPaused = true;
       this.port.postMessage({ type: 'flow_pause' });
     }
+  }
+
+  _shouldDsp() {
+    return Math.abs(this._tempo - 1) > 1e-4 || Math.abs(this._pitch - 1) > 1e-4;
+  }
+
+  _ensureDsp() {
+    if (!this._dsp && typeof TempoPitchDSP !== 'undefined') {
+      this._dsp = new TempoPitchDSP(this._sr);
+      this._dsp.setParams(this._tempo, this._pitch);
+      this._dsp.setSyncKey(this._syncKey);
+    } else if (this._dsp) {
+      this._dsp.setParams(this._tempo, this._pitch);
+    }
+  }
+
+  // 从输入环形缓冲取立体声帧（多声道先做空间化/下混）。供 DSP 按需拉取。
+  _pullStereo(dstL, dstR, maxFrames) {
+    const ch = this._channels;
+    const availableFrames = Math.floor((this._writePos - this._readPos) / ch);
+    let n = Math.min(availableFrames, maxFrames);
+    if (n <= 0) return 0;
+    if (ch === 2) {
+      let pos = this._readPos;
+      for (let i = 0; i < n; i++) {
+        dstL[i] = this._buf[pos++];
+        dstR[i] = this._buf[pos++];
+      }
+      this._readPos = pos;
+    } else {
+      if (n > 128) n = 128;
+      const planar = this._planar;
+      const spatial = this._spatial;
+      let pos = this._readPos;
+      for (let i = 0; i < n; i++) {
+        for (let c = 0; c < ch; c++) planar[c][i] = this._buf[pos++];
+      }
+      this._readPos = pos;
+      if (spatial && spatial.active) spatial.process(planar, n, dstL, dstR);
+      else if (spatial) spatial.downmixBypass(planar, n, dstL, dstR, ch);
+      else for (let i = 0; i < n; i++) { dstL[i] = 0; dstR[i] = 0; }
+    }
+    this._consumedFrames += n;
+    this._reportInterval += n;
+    if (this._readPos === this._writePos) {
+      this._readPos = 0;
+      this._writePos = 0;
+    }
+    return n;
   }
 
   process(inputs, outputs) {
@@ -202,61 +302,85 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
       return true;
     }
 
-    const availableFrames = Math.floor((this._writePos - this._readPos) / ch);
-    // 空间化路径按 128 帧量子走，多出来的下个量子再取
-    const readable = ch === 2 ? Math.min(availableFrames, frames) : Math.min(availableFrames, frames, 128);
-
-    if (ch === 2) {
-      let pos = this._readPos;
-      for (let i = 0; i < readable; i++) {
-        L[i] = this._buf[pos++];
-        R[i] = this._buf[pos++];
-      }
-      for (let i = readable; i < frames; i++) { L[i] = 0; R[i] = 0; }
-      this._readPos = pos;
-    } else {
-      // 反交织 → 空间化（或标准下混）→ 立体声
-      const planar = this._planar;
-      const spatial = this._spatial;
-      const useSpatial = !!(spatial && spatial.active);
-
-      let pos = this._readPos;
-      for (let i = 0; i < readable; i++) {
-        for (let c = 0; c < ch; c++) planar[c][i] = this._buf[pos++];
-      }
-      this._readPos = pos;
-
-      // 欠载 / 流末尾（readable = 0）不调用引擎：0 帧没有意义，
-      // 而且引擎里 _adapt 要除以帧数。输出走下面的清零分支即可。
-      if (readable > 0) {
-        if (useSpatial) spatial.process(planar, readable, this._outL, this._outR);
-        else if (spatial) spatial.downmixBypass(planar, readable, this._outL, this._outR, ch);
-        else for (let i = 0; i < readable; i++) { this._outL[i] = 0; this._outR[i] = 0; }
-        for (let i = 0; i < readable; i++) { L[i] = this._outL[i]; R[i] = this._outR[i]; }
-      }
-      for (let i = readable; i < frames; i++) { L[i] = 0; R[i] = 0; }
+    if (this._dsp) {
+      this._dsp.render(L, R, frames, this._pullFn, this._ended);
       let lp = 0;
-      for (let i = 0; i < readable; i++) lp = Math.max(lp, Math.abs(L[i]), Math.abs(R[i]));
+      for (let i = 0; i < frames; i++) {
+        const a = Math.abs(L[i]);
+        const b = Math.abs(R[i]);
+        if (a > lp) lp = a;
+        if (b > lp) lp = b;
+      }
       this._lastPeak = lp;
-    }
+    } else {
+      const availableFrames = Math.floor((this._writePos - this._readPos) / ch);
+      // 空间化路径按 128 帧量子走，多出来的下个量子再取
+      const readable = ch === 2 ? Math.min(availableFrames, frames) : Math.min(availableFrames, frames, 128);
 
-    this._consumedFrames += readable;
-    this._reportInterval += readable;
+      if (ch === 2) {
+        let pos = this._readPos;
+        for (let i = 0; i < readable; i++) {
+          L[i] = this._buf[pos++];
+          R[i] = this._buf[pos++];
+        }
+        for (let i = readable; i < frames; i++) { L[i] = 0; R[i] = 0; }
+        this._readPos = pos;
+      } else {
+        // 反交织 → 空间化（或标准下混）→ 立体声
+        const planar = this._planar;
+        const spatial = this._spatial;
+        const useSpatial = !!(spatial && spatial.active);
 
-    // 读空时把指针收回 0，避免长曲播放时指针一路顶到容量上限
-    if (this._readPos === this._writePos) {
-      this._readPos = 0;
-      this._writePos = 0;
+        let pos = this._readPos;
+        for (let i = 0; i < readable; i++) {
+          for (let c = 0; c < ch; c++) planar[c][i] = this._buf[pos++];
+        }
+        this._readPos = pos;
+
+        // 欠载 / 流末尾（readable = 0）不调用引擎：0 帧没有意义，
+        // 而且引擎里 _adapt 要除以帧数。输出走下面的清零分支即可。
+        if (readable > 0) {
+          if (useSpatial) spatial.process(planar, readable, this._outL, this._outR);
+          else if (spatial) spatial.downmixBypass(planar, readable, this._outL, this._outR, ch);
+          else for (let i = 0; i < readable; i++) { this._outL[i] = 0; this._outR[i] = 0; }
+          for (let i = 0; i < readable; i++) { L[i] = this._outL[i]; R[i] = this._outR[i]; }
+        }
+        for (let i = readable; i < frames; i++) { L[i] = 0; R[i] = 0; }
+        let lp = 0;
+        for (let i = 0; i < readable; i++) lp = Math.max(lp, Math.abs(L[i]), Math.abs(R[i]));
+        this._lastPeak = lp;
+      }
+
+      this._consumedFrames += readable;
+      this._reportInterval += readable;
+
+      // 读空时把指针收回 0，避免长曲播放时指针一路顶到容量上限
+      if (this._readPos === this._writePos) {
+        this._readPos = 0;
+        this._writePos = 0;
+      }
     }
 
     if (this._reportInterval >= 2205) {
-      this.port.postMessage({ type: 'position', consumedFrames: this._consumedFrames - this._baseline });
+      const srcFrames = this._dsp
+        ? (this._dsp.playedSourceFrames() + this._dspOffset)
+        : this._consumedFrames;
+      this.port.postMessage({
+        type: 'position',
+        consumedFrames: this._consumedFrames - this._baseline,
+        sourceFrames: srcFrames + this._dspDropFrames - this._sourceBaseline,
+      });
       this._reportInterval = 0;
     }
 
-    if (this._ended && (this._writePos - this._readPos) === 0) {
-      this.port.postMessage({ type: 'ended' });
-      this._ended = false;
+    if (this._ended) {
+      const drained = this._dsp
+        ? this._dsp.isDrained()
+        : (this._writePos - this._readPos) === 0;
+      if (drained) {
+        this.port.postMessage({ type: 'ended' });
+        this._ended = false;
+      }
     }
 
     if (this._flowPaused && (this._writePos - this._readPos) < this._lowWater) {

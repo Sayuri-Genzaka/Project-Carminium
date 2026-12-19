@@ -442,7 +442,7 @@
   // 一个全屏 story：欢迎 → 年度总览 → 最爱艺人 → 每月艺人 →
   // 最爱歌曲 → 最爱专辑 → 里程碑 → 年度总结。数据全部来自本页统计。
   const REPLAY_INTERVAL = 7000;
-  const REPLAY_LOCALES = { 'zh-CN': 'zh-CN', 'zh-TW': 'zh-TW', ja: 'ja-JP', en: 'en-US', ru: 'ru-RU' };
+  const REPLAY_LOCALES = { 'zh-CN': 'zh-CN', 'zh-TW': 'zh-TW', 'zh-HK': 'zh-HK', ja: 'ja-JP', ko: 'ko-KR', en: 'en-US', fr: 'fr-FR', ru: 'ru-RU' };
   let _replaySlides = null;
   let _replayIndex = 0;
   let _replayEl = null;

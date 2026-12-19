@@ -736,6 +736,8 @@
       var pendingId = App.nowPlaying.pendingTrackId ? App.nowPlaying.pendingTrackId() : null;
       if (targetId !== displayedId && targetId !== pendingId) {
         App.nowPlaying.updateTrack(track);
+      } else if (track && App.nowPlaying.ensureCover) {
+        App.nowPlaying.ensureCover(track);
       }
       App.nowPlaying.updateModes(App.state.shuffle, App.state.repeat);
       if (App.state.playbackState !== prevState) {
@@ -776,11 +778,15 @@
 
   function _applyUiFont(val) {
     var root = document.documentElement;
-    if (val && val.trim()) {
-      root.style.setProperty('--ui-font', val.trim());
+    var trimmed = val && val.trim ? val.trim() : '';
+    if (trimmed) {
+      root.style.setProperty('--ui-font', trimmed);
     } else {
       root.style.removeProperty('--ui-font');
     }
+    // 仍是内置规则集时标注 font-default，样式表据此给展示型文字换圆体
+    var def = App.utils && App.utils.DEFAULT_FONT_STACK;
+    root.classList.toggle('font-default', !trimmed || trimmed === def);
   }
 
   // 字体类设置快照：settings_changed 推来的是增量，解析实际字体前要先合并。
@@ -1080,6 +1086,15 @@
     }
     if (App.state.currentPage === 'artists' && App.pages.artists.updatePlayState) {
       App.pages.artists.updatePlayState();
+    }
+    if (App.state.currentPage === 'liked' && App.pages.liked.updatePlayState) {
+      App.pages.liked.updatePlayState();
+    }
+    if (App.state.currentPage === 'playlists' && App.pages.playlists.updatePlayState) {
+      App.pages.playlists.updatePlayState();
+    }
+    if (App.state.currentPage === 'history' && App.pages.history.updatePlayState) {
+      App.pages.history.updatePlayState();
     }
   }
 
@@ -1959,10 +1974,13 @@
             _audioEngine.stop();
             break;
           case 'pause':
-            _audioEngine.pause();
+            _audioEngine.pause(cmd.positionMs);
             break;
           case 'resume':
-            _audioEngine.resume(cmd.restream ? cmd.positionMs : null);
+            _audioEngine.resume(cmd.restream ? cmd.positionMs : null, cmd.resumePositionMs, cmd.resumeToken);
+            break;
+          case 'resume_started':
+            _audioEngine.notifyResumeStarted(cmd.token, cmd.positionMs);
             break;
           case 'seek':
             _audioEngine.seek(cmd.positionMs, cmd.durationMs);
@@ -1992,6 +2010,9 @@
             break;
           case 'set_rate':
             _audioEngine.setUserRate(cmd.value);
+            break;
+          case 'set_tempo_pitch':
+            _audioEngine.setTempoPitch(cmd.tempo, cmd.pitch);
             break;
           case 'set_next_info':
 

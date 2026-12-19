@@ -7,6 +7,7 @@ class SmtcController {
     this._settings = settings;
     this._mainWindow = null;
 
+    this._trackGen = 0;
     this._lyricsEntries = [];
     this._currentLyricIdx = -1;
     this._smtcLyricsOn = false;
@@ -147,11 +148,19 @@ class SmtcController {
     const track = this._player.currentTrack;
     if (!track) return;
 
+    const gen = ++this._trackGen;
+    // 新曲目信息尚未落定前，别让位置事件用旧曲目的歌词行去改写系统元数据
+    this._lyricsEntries = [];
+    this._currentLyricIdx = -1;
     const title = String(track.title || '未知曲目');
     const artist = String(track.artist || '未知艺术家');
     const album = String(track.album || '');
 
     const artwork = await this._loadCoverDataUrl(track);
+    // 封面是异步读的：读盘期间又切了歌的话，旧曲目的元数据/封面不能盖掉新的。
+    if (gen !== this._trackGen) return;
+    const current = this._player.currentTrack;
+    if (!current || current.id !== track.id) return;
 
     if (this._smtcLyricsOn) {
       const lrcText = String(track.lyrics || '');

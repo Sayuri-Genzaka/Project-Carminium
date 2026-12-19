@@ -68,8 +68,11 @@ const SETTING_KEYS = [
 const LABELS = {
   'zh-CN': { fontSize: '字号', alignLeft: '左对齐', alignCenter: '居中', alignRight: '右对齐', prev: '上一首', play: '播放', pause: '暂停', next: '下一首', lock: '锁定歌词', unlock: '解锁歌词', settings: '桌面歌词设置', close: '关闭桌面歌词' },
   'zh-TW': { fontSize: '字級', alignLeft: '靠左對齊', alignCenter: '置中', alignRight: '靠右對齊', prev: '上一首', play: '播放', pause: '暫停', next: '下一首', lock: '鎖定歌詞', unlock: '解鎖歌詞', settings: '桌面歌詞設定', close: '關閉桌面歌詞' },
+  'zh-HK': { fontSize: '字體大小', alignLeft: '靠左對齊', alignCenter: '置中', alignRight: '靠右對齊', prev: '上一首', play: '播放', pause: '暫停', next: '下一首', lock: '鎖定歌詞', unlock: '解鎖歌詞', settings: '桌面歌詞設定', close: '關閉桌面歌詞' },
   ja: { fontSize: '文字サイズ', alignLeft: '左揃え', alignCenter: '中央揃え', alignRight: '右揃え', prev: '前の曲', play: '再生', pause: '一時停止', next: '次の曲', lock: '歌詞を固定', unlock: '固定を解除', settings: 'デスクトップ歌詞の設定', close: 'デスクトップ歌詞を閉じる' },
+  ko: { fontSize: '글꼴 크기', alignLeft: '왼쪽 정렬', alignCenter: '가운데 정렬', alignRight: '오른쪽 정렬', prev: '이전 곡', play: '재생', pause: '일시정지', next: '다음 곡', lock: '가사 잠금', unlock: '가사 잠금 해제', settings: '데스크톱 가사 설정', close: '데스크톱 가사 닫기' },
   en: { fontSize: 'Font size', alignLeft: 'Align left', alignCenter: 'Align center', alignRight: 'Align right', prev: 'Previous track', play: 'Play', pause: 'Pause', next: 'Next track', lock: 'Lock lyrics', unlock: 'Unlock lyrics', settings: 'Desktop lyrics settings', close: 'Close desktop lyrics' },
+  fr: { fontSize: 'Taille de police', alignLeft: 'Aligner à gauche', alignCenter: 'Centrer', alignRight: 'Aligner à droite', prev: 'Piste précédente', play: 'Lire', pause: 'Pause', next: 'Piste suivante', lock: 'Verrouiller les paroles', unlock: 'Déverrouiller les paroles', settings: 'Paramètres des paroles sur le bureau', close: 'Fermer les paroles sur le bureau' },
   ru: { fontSize: 'Размер шрифта', alignLeft: 'По левому краю', alignCenter: 'По центру', alignRight: 'По правому краю', prev: 'Предыдущий трек', play: 'Воспроизвести', pause: 'Пауза', next: 'Следующий трек', lock: 'Закрепить текст', unlock: 'Открепить текст', settings: 'Настройки текста на рабочем столе', close: 'Закрыть текст на рабочем столе' },
 };
 

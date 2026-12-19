@@ -903,28 +903,36 @@ async function fetchAMLldbLyrics(songId) {
 }
 
 function _ttmlTimeToMs(timeStr) {
-  if (!timeStr) return 0;
-  const parts = timeStr.split(':');
-  if (parts.length === 3) {
-    const h = parseInt(parts[0], 10) || 0;
-    const m = parseInt(parts[1], 10) || 0;
-    const s = parseFloat(parts[2]) || 0;
-    return h * 3600000 + m * 60000 + s * 1000;
-  } else if (parts.length === 2) {
-    const m = parseInt(parts[0], 10) || 0;
-    const s = parseFloat(parts[1]) || 0;
-    return m * 60000 + s * 1000;
+  if (timeStr == null) return 0;
+  const raw = String(timeStr).trim();
+  if (!raw) return 0;
+  if (raw.indexOf(':') >= 0) {
+    // HH:MM:SS.fff / MM:SS.fff（时分秒也兼容 1:02.5 这种简写）
+    const parts = raw.split(':');
+    let sec = 0;
+    for (const p of parts) sec = sec * 60 + (parseFloat(p) || 0);
+    return sec * 1000;
   }
-  return 0;
+  // 纯秒数（Apple TTML 常见）：9.012 / 9.012s / 9012ms
+  const m = raw.match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i);
+  if (!m) return 0;
+  const val = parseFloat(m[1]) || 0;
+  const unit = (m[2] || 's').toLowerCase();
+  if (unit === 'ms') return val;
+  if (unit === 'm') return val * 60000;
+  if (unit === 'h') return val * 3600000;
+  return val * 1000;
 }
 
 function _spanAttr(attrs, name) {
-  const m = attrs.match(new RegExp('(?:^|\\s)' + name + '="([^"]*)"'));
+  const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = (attrs || '').match(new RegExp('(?:^|\\s)' + escaped + '\\s*=\\s*["\']([^"\']*)["\']'));
   return m ? m[1] : '';
 }
 
 function _spanText(xml) {
   return (xml || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]+>/g, '')
     .replace(/&amp;/g, '&')
@@ -932,6 +940,8 @@ function _spanText(xml) {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, '\u00a0')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => String.fromCodePoint(parseInt(n, 16)))
     .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(parseInt(n, 10)));
 }
 
@@ -1048,18 +1058,82 @@ function _trimEdgeWordSpace(words) {
   }
 }
 
-// AMLL TTML → 增强 LRC
+function _sidecarLangScore(lang, preferLatn) {
+  const l = String(lang || '').toLowerCase();
+  let score = 0;
+  if (l.indexOf('zh') === 0) score += 4;
+  if (l.indexOf('en') === 0) score += 1;
+  if (preferLatn && l.indexOf('latn') >= 0) score += 6;
+  return score;
+}
+
+// Apple Music 末端的翻译/音译侧栏：
+// <iTunesMetadata><translations><translation xml:lang="zh-Hans"><text for="L1">…</text>
+// 以及 <transliterations><transliteration xml:lang="ja-Latn">（部分文件也直接嵌在 translations 里）
+function _parseItunesSidecars(ttmlText) {
+  const translations = new Map();
+  const transliterations = new Map();
+  const collect = (tag, map, preferLatn) => {
+    const tagRe = new RegExp('<' + tag + '\\b([^>]*)>([\\s\\S]*?)<\\/' + tag + '>', 'gi');
+    let m;
+    while ((m = tagRe.exec(ttmlText)) !== null) {
+      const lang = _spanAttr(m[1] || '', 'xml:lang');
+      const inner = m[2] || '';
+      const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
+      let tm;
+      while ((tm = textRe.exec(inner)) !== null) {
+        const forKey = _spanAttr(tm[1] || '', 'for');
+        if (!forKey) continue;
+        const body = tm[2] || '';
+        if (!body.trim()) continue;
+        const cur = map.get(forKey);
+        if (!cur || _sidecarLangScore(lang, preferLatn) > _sidecarLangScore(cur.lang, preferLatn)) {
+          map.set(forKey, { lang: lang || '', inner: body });
+        }
+      }
+    }
+  };
+  collect('translation', translations, false);
+  collect('transliteration', transliterations, true);
+  return { translations, transliterations };
+}
+
+function _sidecarToLrcLine(entry, fallbackBegin, fallbackEnd) {
+  if (!entry) return '';
+  const inner = entry.inner || '';
+  const words = [];
+  for (const sp of _extractSpans(inner)) {
+    const role = _spanAttr(sp.attrs, 'ttm:role');
+    if (role && role.indexOf('x-') >= 0) continue;
+    const t = _gapSpaces(sp.gapBefore) + _spanText(sp.inner);
+    if (t === '') continue;
+    words.push({
+      t: _ttmlTimeToMs(_spanAttr(sp.attrs, 'begin')) || fallbackBegin,
+      text: t,
+    });
+  }
+  _trimEdgeWordSpace(words);
+  if (words.length > 0) {
+    return _wordsToLrcLine(fallbackBegin, words, fallbackEnd);
+  }
+  const plain = _spanText(inner).replace(/\s+/g, ' ').trim();
+  if (!plain) return '';
+  return _formatTime(fallbackBegin) + plain;
+}
+
+// AMLL / Apple Music TTML → 增强 LRC
 // - 逐词 <mm:ss.xx>；ttm:role="x-bg" 背景人声 → [bg] 标记行（含内嵌翻译/音译）
 // - 对唱：解析 ttm:agent 定义，多歌手时行首加 [s:歌手名]
-// - x-translation / x-roman → 同时间戳的翻译/音译行
+// - x-translation / x-roman 与 iTunesMetadata 侧栏 → 同时间戳的翻译/音译行
 function _ttmlToEnhancedLrc(ttmlText) {
   const result = { lrc: '', hasTranslation: false, hasRoman: false, isDuet: false };
   if (!ttmlText) return result;
   const agents = _parseTtmlAgents(ttmlText);
+  const sidecars = _parseItunesSidecars(ttmlText);
 
   // 统计全文档引用的 agent，≥2 才视为对唱（避免单歌手文件出现无意义标签）
   const seenAgents = new Set();
-  const refRe = /\sttm:agent="([^"]*)"/g;
+  const refRe = /\sttm:agent=["']([^"']*)["']/g;
   let refM;
   while ((refM = refRe.exec(ttmlText)) !== null) {
     const ids = refM[1].trim().split(/\s+/).filter(Boolean);
@@ -1077,6 +1151,7 @@ function _ttmlToEnhancedLrc(ttmlText) {
     const endMs = _ttmlTimeToMs(_spanAttr(attrs, 'end')) || beginMs;
     const pAgentIds = _spanAttr(attrs, 'ttm:agent').trim().split(/\s+/).filter(Boolean);
     const singerTag = _agentTag(pAgentIds, agents, multiAgent);
+    const pKey = _spanAttr(attrs, 'itunes:key') || _spanAttr(attrs, 'xml:id');
 
     const words = [];
     const bgLines = [];
@@ -1143,17 +1218,32 @@ function _ttmlToEnhancedLrc(ttmlText) {
 
     _trimEdgeWordSpace(words);
 
+    const lineBegin = beginMs || (words.length > 0 ? words[0].t : 0);
+    const lineEnd = endMs || lineBegin;
+    let mainEmitted = false;
     if (words.length > 0) {
-      outLines.push(_wordsToLrcLine(beginMs, words, endMs, singerTag));
+      outLines.push(_wordsToLrcLine(lineBegin, words, lineEnd, singerTag));
+      mainEmitted = true;
     } else {
       // 无逐词信息的行：整行纯文本（剔除翻译/音译后）
       const plain = _spanText(match[2]).trim();
       if (plain && plain !== transText && plain !== romanText) {
-        outLines.push(_formatTime(beginMs) + singerTag + plain);
+        outLines.push(_formatTime(lineBegin) + singerTag + plain);
+        mainEmitted = true;
       }
     }
-    if (romanText) outLines.push(_formatTime(beginMs) + romanText);
-    if (transText) outLines.push(_formatTime(beginMs) + transText);
+    let romanLine = romanText ? _formatTime(lineBegin) + romanText : '';
+    let transLine = transText ? _formatTime(lineBegin) + transText : '';
+    if (mainEmitted && !romanLine && pKey) {
+      romanLine = _sidecarToLrcLine(sidecars.transliterations.get(pKey), lineBegin, lineEnd);
+      if (romanLine) result.hasRoman = true;
+    }
+    if (mainEmitted && !transLine && pKey) {
+      transLine = _sidecarToLrcLine(sidecars.translations.get(pKey), lineBegin, lineEnd);
+      if (transLine) result.hasTranslation = true;
+    }
+    if (romanLine) outLines.push(romanLine);
+    if (transLine) outLines.push(transLine);
     for (const bl of bgLines) outLines.push(bl);
   }
   result.lrc = outLines.join('\n');
