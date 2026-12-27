@@ -1007,23 +1007,27 @@ function _wordsToLrcLine(beginMs, words, endMs, prefix) {
   return line;
 }
 
-// 解析 <ttm:agent> 定义：xml:id → 显示名（full > abbreviated > role > xml:id）
+// 解析 <ttm:agent> 定义：xml:id → 显示名（full > abbreviated > role > xml:id），
+// 同时给出分侧顺序：v1/v2 这类编号按数字排（v1 主声部在左、v2 副声部在右），
+// 其余 agent 按定义先后排。
 function _parseTtmlAgents(ttmlText) {
-  const agents = {};
-  if (!ttmlText) return agents;
+  const names = {};
+  const order = {};
+  if (!ttmlText) return { names, order };
   const agentRe = /<ttm:agent\b([^>]*?)(?:\/>|>([\s\S]*?)<\/ttm:agent>)/gi;
   let m;
+  let seq = 0;
   while ((m = agentRe.exec(ttmlText)) !== null) {
     const attrs = m[1] || '';
     const inner = m[2] || '';
-    const idM = attrs.match(/xml:id="([^"]*)"/);
+    const idM = attrs.match(/xml:id=["']([^"']*)["']/);
     if (!idM) continue;
     let name = '';
     let bestRank = 0;
     const nameRe = /<ttm:name\b([^>]*)>([\s\S]*?)<\/ttm:name>/gi;
     let nm;
     while ((nm = nameRe.exec(inner)) !== null) {
-      const type = ((nm[1].match(/type="([^"]*)"/) || [])[1]) || '';
+      const type = ((nm[1].match(/type=["']([^"']*)["']/) || [])[1]) || '';
       const text = _spanText(nm[2]).trim();
       if (!text) continue;
       const rank = type === 'full' ? 4 : type === 'abbreviated' ? 3 : type === 'role' ? 2 : 1;
@@ -1033,15 +1037,22 @@ function _parseTtmlAgents(ttmlText) {
       }
     }
     if (!name) name = idM[1];
-    agents[idM[1]] = name.replace(/[\[\]]/g, '');
+    names[idM[1]] = name.replace(/[\[\]]/g, '');
+    const vm = /^v(\d+)$/i.exec(idM[1]);
+    order[idM[1]] = vm ? parseInt(vm[1], 10) : (1000 + seq);
+    seq++;
   }
-  return agents;
+  return { names, order };
 }
 
-function _agentTag(agentIds, agents, multiAgent) {
+function _agentTag(agentIds, agentInfo, multiAgent) {
   if (!multiAgent || !agentIds || !agentIds.length) return '';
-  const name = agents[agentIds[0]];
-  return name ? '[s:' + name + ']' : '';
+  const id = agentIds[0];
+  const name = agentInfo.names[id];
+  if (!name) return '';
+  const ord = agentInfo.order[id];
+  // 带顺序前缀，前端分侧不再依赖歌手首次出现的先后（副声部可能先开口）
+  return '[s:' + (ord !== undefined ? ord + '|' : '') + name + ']';
 }
 
 function _trimEdgeWordSpace(words) {
@@ -1128,7 +1139,7 @@ function _sidecarToLrcLine(entry, fallbackBegin, fallbackEnd) {
 function _ttmlToEnhancedLrc(ttmlText) {
   const result = { lrc: '', hasTranslation: false, hasRoman: false, isDuet: false };
   if (!ttmlText) return result;
-  const agents = _parseTtmlAgents(ttmlText);
+  const agentInfo = _parseTtmlAgents(ttmlText);
   const sidecars = _parseItunesSidecars(ttmlText);
 
   // 统计全文档引用的 agent，≥2 才视为对唱（避免单歌手文件出现无意义标签）
@@ -1150,7 +1161,7 @@ function _ttmlToEnhancedLrc(ttmlText) {
     const beginMs = _ttmlTimeToMs(_spanAttr(attrs, 'begin'));
     const endMs = _ttmlTimeToMs(_spanAttr(attrs, 'end')) || beginMs;
     const pAgentIds = _spanAttr(attrs, 'ttm:agent').trim().split(/\s+/).filter(Boolean);
-    const singerTag = _agentTag(pAgentIds, agents, multiAgent);
+    const singerTag = _agentTag(pAgentIds, agentInfo, multiAgent);
     const pKey = _spanAttr(attrs, 'itunes:key') || _spanAttr(attrs, 'xml:id');
 
     const words = [];
@@ -1170,7 +1181,7 @@ function _ttmlToEnhancedLrc(ttmlText) {
         const bgBegin = _ttmlTimeToMs(_spanAttr(sp.attrs, 'begin')) || beginMs;
         const bgEnd = _ttmlTimeToMs(_spanAttr(sp.attrs, 'end')) || endMs;
         const bgAgentIds = _spanAttr(sp.attrs, 'ttm:agent').trim().split(/\s+/).filter(Boolean);
-        const bgSingerTag = _agentTag(bgAgentIds, agents, multiAgent);
+        const bgSingerTag = _agentTag(bgAgentIds, agentInfo, multiAgent);
         const bgTag = '[bg]' + bgSingerTag;
         const bgWords = [];
         let bgTrans = '';
@@ -1502,6 +1513,115 @@ function _combineLrc(original, romaji, translation) {
   return lines.join('\n');
 }
 
+// ─── 同名歌词文件转换（曲库文件夹侧车歌词）────────────────────────────────────
+// 支持 TTML / YRC / QRC / KRC / SRT / ASS / LRC / TXT，统一转成增强 LRC 交给播放器。
+
+function _fractionToMs(frac) {
+  const s = String(frac || '');
+  if (!s) return 0;
+  if (s.length === 1) return parseInt(s, 10) * 100;
+  if (s.length === 2) return parseInt(s, 10) * 10;
+  return parseInt(s.slice(0, 3), 10);
+}
+
+function _stripSubtitleTags(text) {
+  return String(text || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\{\\[^}]*\}/g, '')
+    .replace(/\{[^}]*\}/g, '')
+    .replace(/\\N/gi, ' ')
+    .trim();
+}
+
+function yrcToEnhancedLrc(yrcText) {
+  return _yrcToEnhancedLrc(yrcText);
+}
+
+// .qrc 可能是明文 QRC / 普通 LRC，也可能是 QQ 加密字段（hex 或 base64）
+function qrcBufferToEnhancedLrc(buf) {
+  if (!buf || buf.length === 0) return '';
+  const text = buf.toString('utf8').replace(/^\uFEFF/, '').trim();
+  if (!text) return '';
+  if (_isQrc(text)) return _qrcToEnhancedLrc(text);
+  if (/\[\d{2}:\d{2}[.:]\d{2,3}\]/.test(text)) return text;
+  try {
+    const decoded = _decodeQqLyricField(text);
+    if (decoded) {
+      if (_isQrc(decoded)) return _qrcToEnhancedLrc(decoded);
+      if (/\[\d{2}:\d{2}[.:]\d{2,3}\]/.test(decoded)) return decoded;
+    }
+  } catch {
+  }
+  return '';
+}
+
+function krcBufferToEnhancedLrc(buf) {
+  if (!buf || buf.length === 0) return '';
+  let text = _krcDecrypt(buf);
+  if (!text || !/^\[\d+,\d+\]/m.test(text)) {
+    const asText = buf.toString('utf8');
+    if (/^\[\d+,\d+\]/m.test(asText)) text = asText;
+  }
+  if (!text) return '';
+  return _krcToEnhancedLrc(text).lrc || '';
+}
+
+function srtToEnhancedLrc(srtText) {
+  if (!srtText) return '';
+  const text = String(srtText).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const out = [];
+  for (const block of text.split(/\n{2,}/)) {
+    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0) continue;
+    let timing = null;
+    let timingIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->/);
+      if (m) {
+        timing = m;
+        timingIdx = i;
+        break;
+      }
+    }
+    if (!timing) continue;
+    const start = (
+      (parseInt(timing[1], 10) * 60 + parseInt(timing[2], 10)) * 60 +
+      parseInt(timing[3], 10)
+    ) * 1000 + _fractionToMs(timing[4]);
+    for (let i = timingIdx + 1; i < lines.length; i++) {
+      const content = _stripSubtitleTags(lines[i]);
+      if (content) out.push(_formatTime(start) + content);
+    }
+  }
+  return out.join('\n');
+}
+
+function _assTimeToMs(str) {
+  const m = String(str || '').trim().match(/^(\d+):(\d{2}):(\d{2})[.:](\d{1,3})$/);
+  if (!m) return 0;
+  return (
+    (parseInt(m[1], 10) * 60 + parseInt(m[2], 10)) * 60 + parseInt(m[3], 10)
+  ) * 1000 + _fractionToMs(m[4]);
+}
+
+function assToEnhancedLrc(assText) {
+  if (!assText) return '';
+  const text = String(assText).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const out = [];
+  for (const line of text.split('\n')) {
+    // Dialogue: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+    const m = line.match(
+      /^\s*Dialogue:\s*([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),(.*)$/
+    );
+    if (!m) continue;
+    const start = _assTimeToMs(m[2]);
+    const content = _stripSubtitleTags(m[10]);
+    if (content) out.push(_formatTime(start) + content);
+  }
+  return out.join('\n');
+}
+
 module.exports = {
   search,
   fetchLyrics,
@@ -1516,4 +1636,9 @@ module.exports = {
   searchAMLldb,
   fetchAMLldbLyrics,
   ttmlToEnhancedLrc: _ttmlToEnhancedLrc,
+  yrcToEnhancedLrc,
+  qrcBufferToEnhancedLrc,
+  krcBufferToEnhancedLrc,
+  srtToEnhancedLrc,
+  assToEnhancedLrc,
 };

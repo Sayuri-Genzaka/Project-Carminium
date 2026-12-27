@@ -475,6 +475,16 @@
               }
             }
 
+            // 任务栏歌词：入口同样在标题栏菜单，设置页的开关与子项一起对齐。
+            if (s.taskbar_lyrics !== undefined) {
+              if (App.titlebar && App.titlebar.syncTaskbarLyrics) {
+                App.titlebar.syncTaskbarLyrics(!!s.taskbar_lyrics);
+              }
+              if (App.pages && App.pages.settings && App.pages.settings.onTaskbarLyricsChanged) {
+                App.pages.settings.onTaskbarLyricsChanged(!!s.taskbar_lyrics);
+              }
+            }
+
             if (s.np_background_mode !== undefined && App.nowPlaying &&
                 App.nowPlaying.refreshBackgroundMode) {
               App.nowPlaying.refreshBackgroundMode(s.np_background_mode);
@@ -483,6 +493,11 @@
             if (s.np_info_position !== undefined && App.nowPlaying &&
                 App.nowPlaying.refreshInfoPosition) {
               App.nowPlaying.refreshInfoPosition(s.np_info_position);
+            }
+
+            if (s.np_fullscreen_layout !== undefined && App.nowPlaying &&
+                App.nowPlaying.refreshFullscreenLayout) {
+              App.nowPlaying.refreshFullscreenLayout(s.np_fullscreen_layout);
             }
 
             if (s.acrylic_background !== undefined) {
@@ -1512,12 +1527,25 @@
     return playlistsSubmenu && !playlistsSubmenu.hidden;
   }
 
+  function _renderPlaylistsNavIcon(playlists) {
+    var indicator = document.getElementById('nav-playlists-indicator');
+    if (!indicator) return;
+    var covers = [];
+    (playlists || []).some(function (pl) {
+      covers = App.utils.playlistCovers(pl, 128);
+      return covers.length > 0;
+    });
+    indicator.innerHTML = App.utils.playlistArt({ seed: 'playlists', covers: covers });
+    App.utils.tintPlaylistArt(indicator);
+  }
+
   function _renderPlaylistsSubmenu(playlists) {
     if (!playlistsListEl) return;
 
     playlistsListEl.innerHTML = '';
     var t = App.i18n ? App.i18n.t.bind(App.i18n) : function (k) { return k; };
     var all = playlists || [];
+    _renderPlaylistsNavIcon(all);
 
     function _groupTitle(label) {
       var el = document.createElement('div');
@@ -1556,16 +1584,10 @@
       item.type = 'button';
       item.className = 'nav-submenu-item';
 
-      var iconHtml;
-      if (isRemote && pl.cover_art_id && pl.server_id && window.__coverBase) {
-        iconHtml = '<img class="nav-submenu-item-cover" src="' + window.__coverBase + '/subsonic/cover/' +
-          pl.server_id + '/' + encodeURIComponent(pl.cover_art_id) + '" alt="" loading="lazy"' +
-          ' onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'inline-flex\'">' +
-          '<span class="material-symbols-rounded nav-submenu-item-icon" style="display:none">cloud</span>';
-      } else {
-        iconHtml = '<span class="material-symbols-rounded nav-submenu-item-icon">' +
-          (isRemote ? 'cloud' : 'playlist_play') + '</span>';
-      }
+      var iconHtml = App.utils.playlistArt({
+        seed: pl.name || ('pl' + pl.id),
+        covers: App.utils.playlistCovers(pl, 128),
+      });
 
       item.innerHTML = iconHtml +
         '<span class="nav-submenu-item-name">' + App.utils.esc(pl.name) + '</span>' +
@@ -1669,6 +1691,8 @@
         group.items.forEach(function (pl) { list.appendChild(_playlistItem(pl, true)); });
       });
     });
+
+    App.utils.tintPlaylistArt(playlistsListEl);
   }
 
   App.playlists = App.playlists || {};
@@ -1942,7 +1966,7 @@
               // 节点与缓冲并记下新曲目信息，避免新 PCM 被塞进旧节点。
               // 人声分离按 trackId 从媒体服务器取原始文件，与本地是否流式无关。
               _audioEngine.setVocalTrack(cmd.trackId || '');
-              _audioEngine.prepareStreaming(cmd.filePath, cmd.durationMs, cmd.seekOffsetMs);
+              _audioEngine.prepareStreaming(cmd.filePath, cmd.durationMs, cmd.seekOffsetMs, cmd.streamId);
             } else {
               // 人声分离需要从媒体服务器按 trackId 取原始文件
               _audioEngine.setVocalTrack(cmd.trackId || '');
@@ -1962,7 +1986,7 @@
             if (cmd.trackId !== undefined) _audioEngine.setVocalTrack(cmd.trackId || '');
             _audioEngine.playStreaming(cmd.durationMs, cmd.seekOffsetMs, cmd.paused,
               cmd.channels ? { channels: cmd.channels, layout: cmd.layout } : null,
-              cmd.filePath);
+              cmd.filePath, cmd.streamId);
 
             _applyTrackLoudness(cmd.filePath, cmd.trackId);
 
@@ -1977,13 +2001,13 @@
             _audioEngine.pause(cmd.positionMs);
             break;
           case 'resume':
-            _audioEngine.resume(cmd.restream ? cmd.positionMs : null, cmd.resumePositionMs, cmd.resumeToken);
+            _audioEngine.resume(cmd.restream ? cmd.positionMs : null, cmd.resumePositionMs, cmd.resumeToken, cmd.streamId);
             break;
           case 'resume_started':
             _audioEngine.notifyResumeStarted(cmd.token, cmd.positionMs);
             break;
           case 'seek':
-            _audioEngine.seek(cmd.positionMs, cmd.durationMs);
+            _audioEngine.seek(cmd.positionMs, cmd.durationMs, cmd.streamId);
             break;
           case 'set_volume':
             _audioEngine.setVolume(cmd.level);
@@ -2017,7 +2041,7 @@
           case 'set_next_info':
 
             _audioEngine.setNextInfo(cmd.filePath, cmd.durationMs,
-              cmd.forceStreaming, cmd.nextStartOffsetMs);
+              cmd.forceStreaming, cmd.nextStartOffsetMs, cmd.streamId);
 
             _prefetchTrackLoudness(cmd.filePath, cmd.trackId);
 
@@ -2038,21 +2062,32 @@
       }
     };
 
-    window.__electronAPI.onAudioPcmMain(function (float32Array) {
-      _audioEngine.pushMainPcm(float32Array);
-    });
-    window.__electronAPI.onAudioPcmNext(function (float32Array) {
-      _audioEngine.pushNextPcm(float32Array);
-    });
-    window.__electronAPI.onAudioFfmpegState(function (channel, finished) {
-      if (channel === 'main') _audioEngine.setMainFfmpegFinished(finished);
-      else _audioEngine.setNextFfmpegFinished(finished);
-    });
-    if (window.__electronAPI.onAudioPromoted) {
-      window.__electronAPI.onAudioPromoted(function () {
-        _audioEngine.notifyMainPromoted();
+    if (window.__electronAPI.onAudioControl) {
+      window.__electronAPI.onAudioControl(function (json) {
+        window.__handleAudioControl(json);
       });
     }
+    if (window.__electronAPI.onAudioControlAwait) {
+      window.__electronAPI.onAudioControlAwait(function (id, json) {
+        var result;
+        try { result = window.__handleAudioControl(json); } catch (e) { result = null; }
+        Promise.resolve(result).then(function (v) {
+          window.__electronAPI.sendAudioControlReply(id, v === undefined ? null : v);
+        }, function () {
+          window.__electronAPI.sendAudioControlReply(id, null);
+        });
+      });
+    }
+    window.__electronAPI.onAudioPcmMain(function (streamId, float32Array) {
+      _audioEngine.pushMainPcm(streamId, float32Array);
+    });
+    window.__electronAPI.onAudioPcmNext(function (streamId, float32Array) {
+      _audioEngine.pushNextPcm(streamId, float32Array);
+    });
+    window.__electronAPI.onAudioFfmpegState(function (channel, streamId, finished, error) {
+      if (channel === 'main') _audioEngine.setMainFfmpegFinished(streamId, finished, error);
+      else _audioEngine.setNextFfmpegFinished(streamId, finished, error);
+    });
 
     console.log('[app] AudioEngine bridge connected');
 

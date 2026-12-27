@@ -12,7 +12,7 @@
   if (typeof root !== 'undefined') root.AutoMixPlanner = api;
 })(typeof self !== 'undefined' ? self : this, function () {
 
-  var VERSION = 5;
+  var VERSION = 6;
   var DEFAULTS = {
     minBars: 2,
     bars: 4,
@@ -189,6 +189,104 @@
       count++;
     }
     return count ? sum / count : null;
+  }
+
+  /* ---------------- 和声 / 音色匹配 ----------------
+   * 整段交叠的和声内容越接近（chroma 余弦），叠在一起越不浑浊；
+   * 频谱质心越接近，越不需要靠水洗去掩盖音色断层。
+   * 缺字段时返回 known=false，由评分层直接跳过（不做 0 分惩罚）。 */
+  function chromaVec(profile, startMs, durationMs) {
+    var frames = profile && profile.frames;
+    var chroma = frames && frames.chroma;
+    if (!chroma || !chroma.length || !(durationMs > 0)) return null;
+    var hop = num(frames.chromaHopMs, 4000);
+    var rows = Math.floor(chroma.length / 12);
+    if (!(rows > 0)) return null;
+    var from = clamp(Math.floor(startMs / hop), 0, rows - 1);
+    var to = clamp(Math.ceil((startMs + durationMs) / hop), 0, rows - 1);
+    var v = new Float64Array(12), n = 0;
+    for (var r = from; r <= to; r++) {
+      for (var c = 0; c < 12; c++) v[c] += num(chroma[r * 12 + c], 0);
+      n++;
+    }
+    if (!n) return null;
+    var norm = 0;
+    for (var z = 0; z < 12; z++) { v[z] /= n; norm += v[z] * v[z]; }
+    norm = Math.sqrt(norm);
+    if (!(norm > 1e-6)) return null;
+    for (var q = 0; q < 12; q++) v[q] /= norm;
+    return v;
+  }
+
+  function harmonyFit(a, b, exitMs, entryMs, durationMs) {
+    var va = chromaVec(a, exitMs, durationMs);
+    var vb = chromaVec(b, entryMs, durationMs);
+    if (!va || !vb) return { value: null, known: false };
+    var dot = 0;
+    for (var i = 0; i < 12; i++) dot += va[i] * vb[i];
+    return { value: clamp(dot, 0, 1), known: true };
+  }
+
+  function brightnessFit(a, b, exitMs, entryMs, durationMs) {
+    var ca = seriesStats(a, 'centroid', exitMs, durationMs);
+    var cb = seriesStats(b, 'centroid', entryMs, durationMs);
+    if (!ca.known || !cb.known || !(ca.mean > 0) || !(cb.mean > 0)) {
+      return { value: null, known: false };
+    }
+    var ratio = Math.max(ca.mean, cb.mean) / Math.min(ca.mean, cb.mean);
+    return { value: clamp(1 - (ratio - 1) / 2, 0, 1), known: true };
+  }
+
+  function frameAt(profile, key, ms) {
+    var frames = profile && profile.frames;
+    var arr = frames && frames[key];
+    if (!arr || !arr.length) return null;
+    var hop = num(frames.hopMs, 1000);
+    var idx = clamp(Math.round(ms / hop), 0, arr.length - 1);
+    var v = arr[idx];
+    return (typeof v === 'number' && isFinite(v)) ? v : null;
+  }
+
+  /* 水洗曲线：交叠段里人声/低频同时密集的地方多冲一点，其余地方保持克制。
+   * 这样水洗始终是原曲的"旁路湿声"，只在最需要遮住冲突的位置加重。 */
+  function buildWash(chosen, a, b, kf) {
+    var durationMs = chosen.durationMs;
+    var n = 24;
+    var curve = null;
+    var maxMod = 0;
+    if (durationMs >= 800 && a && b && a.frames && b.frames &&
+        a.frames.vocal && b.frames.vocal) {
+      var arr = [];
+      var valid = 0;
+      for (var i = 0; i < n; i++) {
+        var t = durationMs * (i + 0.5) / n;
+        var va = frameAt(a, 'vocal', chosen.exitMs + t);
+        var vb = frameAt(b, 'vocal', chosen.entryMs + t);
+        var la = frameAt(a, 'lowRatio', chosen.exitMs + t);
+        var lb = frameAt(b, 'lowRatio', chosen.entryMs + t);
+        var v = (va !== null && vb !== null) ? clamp(va, 0, 1) * clamp(vb, 0, 1) : 0;
+        var l = (la !== null && lb !== null) ? clamp(la, 0, 1) * clamp(lb, 0, 1) : 0;
+        var m = clamp(v * 1.8 + l * 0.9, 0, 1);
+        arr.push(Math.round(m * 100) / 100);
+        if (va !== null && vb !== null) valid++;
+        if (m > maxMod) maxMod = m;
+      }
+      if (valid >= Math.max(2, Math.floor(n / 2)) && maxMod > 0.04) curve = arr;
+    }
+    var boost = 0;
+    if (chosen.vocalConflict !== null && chosen.vocalConflict !== undefined) {
+      boost += clamp(chosen.vocalConflict * 1.6, 0, 1) * 0.55;
+    }
+    if (chosen.lowConflict !== null && chosen.lowConflict !== undefined) {
+      boost += clamp(chosen.lowConflict, 0, 1) * 0.45;
+    }
+    if (kf && kf.known && kf.value !== null) boost += (1 - clamp(kf.value, 0, 1)) * 0.25;
+    boost = clamp(boost, 0, 1);
+    return {
+      enabled: durationMs >= 800,
+      boost: Math.round(boost * 100) / 100,
+      curve: curve,
+    };
   }
 
   function intervalStats(a, b, exitMs, entryMs, durationMs) {
@@ -368,9 +466,12 @@
     return Math.floor(duration);
   }
 
-  function gridDuration(A, B, a, b, opts, barRef) {
+  function gridDuration(A, B, a, b, opts, barRef, ratio) {
     var durationA = profileDuration(a), durationB = profileDuration(b);
-    var availA = durationA > 0 ? (durationA - A.tMs) / barRef : Infinity;
+    // 退出曲若被拉伸到下一首的速度（ratio<1），交叠段每输出 1 秒要消耗 1/ratio 秒源音频。
+    // 可用时长必须按源时长换算，否则交叠还没结束退出曲就先播完了。
+    var rateFactor = (ratio > 0 && ratio < 1) ? ratio : 1;
+    var availA = durationA > 0 ? (durationA - A.tMs) * rateFactor / barRef : Infinity;
     var availB = durationB > 0 ? (durationB - B.tMs) / barRef : Infinity;
     var maxBars = Math.floor(Math.min(availA, availB));
     var desired = opts.radical ? opts.radicalBars : opts.bars;
@@ -418,12 +519,19 @@
     var beatA = medianBeatMs(a), beatB = medianBeatMs(b);
     var fallbackBpm = num(a.tempo && a.tempo.primary, 0) || num(b.tempo && b.tempo.primary, 0) || 120;
     var barRef = barMs(a) || barMs(b) || (60000 / Math.max(40, fallbackBpm) * 4);
+    // 变速对齐时退出曲被拉伸到下一首的节拍网格：交叠时长按拉伸后的目标小节长度取整，
+    // 保证交叠在下一首的（以及拉伸后退出曲的）小节线/乐句头结束，而不是停在半小节。
+    var targetBarRef = barRef;
+    if (tempoMatchable && Math.abs(pairing.ratio - 1) > 1e-3) {
+      var stretchedBar = barRef * pairing.ratio;
+      if (stretchedBar > 400) targetBarRef = stretchedBar;
+    }
     var accepted = [], rejected = [], energyEvidence = false;
 
     for (var i = 0; i < exits.length; i++) {
       for (var j = 0; j < entries.length; j++) {
         var A = exits[i], B = entries[j];
-        var grid = gridDuration(A, B, a, b, gridOpts, barRef);
+        var grid = gridDuration(A, B, a, b, gridOpts, targetBarRef, pairing.known ? pairing.ratio : 1);
         var safeDuration = fitDuration(opts.safeDurationMs, A.tMs, B.tMs, a, b, opts);
         var shortDuration = fitDuration(opts.shortDurationMs, A.tMs, B.tMs, a, b, opts);
         var longDuration = fitDuration(grid.durationMs, A.tMs, B.tMs, a, b, opts);
@@ -498,6 +606,10 @@
     if (!(candidate.durationMs >= opts.minDurationMs)) why.push('duration_below_minimum');
     if (!(candidate.durationMs <= opts.maxDurationMs)) why.push('duration_above_maximum');
     if (durationA > 0 && candidate.exitMs + candidate.durationMs > durationA + 1) why.push('overlap_exceeds_current_track');
+    if (durationA > 0 && candidate.ratio > 0 && candidate.ratio < 1 &&
+        candidate.exitMs + candidate.durationMs / candidate.ratio > durationA + 5) {
+      why.push('overlap_exceeds_current_track_after_stretch');
+    }
     if (durationB > 0 && candidate.entryMs + candidate.durationMs > durationB + 1) why.push('overlap_exceeds_next_track');
     if (!(candidate.ratio > 0) || !isFinite(candidate.ratio)) why.push('invalid_rate');
     if (Math.abs(candidate.ratio - 1) > stretchCapability(a, b, opts).maxStretch + 1e-6) why.push('rate_quality_ceiling_exceeded');
@@ -540,9 +652,11 @@
   function scoreCandidate(candidate, a, b, pairing, kf) {
     var A = candidate.pointA, B = candidate.pointB, interval = candidate.interval;
     var terms = { tempo: null, phase: null, phrase: null, energy: null, low: null,
-      transient: null, key: null, vocal: null, structure: null, mixPoint: null };
+      transient: null, key: null, vocal: null, structure: null, mixPoint: null,
+      harmony: null, brightness: null };
     var weights = { tempo: 0, phase: 0, phrase: 0, energy: 0, low: 0,
-      transient: 0, key: 0, vocal: 0, structure: 0, mixPoint: 0 };
+      transient: 0, key: 0, vocal: 0, structure: 0, mixPoint: 0,
+      harmony: 0, brightness: 0 };
     var evidence = {};
 
     if (pairing.known) {
@@ -654,6 +768,19 @@
       weights.structure = 0.10;
       evidence.structure = Math.max(num(segmentA && segmentA.confidence, 0),
         num(segmentB && segmentB.confidence, 0), 0.55);
+    }
+
+    var hf = harmonyFit(a, b, A.tMs, B.tMs, candidate.durationMs);
+    if (hf.known) {
+      terms.harmony = hf.value;
+      weights.harmony = 0.08;
+      evidence.harmony = 0.72;
+    }
+    var bf = brightnessFit(a, b, A.tMs, B.tMs, candidate.durationMs);
+    if (bf.known) {
+      terms.brightness = bf.value;
+      weights.brightness = 0.05;
+      evidence.brightness = 0.68;
     }
 
     if (typeof A.score === 'number' || typeof B.score === 'number') {
@@ -792,15 +919,18 @@
 
   function buildEq(chosen) {
     var enabled = chosen.strategy === 'beatmatch' || chosen.strategy === 'tempo-ramp' ||
-      chosen.strategy === 'eq-swap' || chosen.strategy === 'vocal-avoid';
-    // structure-blend、safe/short/phrase 淡化一律 eq:null，避免触发旧播放链的 wash。
+      chosen.strategy === 'eq-swap' || chosen.strategy === 'vocal-avoid' ||
+      chosen.strategy === 'beatmatched-long-blend' || chosen.strategy === 'structure-blend';
+    // 其余（safe/short/phrase 淡化）一律 eq:null，避免短淡化里引入明显音色变化。
     if (!enabled || chosen.durationMs < 1200) return null;
+    var gentle = chosen.strategy === 'structure-blend';
     var eq = {
       enabled: true,
-      aHighpassHz: chosen.strategy === 'vocal-avoid' ? 180 : 220,
-      bLowpassHz: chosen.strategy === 'vocal-avoid' ? 5000 : 4200,
+      aHighpassHz: chosen.strategy === 'vocal-avoid' ? 180 : (gentle ? 200 : 220),
+      bLowpassHz: chosen.strategy === 'vocal-avoid' ? 5000 : (gentle ? 3600 : 4200),
       swapAt: 0.5,
-      bassSwap: chosen.strategy === 'beatmatch' || chosen.strategy === 'tempo-ramp' || chosen.strategy === 'eq-swap',
+      bassSwap: chosen.strategy === 'beatmatch' || chosen.strategy === 'tempo-ramp' ||
+        chosen.strategy === 'eq-swap' || chosen.strategy === 'beatmatched-long-blend',
       curve: 'equal-power',
     };
     if (chosen.strategy === 'vocal-avoid') {
@@ -816,7 +946,7 @@
     return eq;
   }
 
-  function makeOutput(a, b, opts, chosen, accepted, rejected, fallback, pairing) {
+  function makeOutput(a, b, opts, chosen, accepted, rejected, fallback, pairing, kf) {
     var sorted = accepted.slice().sort(compareCandidates);
     var topCandidates = sorted.slice(0, 5).map(function (candidate) { return candidateSummary(candidate); });
     var alternatives = sorted.filter(function (candidate) { return candidate !== chosen; }).slice(0, 6).map(function (candidate) {
@@ -858,6 +988,8 @@
       tempoRampMs: chosen.strategy === 'tempo-ramp' ? Math.round((medianBeatMs(a) || 500) * 8) : 0,
       score: chosen.total, terms: chosen.terms, confidence: chosen.confidence,
       eq: buildEq(chosen),
+      wash: buildWash(chosen, a, b, kf),
+      radical: !!opts.radical,
       reason: {
         selected: selected, confidence: chosen.confidence,
         gaplessFallback: !opts.nextStreaming &&
@@ -881,15 +1013,17 @@
     var B = { tMs: 0, type: 'head', score: 0, beatIndex: -1, isDownbeat: false, isPhrase: false };
     var chosen = baseCandidate('hard-cut', A, B, a, b, 400, 0, 1);
     chosen.terms = { tempo: null, phase: null, phrase: null, energy: null, low: null,
-      transient: null, key: null, vocal: null, structure: null, mixPoint: null };
+      transient: null, key: null, vocal: null, structure: null, mixPoint: null,
+      harmony: null, brightness: null };
     chosen.weights = { tempo: 0, phase: 0, phrase: 0, energy: 0, low: 0,
-      transient: 0, key: 0, vocal: 0, structure: 0, mixPoint: 0 };
+      transient: 0, key: 0, vocal: 0, structure: 0, mixPoint: 0,
+      harmony: 0, brightness: 0 };
     chosen.baseScore = 0; chosen.strategyBonus = 0; chosen._total = 0.1; chosen.total = 0.1;
     chosen.confidence = 0; chosen.why = [why]; chosen.lowConflict = null; chosen.vocalConflict = null;
     chosen.energyA = chosen.interval.a.rmsDb.known ? r2(chosen.interval.a.rmsDb.mean) : null;
     chosen.energyB = chosen.interval.b.rmsDb.known ? r2(chosen.interval.b.rmsDb.mean) : null;
     chosen.keyKnown = false; chosen.conservative = true;
-    return makeOutput(a, b, opts, chosen, [chosen], built.rejected, [{ why: why }], built.pairing);
+    return makeOutput(a, b, opts, chosen, [chosen], built.rejected, [{ why: why }], built.pairing, null);
   }
 
   /* ---------------- 专辑连续曲 ----------------
@@ -1030,7 +1164,7 @@
         fallback.push({ to: safe.strategy, total: safe.total, confidence: safe.confidence });
       }
     }
-    return makeOutput(a, b, opts, chosen, built.accepted, built.rejected, fallback, built.pairing);
+    return makeOutput(a, b, opts, chosen, built.accepted, built.rejected, fallback, built.pairing, built.key);
   }
 
   function fallbackPlan(opts, why) {
@@ -1062,7 +1196,7 @@
     if (planObj.gaplessFallback) parts.push('条件无缝兜底');
     if (planObj.strategy === 'album-sequence') parts.push('专辑连续曲 · 不做重叠');
     if (Math.abs((planObj.ratio || 1) - 1) > 1e-4) parts.push('速率 ×' + planObj.ratio.toFixed(3));
-    var keys = ['tempo', 'phase', 'phrase', 'energy', 'low', 'transient', 'key', 'vocal', 'structure'];
+    var keys = ['tempo', 'phase', 'phrase', 'energy', 'low', 'transient', 'key', 'vocal', 'structure', 'harmony', 'brightness'];
     var values = [];
     for (var i = 0; i < keys.length; i++) {
       if (terms[keys[i]] !== null && terms[keys[i]] !== undefined) values.push(keys[i] + '=' + terms[keys[i]]);

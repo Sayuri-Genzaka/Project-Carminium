@@ -75,6 +75,10 @@ class MusicPlayer extends EventEmitter {
     this._plannedNextEntryMs = 0;
     this._lastAppliedNextEntryMs = -1;
     this._applyPlanInFlight = false;
+    // 过渡计划里的退出点/交叠时长：流式预载解码器据此提前启动，
+    // 不再只看「离曲终还有多久」（退出点可能远早于曲终）。
+    this._plannedTransitionExitMs = 0;
+    this._plannedTransitionOverlapMs = 0;
 
     this._webAudioEnabled = false;
 
@@ -106,25 +110,6 @@ class MusicPlayer extends EventEmitter {
       this._renderer.setSpatialEnabled(this._spatialEnabled);
     }
   }
-
-  setVbeEnabled(enabled) {
-    if (this._renderer && typeof this._renderer.setVbeEnabled === 'function') {
-      this._renderer.setVbeEnabled(!!enabled);
-    }
-  }
-
-  setVbeParams(params) {
-    if (this._renderer && typeof this._renderer.setVbeParams === 'function') {
-      this._renderer.setVbeParams(params);
-    }
-  }
-
-  resetVbe() {
-    if (this._renderer && typeof this._renderer.resetVbe === 'function') {
-      this._renderer.resetVbe();
-    }
-  }
-
 
   _getDeviceIndex() {
     const devId = this._settings ? this._settings.get('audio_output_device', '') : '';
@@ -254,6 +239,10 @@ class MusicPlayer extends EventEmitter {
     if (!this._renderer || !this._renderer._decoder) return false;
     if (this._radicalTransitions) return false;
     if (this._tempoPitchActive()) return true;
+    // AutoMix 离线过渡需要主播与预载路都能整曲寻址（交叠段要做不变调变速、
+    // 电平匹配、EQ 交接与水洗离线合成）；开启 AutoMix 时本地曲目一律走整曲解码，
+    // 不再为省内存走流式环形缓冲。
+    if (this._automixEnabled) return false;
     if (!this._settings) return false;
     if (this._settings.get('stream_local_decode', true) !== true) return false;
     return true;
@@ -284,9 +273,9 @@ class MusicPlayer extends EventEmitter {
     if (!track || !this._renderer || !this._renderer.isInitialized) return;
     if (!this._webAudioEnabled) return;
     // 只有正在播放/暂停在某一首时才需要换链路，避免启动时被设置同步带着起播
-    if (this._fe_state !== 'playing' && this._fe_state !== 'paused') return;
-    if (this._renderer._webAudioBrowserDecode !== false) return;
-    if (this._needsFFmpegForTrack(track)) return;
+    if (this._fe_state !== 'playing' && this._fe_state !== 'paused') return false;
+    if (this._renderer._webAudioBrowserDecode !== false) return false;
+    if (this._needsFFmpegForTrack(track)) return false;
     const paused = this._fe_state !== 'playing';
     try {
       this._renderer.cancelPreloadNext();
@@ -297,6 +286,7 @@ class MusicPlayer extends EventEmitter {
     this._playNative(track, paused, Math.max(0, Math.round(positionMs) || 0)).catch((e) => {
       console.warn('[player] restart for buffer mode failed:', e.message);
     });
+    return true;
   }
 
   /**
@@ -331,6 +321,39 @@ class MusicPlayer extends EventEmitter {
   _handleAudioPositionTick(ms) {
     this._fe_position = ms;
     this.emit('position_changed', ms);
+    this._maybeStartNextDecoder();
+  }
+
+  /**
+   * 预载的下一首解码器延迟到临近过渡时才启动，避免整首播放期间常驻第二个 ffmpeg。
+   */
+  _maybeStartNextDecoder() {
+    if (!this._renderer || !this._renderer.isInitialized) return;
+    if (this._fe_state !== 'playing') return;
+    if (!this._renderer._nextDecodeDeferred) return;
+    const nextTrack = this._getNextTrackForPreload();
+    if (!nextTrack) return;
+    const currentTrack = this._queue[this._current_index];
+    const currentNeeds = this._webAudioEnabled && currentTrack && this._needsFFmpegForTrack(currentTrack);
+    const nextNeeds = this._webAudioEnabled && this._needsFFmpegForTrack(nextTrack);
+    // 只要 next 会被送进流式节点（当前或下一首需要 FFmpeg），就得启动 next 解码器。
+    if (!this._webAudioEnabled || (!currentNeeds && !nextNeeds)) return;
+    const pos = this._fe_position || 0;
+    const remaining = (this._fe_duration || 0) - pos;
+    const exitMs = this._plannedTransitionExitMs || 0;
+    // 退出点可能远早于曲终（长交叠/乐句头）：按「距退出点」而不是只按「距曲终」提前量判定，
+    // 同时提前量必须覆盖交叠时长本身，否则过渡开始时下一首还一篇 PCM 都没有。
+    const toExit = exitMs > 0 ? exitMs - pos : remaining;
+    const overlapMs = this._plannedTransitionOverlapMs || 0;
+    const lead = Math.max(12000, (this._crossfadeDurationMs || 4000) + 6000, overlapMs + 6000);
+    if (Math.min(remaining, toExit) > lead) return;
+    const seekMs = Math.max(0, this._plannedNextEntryMs || 0);
+    const id = this._renderer.startNextDecoder(seekMs);
+    if (id) {
+      console.log('[player] next decoder started late, remaining=' +
+        Math.round(remaining) + 'ms toExit=' + Math.round(toExit) +
+        'ms seek=' + seekMs + ' stream=' + id);
+    }
   }
 
   _handleAudioEnded() {
@@ -422,14 +445,6 @@ class MusicPlayer extends EventEmitter {
       // 与 restoreState 的暂停恢复保持一致的收尾：定位、暂停、停掉解码线程。
       this._playNative(this._queue[index], true, start).then(() => {
         if (this._renderer && this._renderer.isInitialized) {
-          if (start > 0) {
-            this._renderer.seek(start);
-            this.emit('audio_control', JSON.stringify({
-              action: 'seek',
-              positionMs: start,
-              durationMs: this._fe_duration || 0,
-            }));
-          }
           this._renderer.pause();
           this._renderer.suspendDecoders();
           this.emit('state_changed', 'paused');
@@ -735,6 +750,8 @@ class MusicPlayer extends EventEmitter {
     this._inCrossfade = false;
     this._plannedNextEntryMs = 0;
     this._lastAppliedNextEntryMs = -1;
+    this._plannedTransitionExitMs = 0;
+    this._plannedTransitionOverlapMs = 0;
 
     const filePath = this._resolvePlayablePath(track);
     if (!filePath) {
@@ -820,6 +837,7 @@ class MusicPlayer extends EventEmitter {
         durationMs: durationMs,
         seekOffsetMs: startPositionMs,
         paused: !!startPaused,
+        streamId: info && info.streamId ? info.streamId : 0,
         // 流式曲目渲染层只需建流式节点，不要在 playCurrent 里整曲解码；
         // 否则主进程刚整文件读完，play_streaming 一到又把这份数据丢掉。
         streaming: this._webAudioEnabled && needsFFmpeg,
@@ -847,6 +865,7 @@ class MusicPlayer extends EventEmitter {
           durationMs: durationMs,
           seekOffsetMs: startPositionMs,
           paused: !!startPaused,
+          streamId: info && info.streamId ? info.streamId : 0,
           channels: info.channels || 2,
           layout: info.layout || '',
           filePath: filePath,
@@ -893,11 +912,6 @@ class MusicPlayer extends EventEmitter {
   }
 
   async _preloadNextTrack() {
-    console.log('[player] _preloadNextTrack called:',
-      'renderer:', !!this._renderer,
-      'automixEnabled:', this._automixEnabled,
-      'initialized:', !!this._renderer?.isInitialized,
-      'nextFilePath:', !!this._renderer?._nextFilePath);
     if (!this._renderer) return;
     if (!this._automixEnabled) return;
     if (!this._renderer.isInitialized) return;
@@ -905,47 +919,47 @@ class MusicPlayer extends EventEmitter {
 
     const currentTrack = this._queue[this._current_index];
     const nextTrack = this._getNextTrackForPreload();
-    if (!nextTrack) {
-      console.log('[player] preload: no next track for preload');
-      return;
-    }
+    if (!nextTrack) return;
 
     const filePath = this._resolvePlayablePath(nextTrack);
     if (!filePath) return;
-
-    if (this._tempoPitchActive()) {
-      return;
-    }
+    if (this._tempoPitchActive()) return;
 
     const currentNeedsFFmpeg = this._webAudioEnabled && currentTrack && this._needsFFmpegForTrack(currentTrack);
     const nextNeedsFFmpeg = this._webAudioEnabled && this._needsFFmpegForTrack(nextTrack);
     const skipFFmpeg = this._webAudioEnabled && !currentNeedsFFmpeg && !nextNeedsFFmpeg;
+    // 当前或下一首任一需要 FFmpeg，next 就必须走流式节点（AudioEngine 支持 buffer↔streaming）；
+    // 只看当前曲会把「当前整曲解码 + 下一首 m4a/aac」误送进浏览器解码并失败。
+    const forceStreaming = currentNeedsFFmpeg || nextNeedsFFmpeg;
+    const nextStartOffsetMs = forceStreaming ? Math.max(0, this._plannedNextEntryMs || 0) : 0;
 
-    const forceStreaming = currentNeedsFFmpeg;
-    const nextStartOffsetMs = nextNeedsFFmpeg ? Math.max(0, this._plannedNextEntryMs || 0) : 0;
-
-    const mode = 'AutoMix';
-    console.log(`[player] ${mode}: preloading next track:`, nextTrack.title || nextTrack.id,
+    console.log('[player] AutoMix: preloading next track:', nextTrack.title || nextTrack.id,
       'skipFFmpeg:', skipFFmpeg, 'forceStreaming:', forceStreaming);
 
-    const metaDurationMs = this._resolveDuration(0, nextTrack);
-    // next 的声道布局必须先于 set_next_info 落地：渲染侧要按它建流式节点，
-    // 建错通道数就得整条重来（还会丢掉已经预滚的 PCM）。
-    // 立体声也要发（2ch），否则会继承上一首多声道的残留格式。
-    let nextFormat = { channels: 2, layout: '' };
-    if (nextNeedsFFmpeg && !skipFFmpeg) {
-      try {
-        nextFormat = await this._renderer.probeAudio(filePath);
-      } catch (e) {
-        console.warn('[player] probe next format failed:', e.message);
-      }
+    // 只提前解析元数据并预留 streamId；ffmpeg 延迟到临近过渡再启动
+    let info;
+    try {
+      info = await this._renderer.preloadNext(filePath, {
+        skipFFmpeg,
+        seekMs: nextStartOffsetMs,
+        deferDecode: true,
+      });
+    } catch (e) {
+      console.warn('[player] preloadNext failed:', e.message);
+      return;
     }
-    this._emitSourceFormat('next', nextFormat);
+    this._emitSourceFormat('next', {
+      channels: info.channels || 2,
+      layout: info.layout || '',
+    });
+
+    const durationMs = this._resolveDuration(info.durationMs, nextTrack);
     this.emit('audio_control', JSON.stringify({
       action: 'set_next_info',
       filePath: filePath,
-      durationMs: metaDurationMs,
+      durationMs: durationMs,
       forceStreaming: forceStreaming,
+      streamId: info.streamId || 0,
       trackId: nextTrack.id || '',
       title: nextTrack.title || '',
       artist: nextTrack.artist || nextTrack.album_artist || '',
@@ -959,43 +973,23 @@ class MusicPlayer extends EventEmitter {
       nextStartOffsetMs: nextStartOffsetMs,
     }));
     this._lastAppliedNextEntryMs = nextStartOffsetMs;
-    console.log(`[player] ${mode}: set_next_info sent early (duration=${metaDurationMs}ms from metadata`,
-      'nextOffset=' + nextStartOffsetMs + 'ms)');
-
-    try {
-      const info = await this._renderer.preloadNext(filePath, { skipFFmpeg, seekMs: nextStartOffsetMs });
-      const probedMs = this._resolveDuration(info.durationMs, nextTrack);
-      if (probedMs > 0 && probedMs !== metaDurationMs) {
-        this.emit('audio_control', JSON.stringify({
-          action: 'set_next_info',
-          filePath: filePath,
-          durationMs: probedMs,
-          forceStreaming: forceStreaming,
-          trackId: nextTrack.id || '',
-          title: nextTrack.title || '',
-          artist: nextTrack.artist || nextTrack.album_artist || '',
-          album: nextTrack.album || '',
-          albumArtist: nextTrack.album_artist || '',
-          trackNumber: nextTrack.track_number || 0,
-          discNumber: nextTrack.disc_number || 0,
-          fileSize: nextTrack.file_size || 0,
-          suffix: nextTrack.suffix || '',
-          source: nextTrack.source || 'local',
-          nextStartOffsetMs: nextStartOffsetMs,
-        }));
-        console.log(`[player] ${mode}: set_next_info updated (duration=${probedMs}ms from ffprobe)`);
-      }
-    } catch (e) {
-      console.warn('[player] preloadNext failed:', e.message, '- AudioEngine already notified');
-    }
+    this._maybeStartNextDecoder();
   }
 
   /**
-   * 规划器可能在首次预滚之后才算出非零 entry。流媒体的 PCM 无法在渲染侧
-   * "跳过"已解码的数据而不破坏时间轴，因此必须清掉旧预滚、让 FFmpeg 从
-   * entry 重新解码。仅处理需要 FFmpeg 的 next；本地 buffer 由入轨偏移处理。
+   * 规划器可能在首次预滚之后才算出非零 entry。清掉旧预载，按新 entry 重建
+   * next 信息与解码会话；解码器同样延迟到临近过渡才启动。
    */
   async applyTransitionPlan(plan) {
+    if (plan) {
+      const exitMs = Number(plan.exitMs != null ? plan.exitMs : plan.transitionStartMs);
+      this._plannedTransitionExitMs = (isFinite(exitMs) && exitMs > 0) ? exitMs : 0;
+      const ov = Number(plan.crossfadeDurationMs);
+      this._plannedTransitionOverlapMs = (isFinite(ov) && ov > 0) ? ov : 0;
+    } else {
+      this._plannedTransitionExitMs = 0;
+      this._plannedTransitionOverlapMs = 0;
+    }
     const entryMs = plan ? Math.max(0, Number(plan.nextStartOffsetMs || plan.entryMs) || 0) : 0;
     const previousEntry = this._lastAppliedNextEntryMs;
     this._plannedNextEntryMs = entryMs;
@@ -1004,27 +998,40 @@ class MusicPlayer extends EventEmitter {
     if (this._inCrossfade) return false;
     if (!this._renderer._nextFilePath) return false;
     if (previousEntry === entryMs) return false;
-    // 正常只处理非零 entry；但若先前预滚在 12s、新计划退回 0，
-    // 必须把解码器也拉回 0，否则计划写 0、实际从 12s 进入。
     const resetToZero = entryMs === 0 && previousEntry > 0;
     if (entryMs <= 0 && !resetToZero) return false;
     if (this._applyPlanInFlight) return false;
 
     const nextTrack = this._getNextTrackForPreload();
-    if (!nextTrack || !this._needsFFmpegForTrack(nextTrack)) return false;
+    if (!nextTrack) return false;
+    // 下一首实际走流式时要按 entry 重新预滚：本身需要 FFmpeg，或当前处于流式链路
+    // （此时 next 也被 forceStreaming 送进流式节点，即使它本身浏览器可解码）。
+    const nextNeedsFFmpeg = this._needsFFmpegForTrack(nextTrack);
+    const nextWillStream = nextNeedsFFmpeg ||
+      (this._renderer._webAudioBrowserDecode === false && !!this._renderer._nextFilePath);
+    if (!nextWillStream) return false;
     const filePath = this._resolvePlayablePath(nextTrack);
     if (!filePath) return false;
 
     this._applyPlanInFlight = true;
     this._lastAppliedNextEntryMs = entryMs;
     try {
-      // 先让渲染端丢弃 0 起点预滚，再重建 next 信息与解码器。
       this.emit('audio_control', JSON.stringify({ action: 'clear_next' }));
+      const info = await this._renderer.preloadNext(filePath, {
+        skipFFmpeg: false,
+        seekMs: entryMs,
+        deferDecode: true,
+      });
+      this._emitSourceFormat('next', {
+        channels: info.channels || 2,
+        layout: info.layout || '',
+      });
       this.emit('audio_control', JSON.stringify({
         action: 'set_next_info',
         filePath: filePath,
-        durationMs: this._resolveDuration(0, nextTrack),
+        durationMs: this._resolveDuration(info.durationMs, nextTrack),
         forceStreaming: true,
+        streamId: info.streamId || 0,
         trackId: nextTrack.id || '',
         title: nextTrack.title || '',
         artist: nextTrack.artist || nextTrack.album_artist || '',
@@ -1037,7 +1044,7 @@ class MusicPlayer extends EventEmitter {
         source: nextTrack.source || 'local',
         nextStartOffsetMs: entryMs,
       }));
-      await this._renderer.preloadNext(filePath, { skipFFmpeg: false, seekMs: entryMs });
+      this._maybeStartNextDecoder();
       console.log('[player] streaming next re-preloaded at entry', entryMs + 'ms:', filePath);
       return true;
     } catch (e) {
@@ -1050,6 +1057,8 @@ class MusicPlayer extends EventEmitter {
   }
 
   _onCrossfadeComplete(mixerPositionMs, engineDurationMs) {
+    this._plannedTransitionExitMs = 0;
+    this._plannedTransitionOverlapMs = 0;
     if (this._renderer && this._renderer.promoteNextToCurrent) {
       this._renderer.promoteNextToCurrent(mixerPositionMs);
     }
@@ -1110,8 +1119,11 @@ class MusicPlayer extends EventEmitter {
     if (this._settings) {
       this._settings.set('automix', this._automixEnabled);
     }
-    if (this._automixEnabled && this._fe_state === 'playing') {
-      this._preloadNextTrack();
+    if (this._automixEnabled) {
+      // 离线过渡要整曲缓冲：正在流式播本地曲目时立刻切回整曲解码（保持当前位置），
+      // _playNative 完成起播后会自己预载下一首。
+      const restarted = this._restartForBufferMode(this._fe_position);
+      if (!restarted && this._fe_state === 'playing') this._preloadNextTrack();
     }
   }
 
@@ -1152,7 +1164,7 @@ class MusicPlayer extends EventEmitter {
       const resumePosRaw = r._resumePositionMs;
       // 只有解码器真的会被重启时（槽位已死）才需要渲染侧重锚：节点里残留的 PCM
       // 属于旧时间轴，新流接在后面会重复播放。暂停时解码器保持存活，恢复直接续上。
-      const slotAlive = !!(r._decoder && r._decoder.isSlotActive && r._decoder.isSlotActive('main'));
+      const slotAlive = !!(r._decoder && r._decoder.isActive && r._decoder.isActive('main'));
       const restream = r._webAudioBrowserDecode === false && resumePosRaw != null && !slotAlive;
       // 原生位置是真正被设备播出的位置：渲染侧恢复时用它校准显示进度，
       // 否则「渲染消耗帧数 - 延迟估计」的滞后会让进度条/歌词领先于声音。
@@ -1162,9 +1174,14 @@ class MusicPlayer extends EventEmitter {
         token = ++this._resumeTokenSeq;
         this._pendingResumeToken = token;
       }
+      let restreamId = 0;
+      if (restream && typeof r.restreamMainDecoder === 'function') {
+        restreamId = r.restreamMainDecoder(resumePosRaw) || 0;
+      }
       this.emit('audio_control', JSON.stringify({
         action: 'resume',
         restream: restream,
+        streamId: restreamId,
         positionMs: restream ? Math.round(resumePosRaw) : 0,
         resumePositionMs: syncing ? Math.round(resumePosRaw) : null,
         resumeToken: token,
@@ -1297,6 +1314,7 @@ class MusicPlayer extends EventEmitter {
         action: 'seek',
         positionMs: Math.max(0, parseInt(positionMs, 10) || 0),
         durationMs: this._fe_duration || 0,
+        streamId: this._renderer._currentStreamId || 0,
       }));
       return;
     }
@@ -1315,8 +1333,6 @@ class MusicPlayer extends EventEmitter {
   setVocalControl(enabled) {
     this._vocalControl = !!enabled;
     this.emit('audio_control', JSON.stringify({ action: 'set_vocal_control', enabled: this._vocalControl }));
-    // 人声分离需要整段缓冲；正在流式播放时切到整曲解码再继续。
-    if (this._vocalControl) this._restartForBufferMode(this._fe_position);
   }
 
   setVocalVolume(level) {
@@ -1457,7 +1473,7 @@ class MusicPlayer extends EventEmitter {
         if (this._webAudioEnabled && !needsFFmpeg) {
           info = await this._renderer.setupForBrowserDecode(filePath);
         } else {
-          info = await this._renderer.playFile(filePath);
+          info = await this._renderer.playFile(filePath, seekOffset);
         }
         this._fe_duration = this._resolveDuration(info.durationMs, currentTrack);
         this.emit('duration_changed', this._fe_duration);
@@ -1467,19 +1483,20 @@ class MusicPlayer extends EventEmitter {
           durationMs: this._fe_duration,
           seekOffsetMs: seekOffset,
           paused: !wasPlaying,
+          streamId: info && info.streamId ? info.streamId : 0,
           streaming: this._webAudioEnabled && needsFFmpeg,
           trackId: currentTrack.id || '',
           title: currentTrack.title || '',
           artist: currentTrack.artist || currentTrack.album_artist || '',
         });
         if (this._webAudioEnabled && needsFFmpeg) {
-          if (seekOffset > 0) {
-            this._renderer.seek(seekOffset);
-          }
           this._emitAudioControl('play_streaming', {
             durationMs: this._fe_duration,
             seekOffsetMs: seekOffset,
             paused: !wasPlaying,
+            streamId: info && info.streamId ? info.streamId : 0,
+            channels: info.channels || 2,
+            layout: info.layout || '',
             filePath,
             trackId: currentTrack.id || '',
             title: currentTrack.title || '',
@@ -1553,7 +1570,7 @@ class MusicPlayer extends EventEmitter {
         if (this._webAudioEnabled && !needsFFmpeg) {
           info = await this._renderer.setupForBrowserDecode(filePath);
         } else {
-          info = await this._renderer.playFile(filePath);
+          info = await this._renderer.playFile(filePath, seekOffset);
         }
         this._fe_duration = this._resolveDuration(info.durationMs, currentTrack);
         this.emit('duration_changed', this._fe_duration);
@@ -1563,19 +1580,20 @@ class MusicPlayer extends EventEmitter {
           durationMs: this._fe_duration,
           seekOffsetMs: seekOffset,
           paused: !wasPlaying,
+          streamId: info && info.streamId ? info.streamId : 0,
           streaming: this._webAudioEnabled && needsFFmpeg,
           trackId: currentTrack.id || '',
           title: currentTrack.title || '',
           artist: currentTrack.artist || currentTrack.album_artist || '',
         });
         if (this._webAudioEnabled && needsFFmpeg) {
-          if (seekOffset > 0) {
-            this._renderer.seek(seekOffset);
-          }
           this._emitAudioControl('play_streaming', {
             durationMs: this._fe_duration,
             seekOffsetMs: seekOffset,
             paused: !wasPlaying,
+            streamId: info && info.streamId ? info.streamId : 0,
+            channels: info.channels || 2,
+            layout: info.layout || '',
             filePath,
             trackId: currentTrack.id || '',
             title: currentTrack.title || '',
@@ -1785,14 +1803,6 @@ class MusicPlayer extends EventEmitter {
 
     this._playNative(track, !autoPlay, this._fe_position).then(() => {
       if (this._renderer && this._renderer.isInitialized) {
-        if (this._fe_position > 0) {
-          this._renderer.seek(this._fe_position);
-          this.emit('audio_control', JSON.stringify({
-            action: 'seek',
-            positionMs: this._fe_position,
-            durationMs: this._fe_duration || 0,
-          }));
-        }
         if (!autoPlay) {
           this._renderer.pause();
           // 没自动开播时解码线程也不该空转（流式格式会一直往渲染侧灌 PCM）。

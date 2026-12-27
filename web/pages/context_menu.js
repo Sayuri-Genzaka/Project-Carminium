@@ -1134,7 +1134,10 @@
           var isRemote = pl.source === 'subsonic';
           var badge = isRemote ? ' <span class="material-symbols-rounded" style="font-size:13px;opacity:0.6;vertical-align:middle;">cloud</span>' : '';
           item.innerHTML =
-            '<span class="material-symbols-rounded context-submenu-item-icon">' + (isRemote ? 'cloud' : 'playlist_play') + '</span>' +
+            App.utils.playlistArt({
+              seed: pl.name || ('pl' + pl.id),
+              covers: App.utils.playlistCovers(pl, 128),
+            }) +
             '<span class="context-submenu-item-name">' + App.utils.esc(pl.name) + badge + '</span>' +
             '<span class="context-submenu-item-count">' + (pl.track_count || 0) + '</span>';
           item.addEventListener('click', function () {
@@ -1170,6 +1173,7 @@
       });
       list.appendChild(createItem);
 
+      App.utils.tintPlaylistArt(list);
       submenuEl.innerHTML = '';
       submenuEl.appendChild(list);
       submenuEl.style.display = 'flex';

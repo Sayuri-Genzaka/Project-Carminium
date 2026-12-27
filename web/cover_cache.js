@@ -39,8 +39,8 @@
   var PREFETCH_CONCURRENCY = 2;
   var PREFETCH_QUEUE_MAX = 96;
 
-  function _key(trackId, size) {
-    return String(trackId) + '\u0000' + (size || COVER_SIZE);
+  function _key(trackId, size, preserveAspect) {
+    return String(trackId) + '\u0000' + (size || COVER_SIZE) + (preserveAspect ? '\u0000fit' : '');
   }
 
   function _isPinned(key) {
@@ -212,9 +212,9 @@
   }
 
 
-  function _loadCover(trackId, callback, size) {
+  function _loadCover(trackId, callback, size, preserveAspect) {
     if (!trackId) { callback(null); return; }
-    var key = _key(trackId, size);
+    var key = _key(trackId, size, preserveAspect);
 
     var entry = _blobCache.get(key);
     if (entry) {
@@ -267,7 +267,9 @@
         }
       }
 
-      if (_isSquareAtTarget(img, size)) {
+      // preserveAspect：保留原始宽高比（服务端已按 size 等比缩小），不做正方形裁切，
+      // 供正在播放页这种需要完整展示封面画面的位置使用。
+      if (preserveAspect || _isSquareAtTarget(img, size)) {
         _blobCache.set(key, { url: url, timestamp: _now(), status: 'ready' });
         _flushCallbacks(key, url);
         return;
@@ -325,12 +327,13 @@
   }
 
 
-  function getCached(trackId, size) {
-    var entry = _blobCache.get(_key(trackId, size));
+  function getCached(trackId, size, preserveAspect) {
+    var key = _key(trackId, size, preserveAspect);
+    var entry = _blobCache.get(key);
     if (entry && entry.status === 'ready' && entry.url) {
       entry.timestamp = _now();
-      _blobCache.delete(_key(trackId, size));
-      _blobCache.set(_key(trackId, size), entry);
+      _blobCache.delete(key);
+      _blobCache.set(key, entry);
       return entry.url;
     }
     return null;
@@ -388,8 +391,10 @@
     }
 
     var size = opts.size;
+    var preserveAspect = !!opts.preserveAspect;
+    if (!imgEl.crossOrigin) imgEl.crossOrigin = 'anonymous';
 
-    var cached = getCached(trackId, size);
+    var cached = getCached(trackId, size, preserveAspect);
     if (cached) {
       delete imgEl.dataset.loading;
       imgEl.dataset.coverApplied = '1';
@@ -409,7 +414,7 @@
       } else {
         if (opts.onError) opts.onError();
       }
-    }, size);
+    }, size, preserveAspect);
   }
 
   function updateViewport(items, startIndex, endIndex, direction, size) {

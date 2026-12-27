@@ -253,6 +253,17 @@
               },
             },
             {
+              type: 'buttongroup',
+              bind: 'np_fullscreen_layout',
+              label: _t('settings.npFullscreenLayout.label'),
+              sub: _t('settings.npFullscreenLayout.sub'),
+              options: [
+                { value: 'compact', label: _t('settings.npFullscreenLayout.compact') },
+                { value: 'fill', label: _t('settings.npFullscreenLayout.fill') },
+              ],
+              onChange: function (val) { _applyNpFullscreenLayout(val); },
+            },
+            {
               type: 'toggle',
               bind: 'wave_progress',
               label: _t('settings.waveProgress.label'),
@@ -284,6 +295,7 @@
               sub: _t('settings.npBackgroundMode.sub'),
               options: [
                 { value: 'cover', label: _t('settings.npBackgroundMode.cover') },
+                { value: 'material', label: _t('settings.npBackgroundMode.material') },
                 { value: 'solid', label: _t('settings.npBackgroundMode.solid') },
               ],
               onApply: function (val) { _applyNpBackgroundMode(val); },
@@ -586,27 +598,6 @@
                 if (ae) ae.setGuitarFriendly(checked);
               },
             },
-            {
-              type: 'toggle',
-              bind: 'vbe_enabled',
-              label: _t('settings.vbe.label'),
-              sub: _t('settings.vbe.sub'),
-              onChange: function (checked) {
-                var ae = window.__audioEngine;
-                if (ae) ae.setVirtualBass(checked);
-              },
-            },
-            {
-              type: 'slider',
-              bind: 'vbe_amount',
-              label: _t('settings.vbeAmount.label'),
-              sub: _t('settings.vbeAmount.sub'),
-              min: 0, max: 100, step: 5, unit: '%',
-              onChange: function (v) {
-                var ae = window.__audioEngine;
-                if (ae && ae.setVbeParam) ae.setVbeParam('amount', v / 100);
-              },
-            },
           ],
         },
         {
@@ -726,7 +717,7 @@
               label: _t('settings.lyricsFontSize.label'),
               sub: _t('settings.lyricsFontSize.sub'),
               min: 12,
-              max: 28,
+              max: 64,
               step: 1,
               unit: 'px',
               onChange: function (val) { _applyLyricsFontSize(val); },
@@ -1503,6 +1494,7 @@
     show_quality: 'equalizer',
     video_background: 'movie',
     np_default_view: 'view_agenda',
+    np_fullscreen_layout: 'fullscreen',
 
     wasapi_exclusive: 'speaker',
     audio_output_device: 'headphones',
@@ -1516,7 +1508,6 @@
     hearing_protection: 'hearing',
     vocal_enhance: 'mic',
     guitar_friendly: 'music_note',
-    vbe_enabled: 'auto_awesome',
     shuffle: 'shuffle',
     resume_playback: 'play_circle',
     automix: 'auto_awesome',
@@ -2389,6 +2380,16 @@
     _applyDesktopLyricsDependents(on);
   };
 
+  // 标题栏菜单切任务栏歌词时，把设置页主开关与子项可用态一起拉回真实状态。
+  page.onTaskbarLyricsChanged = function (enabled) {
+    var on = !!enabled;
+    if (_lastSettings) _lastSettings.taskbar_lyrics = on;
+    var master = document.querySelector('input[type="checkbox"][data-bind="taskbar_lyrics"]');
+    if (master) master.checked = on;
+    if (!document.querySelector('.settings-row[data-bind="taskbar_lyrics_position"]')) return;
+    _applyTaskbarLyricsDependents(on);
+  };
+
   function _applyTaskbarLyricsDependents(enabled) {
     var master = document.querySelector('input[type="checkbox"][data-bind="taskbar_lyrics"]');
     var on = typeof enabled === 'boolean' ? enabled : (master ? master.checked : false);
@@ -2968,6 +2969,12 @@
   function _applyNpBackgroundMode(val) {
     if (window.App && App.nowPlaying && App.nowPlaying.refreshBackgroundMode) {
       App.nowPlaying.refreshBackgroundMode(val);
+    }
+  }
+
+  function _applyNpFullscreenLayout(val) {
+    if (window.App && App.nowPlaying && App.nowPlaying.refreshFullscreenLayout) {
+      App.nowPlaying.refreshFullscreenLayout(val);
     }
   }
 

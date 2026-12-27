@@ -465,15 +465,10 @@
       const card = document.createElement('div');
       card.className = 'album-card';
 
-      let cover;
-      if (isRemote && pl.cover_art_id && pl.server_id && window.__coverBase) {
-        cover = '<img src="' + window.__coverBase + '/subsonic/cover/' + pl.server_id + '/' +
-          encodeURIComponent(pl.cover_art_id) + '?size=512" alt="" loading="lazy">';
-      } else {
-        cover = '<div class="search-cover-fallback" style="background:' +
-          App.utils.hashColor(pl.name || '') + '">' +
-          '<span class="material-symbols-rounded">queue_music</span></div>';
-      }
+      const cover = App.utils.playlistArt({
+        seed: pl.name || ('pl' + pl.id),
+        covers: App.utils.playlistCovers(pl, 512),
+      });
 
       const source = isRemote ? (pl.server_name || App.i18n.t('playlist.remote')) : '';
 
@@ -500,6 +495,7 @@
       });
       grid.appendChild(card);
     });
+    App.utils.tintPlaylistArt(grid);
     return grid;
   }
 

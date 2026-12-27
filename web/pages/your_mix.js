@@ -16,107 +16,6 @@
   let _heroTookLeadMix = false;
 
 
-  var _mixPalettes = {
-    artist: [
-      ['#FF6B6B', '#FF8E53', '#FECA57'],
-      ['#5B7FFF', '#3B5BDB', '#7B68EE'],
-      ['#00B894', '#00CEC9', '#55EFC4'],
-      ['#E84393', '#FD79A8', '#FDCB6E'],
-      ['#6C5CE7', '#A29BFE', '#74B9FF'],
-    ],
-    genre: [
-      ['#0984E3', '#74B9FF', '#A8E6FF'],
-      ['#00B894', '#55EFC4', '#B8E994'],
-      ['#E17055', '#FDCB6E', '#FFEAA7'],
-      ['#6C5CE7', '#A29BFE', '#DFE6FD'],
-      ['#E84393', '#FD79A8', '#FDCB6E'],
-    ],
-    album: [
-      ['#2D3436', '#636E72', '#B2BEC3'],
-      ['#6C5CE7', '#341F97', '#5F27CD'],
-      ['#0A3D62', '#3C6E91', '#82CCDD'],
-      ['#B71540', '#C44569', '#F8BBD0'],
-      ['#0F2027', '#203A43', '#2C5364'],
-    ],
-    explore: [
-      ['#FF6B6B', '#7B2FF8', '#F107A3'],
-      ['#00F5A0', '#00D9F5', '#3A47D5'],
-      ['#FC5C7D', '#6A82FB', '#05E1FF'],
-      ['#F7971E', '#FFD200', '#FFE066'],
-    ],
-    recommend: [
-      ['#11998E', '#38EF7D'],
-      ['#4776E6', '#8E54E9'],
-      ['#E44D26', '#F5A623'],
-      ['#1A2980', '#26D0CE'],
-    ],
-  };
-
-  function _hashString(str) {
-    var hash = 0;
-    if (!str) return hash;
-    for (var i = 0; i < str.length; i++) {
-      hash = str.charCodeAt(i) + ((hash << 5) - hash);
-      hash = hash & hash;
-    }
-    return Math.abs(hash);
-  }
-
-  function _getPalette(type, seed) {
-    var palettes = _mixPalettes[type] || _mixPalettes.artist;
-    return palettes[seed % palettes.length];
-  }
-
-  function _generateAbstractArt(name, type) {
-    var seed = _hashString(name + type);
-    var palette = _getPalette(type, seed);
-    var c1 = palette[0];
-    var c2 = palette.length > 1 ? palette[1] : palette[0];
-    var c3 = palette.length > 2 ? palette[2] : palette[1] || palette[0];
-
-    var mode = seed % 4;
-    var shapes = '';
-
-    if (mode === 0) {
-      var cx = 60 + (seed % 40);
-      var cy = 40 + (seed % 50);
-      var r = 35 + (seed % 25);
-      shapes += '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="rgba(255,255,255,0.12)" />';
-      shapes += '<circle cx="' + ((cx + 50) % 160) + '" cy="' + ((cy + 60) % 160) + '" r="' + (r * 0.6) + '" fill="rgba(255,255,255,0.08)" />';
-      shapes += '<circle cx="' + ((cx + 100) % 160) + '" cy="' + ((cy + 30) % 160) + '" r="' + (r * 0.35) + '" fill="' + c3 + '" opacity="0.3" />';
-    } else if (mode === 1) {
-      var offset = seed % 40;
-      for (var i = 0; i < 5; i++) {
-        var y = 20 + i * 28 + offset;
-        shapes += '<path d="M0,' + y + ' Q40,' + (y - 15) + ' 80,' + y + ' T160,' + y + '" stroke="rgba(255,255,255,' + (0.06 + i * 0.03) + ')" stroke-width="' + (6 - i) + '" fill="none" />';
-      }
-    } else if (mode === 2) {
-      var tx = (seed % 60) + 20;
-      var ty = (seed % 40) + 20;
-      shapes += '<polygon points="' + tx + ',' + ty + ' ' + (tx + 70) + ',' + (ty + 50) + ' ' + (tx - 20) + ',' + (ty + 60) + '" fill="rgba(255,255,255,0.1)" />';
-      shapes += '<polygon points="' + (tx + 40) + ',' + (ty + 70) + ' ' + (tx + 100) + ',' + (ty + 20) + ' ' + (tx + 120) + ',' + (ty + 90) + '" fill="' + c3 + '" opacity="0.15" />';
-    } else {
-      shapes += '<defs><radialGradient id="rg' + seed + '" cx="70%" cy="30%" r="60%"><stop offset="0%" stop-color="rgba(255,255,255,0.2)"/><stop offset="100%" stop-color="transparent"/></radialGradient></defs>';
-      shapes += '<rect x="0" y="0" width="160" height="160" fill="url(#rg' + seed + ')" />';
-      shapes += '<path d="M0,' + (80 + seed % 30) + ' Q80,' + (40 + seed % 40) + ' 160,' + (90 + seed % 20) + '" stroke="rgba(255,255,255,0.15)" stroke-width="20" fill="none" stroke-linecap="round" />';
-    }
-
-    var gid = 'amg' + seed;
-
-    return '<svg viewBox="0 0 160 160" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:100%;display:block;">' +
-      '<defs>' +
-        '<linearGradient id="' + gid + '" x1="0" y1="0" x2="1" y2="1">' +
-          '<stop offset="0%" stop-color="' + c1 + '"/>' +
-          '<stop offset="50%" stop-color="' + c2 + '"/>' +
-          '<stop offset="100%" stop-color="' + c3 + '"/>' +
-        '</linearGradient>' +
-      '</defs>' +
-      '<rect width="160" height="160" fill="url(#' + gid + ')"/>' +
-      shapes +
-    '</svg>';
-  }
-
-
   page.render = function (container, params) {
     if (params && params.mix_detail) {
       _renderMixDetail(container, params);
@@ -201,7 +100,7 @@
              旧的自造 21px 标题 + 强调色短棒已删除：全站 section 标题是
              13px uppercase 的 quiet label，探新没有理由长成另一副样子。 -->
 
-        <!-- 精选：1 张大卡 + 小卡，同一套 .album-grid 流式栅格 -->
+        <!-- 精选：M3E bento 栅格（第一张 2×2 大卡 + 右侧常规卡） -->
         <section class="ym-section" id="ym-hero-section">
           <div class="section-heading">
             <span class="section-title" data-i18n="yourMix.featured">今日精选</span>
@@ -417,78 +316,22 @@
     recommend: { icon: 'insights', label: 'yourMix.recommendBadge' },
   };
 
-  function _firstCoverTrack(tracks) {
-    if (!tracks) return null;
+  function _coverUrlsFromTracks(tracks, size) {
+    if (!tracks || !window.coverUrl) return [];
     for (var i = 0; i < tracks.length; i++) {
-      if (tracks[i].has_cover) return tracks[i];
-    }
-    return null;
-  }
-
-  function _distinctAlbumCoverTracks(tracks, max) {
-    if (!tracks) return [];
-    var seen = {};
-    var result = [];
-    for (var i = 0; i < tracks.length && result.length < (max || 4); i++) {
       var t = tracks[i];
-      if (!t.has_cover) continue;
-      var key = t.album || ('id_' + t.id);
-      if (seen[key]) continue;
-      seen[key] = true;
-      result.push(t);
+      if (t && t.has_cover) return [window.coverUrl(t.id, size || 512)];
     }
-    return result;
+    return [];
   }
 
-  function _buildGenreMosaicCover(mix, size, artType) {
-    var fallbackSVG = _generateAbstractArt(mix.name || '', artType || 'genre');
-    if (!mix.tracks || !window.coverUrl) return fallbackSVG;
-
-    var coverTracks = _distinctAlbumCoverTracks(mix.tracks, 4);
-    if (coverTracks.length === 0) return fallbackSVG;
-
-    var sz = size || 256;
-    var onError = 'onerror="this.parentElement.style.display=\'none\'"';
-    var html = '<div class="ym-mosaic-cover">';
-
-    if (coverTracks.length === 1) {
-      html += '<div class="ym-mosaic-cell m1"><img src="' + window.coverUrl(coverTracks[0].id, sz) + '" alt="" loading="lazy" onerror="this.outerHTML=this.closest(\'.ym-mosaic-wrapper\').dataset.fb" ></div>';
-    } else if (coverTracks.length === 2) {
-      html += '<div class="ym-mosaic-cell m2-l"><img src="' + window.coverUrl(coverTracks[0].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-      html += '<div class="ym-mosaic-cell m2-r"><img src="' + window.coverUrl(coverTracks[1].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-    } else if (coverTracks.length === 3) {
-      html += '<div class="ym-mosaic-cell m3-l"><img src="' + window.coverUrl(coverTracks[0].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-      html += '<div class="ym-mosaic-cell m3-tr"><img src="' + window.coverUrl(coverTracks[1].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-      html += '<div class="ym-mosaic-cell m3-br"><img src="' + window.coverUrl(coverTracks[2].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-    } else {
-      for (var i = 0; i < 4; i++) {
-        html += '<div class="ym-mosaic-cell m4-' + ['tl','tr','bl','br'][i] + '"><img src="' + window.coverUrl(coverTracks[i].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-      }
-    }
-
-    html += '</div>';
-    return '<div class="ym-mosaic-wrapper" data-fb="' + fallbackSVG.replace(/"/g, '&quot;') + '">' + html + '</div>';
-  }
-
-  function _buildMixCoverHTML(mix, artType, size) {
-    var fallbackSVG = _generateAbstractArt(mix.name || '', artType || mix.type);
-    if (mix.type === 'artist' && mix.name && window.artistImageUrl) {
+  function _buildMixArt(mix, size) {
+    var covers = _coverUrlsFromTracks(mix && mix.tracks, size);
+    if (mix && mix.type === 'artist' && mix.name && window.artistImageUrl) {
       var aurl = window.artistImageUrl(mix.name);
-      if (aurl) {
-        return '<img src="' + aurl + '" alt="" loading="lazy" onerror="this.outerHTML=this.dataset.fb" data-fb="' + fallbackSVG.replace(/"/g, '&quot;') + '">';
-      }
+      if (aurl) covers = [aurl];
     }
-    if (mix.type === 'genre') {
-      return _buildGenreMosaicCover(mix, size);
-    }
-    if (mix.tracks && mix.tracks.length > 0) {
-      var coverTrack = _firstCoverTrack(mix.tracks);
-      if (coverTrack && window.coverUrl) {
-        var curl = window.coverUrl(coverTrack.id, size || 512);
-        return '<img src="' + curl + '" alt="" loading="lazy" onerror="this.outerHTML=this.dataset.fb" data-fb="' + fallbackSVG.replace(/"/g, '&quot;') + '">';
-      }
-    }
-    return fallbackSVG;
+    return App.utils.playlistArt({ seed: (mix && mix.name) || '', covers: covers });
   }
 
   function _renderDailyMix() {
@@ -501,8 +344,8 @@
       return;
     }
 
-    _mixes.slice(_heroTookLeadMix ? 1 : 0).forEach(function (mix) {
-      rail.appendChild(_buildMixCard(_mixPick(mix)));
+    _mixes.slice(_heroTookLeadMix ? 1 : 0).forEach(function (mix, i) {
+      rail.appendChild(_buildMixCard(_mixPick(mix), i === 0 ? 'ym-card--lg' : (i === 1 ? 'ym-card--md' : '')));
     });
     if (_heroTookLeadMix && _mixes.length === 1) {
       _hideSection('ym-daily-mix-section');
@@ -515,7 +358,6 @@
     if (!host) return false;
     host.innerHTML = '';
 
-    var recs = _recommendations || [];
     var picks = [];
 
     if (_exploreData && _exploreData.tracks && _exploreData.tracks.length) {
@@ -524,15 +366,13 @@
         type: 'explore',
         name: exName,
         tracks: _exploreData.tracks,
-        coverHTML: _buildGenreMosaicCover(
-          { name: exName, type: 'explore', tracks: _exploreData.tracks }, 512, 'explore'),
+        coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 512),
         mix: { type: 'explore', name: exName, tracks: _exploreData.tracks }
       });
     }
-    var recPickCount = 0;
+    var recs = _recommendations || [];
     for (var i = 0; i < recs.length; i++) {
       picks.push(_recommendPick(recs[i]));
-      recPickCount++;
     }
 
     if (!picks.length) {
@@ -544,13 +384,15 @@
       }
     }
 
-    var lead = picks[0];
-    var small = picks.slice(1, 5);
-
-    host.appendChild(_buildMixCard(lead, { lead: true }));
-    small.forEach(function (p) { host.appendChild(_buildMixCard(p)); });
-    _heroTookExplore = lead.type === 'explore';
-    _heroTookRecs = Math.min(4, Math.max(0, recPickCount - (_heroTookExplore ? 0 : 1)));
+    var shown = picks.slice(0, 5);
+    var solo = shown.length === 1;
+    var featured = shown.length >= 5;
+    shown.forEach(function (p, idx) {
+      var cls = solo ? 'ym-card--solo' : (featured && idx === 0 ? 'ym-card--featured' : '');
+      host.appendChild(_buildMixCard(p, cls));
+    });
+    _heroTookExplore = shown.some(function (p) { return p.type === 'explore'; });
+    _heroTookRecs = shown.filter(function (p) { return p.type === 'recommend'; }).length;
 
     return true;
   }
@@ -560,7 +402,7 @@
       type: m.type,
       name: m.name,
       tracks: m.tracks || [],
-      coverHTML: _buildMixCoverHTML(m, m.type, 512),
+      coverHTML: _buildMixArt(m, 512),
       mix: m
     };
   }
@@ -571,7 +413,7 @@
       type: 'recommend',
       name: r.name,
       tracks: r.tracks || [],
-      coverHTML: _buildGenreMosaicCover(fakeMix, 512, 'recommend'),
+      coverHTML: _buildMixArt(fakeMix, 512),
       mix: { type: 'genre', name: r.name, tracks: r.tracks || [] }
     };
   }
@@ -587,34 +429,32 @@
     host.innerHTML = _emptyMixHTML(icon, titleKey, subKey);
   }
 
-  function _buildMixCard(pick, opts) {
-    opts = opts || {};
+  function _buildMixCard(pick, extraClass) {
     var tracks = pick.tracks || [];
     var cfg = _mixTypeConfig[pick.type] || { icon: 'auto_awesome', label: 'yourMix.exploreBadge' };
 
     var card = document.createElement('article');
-    card.className = 'album-card ym-card'
-      + (opts.lead ? ' ym-card--lead' : '')
-      + (opts.wide ? ' ym-card--wide' : '');
+    card.className = 'ym-card' + (extraClass ? ' ' + extraClass : '');
     card.tabIndex = 0;
     card.setAttribute('role', 'button');
 
     card.innerHTML = `
-      <div class="album-cover ym-card-art">
+      <div class="ym-card-art">
         ${pick.coverHTML}
-        <span class="ym-card-badge">
-          <span class="material-symbols-rounded">${cfg.icon}</span>
-          ${App.i18n.t(cfg.label)}
-        </span>
         <button class="ym-card-play" type="button" tabindex="-1" aria-label="${App.i18n.t('yourMix.play')}">
           <span class="material-symbols-rounded">play_arrow</span>
         </button>
       </div>
-      <div class="album-info ym-card-text">
-        <p class="album-name ym-card-name">${App.utils.esc(pick.name)}</p>
-        <p class="album-meta ym-card-meta">${App.i18n.t('music.trackCount', { count: tracks.length })}</p>
+      <div class="ym-card-text">
+        <p class="ym-card-name">${App.utils.esc(pick.name)}</p>
+        <p class="ym-card-meta">
+          <span class="ym-card-type"><span class="material-symbols-rounded">${cfg.icon}</span>${App.i18n.t(cfg.label)}</span>
+          <span class="ym-card-sep">·</span>
+          <span class="ym-card-count">${App.i18n.t('music.trackCount', { count: tracks.length })}</span>
+        </p>
       </div>
     `;
+    App.utils.tintPlaylistArt(card);
 
     var play = function (e) {
       e.stopPropagation();
@@ -666,10 +506,9 @@
       type: 'explore',
       name: exName,
       tracks: _exploreData.tracks,
-      coverHTML: _buildGenreMosaicCover(
-        { name: exName, type: 'explore', tracks: _exploreData.tracks }, 512, 'explore'),
+      coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 512),
       mix: { type: 'explore', name: exName, tracks: _exploreData.tracks }
-    }, { wide: true }));
+    }));
     _syncRail('ym-explore-rail');
   }
 
@@ -686,8 +525,8 @@
       return;
     }
 
-    rest.forEach(function (rec) {
-      rail.appendChild(_buildMixCard(_recommendPick(rec)));
+    rest.forEach(function (rec, i) {
+      rail.appendChild(_buildMixCard(_recommendPick(rec), i === 0 ? 'ym-card--lg' : (i === 1 ? 'ym-card--md' : '')));
     });
     _syncRail('ym-recommend-rail');
   }
@@ -707,9 +546,7 @@
 
     var tracks = mix.tracks || [];
     var cfg = _mixTypeConfig[mix.type] || { icon: 'auto_awesome', label: 'yourMix.exploreBadge' };
-    var artType = mix.type === 'explore' ? 'explore' : (mix.type === 'genre' ? 'recommend' : mix.type);
-    var isDailyMix = (mix.type === 'artist' || mix.type === 'genre' || mix.type === 'album');
-    var coverHTML = isDailyMix ? _buildMixCoverHTML(mix, artType, 512) : _generateAbstractArt(mix.name || '', artType);
+    var coverHTML = _buildMixArt(mix, 512);
 
     container.innerHTML = `
       <div class="ym-mix-detail-page">
@@ -743,6 +580,7 @@
         <ul class="track-list az-list" id="ym-mix-detail-list"></ul>
       </div>
     `;
+    App.utils.tintPlaylistArt(container);
 
     var searchInput = document.getElementById('ym-mix-detail-search');
     var filterStr = '';

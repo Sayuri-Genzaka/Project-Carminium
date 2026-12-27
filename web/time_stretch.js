@@ -68,8 +68,13 @@
   }
 
   /* ---------------- phase vocoder (identity locking) ---------------- */
+  /* options.rateAt(outFrame) / options.outputFrames：
+   * 时变速率（速度渐变）模式。rateAt 返回该输出帧处的播放速率（1.0 = 原速），
+   * 分析跳距按实际推进的整数样本累计，相位推进用该帧的真实分析跳距计算。
+   * 倍数恒定（含瞬态重置与相位锁定）时走原来的定速路径，结果逐样本不变。 */
   function stretchPhaseVocoder(input, channels, tempo, options) {
     options = options || {};
+    var rateAt = (typeof options.rateAt === 'function') ? options.rateAt : null;
     var N = options.fftSize || 2048;
     if ((N & (N - 1)) !== 0) N = 2048;
     var dev = Math.abs(tempo - 1);
@@ -78,7 +83,9 @@
     var Hs = options.synthesisHop || (dev > 0.25 ? (N >> 2) : (N >> 1));
     var Ha = Math.max(1, Math.round(Hs * tempo));
     var framesIn = Math.floor(input.length / channels);
-    var outFrames = Math.max(1, Math.round(framesIn / tempo));
+    var outFrames = (options.outputFrames > 0)
+      ? Math.max(1, Math.floor(options.outputFrames))
+      : Math.max(1, Math.round(framesIn / tempo));
     var total = outFrames + N;
     var halfN = N >> 1;
 
@@ -123,8 +130,22 @@
     var fluxAvg = 0;
     var frameCount = Math.ceil(outFrames / Hs) + 1;
 
+    var srcPosAcc = 0;
+    var prevInPos = 0;
     for (var f = 0; f < frameCount; f++) {
-      var inPos = Math.round(f * Ha);
+      var inPos, HaF;
+      if (rateAt) {
+        inPos = Math.round(srcPosAcc);
+        HaF = Math.max(1, inPos - prevInPos);
+        prevInPos = inPos;
+        var rateNow = Number(rateAt(Math.min(outFrames, f * Hs)));
+        if (!(rateNow > 0)) rateNow = 1;
+        rateNow = clamp(rateNow, 0.5, 1.8);
+        srcPosAcc += rateNow * Hs;
+      } else {
+        inPos = Math.round(f * Ha);
+        HaF = Ha;
+      }
 
       for (ch = 0; ch < channels; ch++) {
         for (i = 0; i < N; i++) {
@@ -193,13 +214,21 @@
           var pr = pre[p], pii = pim[p];
           var dr = rr * pr + ii * pii;
           var di = ii * pr - rr * pii;
-          var d2r = dr * eRe[p] - di * eIm[p];
-          var d2i = dr * eIm[p] + di * eRe[p];
+          var d2r, d2i;
+          if (rateAt) {
+            var cth = Math.cos(omega[p] * HaF);
+            var sth = Math.sin(omega[p] * HaF);
+            d2r = dr * cth + di * sth;
+            d2i = di * cth - dr * sth;
+          } else {
+            d2r = dr * eRe[p] - di * eIm[p];
+            d2i = dr * eIm[p] + di * eRe[p];
+          }
           var delta = Math.atan2(d2i, d2r);
           if (!prevPeakMask[p]) {
             sp[p] = ph;
           } else {
-            sp[p] += (omega[p] + delta / Ha) * Hs;
+            sp[p] += (omega[p] + delta / HaF) * Hs;
           }
           if (transient) sp[p] = ph;
         }
@@ -334,8 +363,20 @@
 
   function stretchInterleaved(input, channels, tempo, options) {
     if (!(input && input.length) || !(channels > 0)) return new Float32Array(0);
-    tempo = clamp(Number(tempo) || 1, 0.5, 1.8);
     options = options || {};
+    // 时变速率：tempo 为函数（outFrame → 速率）或 options.rateAt 给出速率曲线。
+    if (typeof tempo === 'function' || typeof options.rateAt === 'function') {
+      var opts = options;
+      if (typeof tempo === 'function') {
+        opts = {};
+        for (var key in options) if (Object.prototype.hasOwnProperty.call(options, key)) opts[key] = options[key];
+        opts.rateAt = tempo;
+      }
+      var outLen = (opts.outputFrames > 0) ? opts.outputFrames : Math.max(1, Math.round(input.length / channels));
+      opts.outputFrames = outLen;
+      return stretchPhaseVocoder(input, channels, 1, opts);
+    }
+    tempo = clamp(Number(tempo) || 1, 0.5, 1.8);
     if (Math.abs(tempo - 1) < 1e-4) {
       return new Float32Array(input);
     }

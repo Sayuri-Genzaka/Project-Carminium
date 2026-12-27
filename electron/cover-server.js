@@ -867,6 +867,7 @@ class CoverHTTPServer {
 
     let writer = null;
     let completed = false;
+    let upstreamRes = null;
 
     const lib = streamUrl.startsWith('https:') ? require('https') : require('http');
     const proxyReq = lib.request(streamUrl, {
@@ -874,8 +875,10 @@ class CoverHTTPServer {
         'User-Agent': 'Carminium/1.0',
         'Accept-Encoding': 'identity',
         'Connection': 'close',
+        ...(req.headers.range ? { Range: req.headers.range } : {}),
       },
     }, (upstream) => {
+      upstreamRes = upstream;
       const contentType = upstream.headers['content-type'] || 'audio/mpeg';
       const contentLength = upstream.headers['content-length'];
 
@@ -903,9 +906,15 @@ class CoverHTTPServer {
         writer = cache.startWrite(sid, subsonicId, contentType, contentLength);
       }
 
-      this._sendHeaders(res, 200, headers);
+      this._sendHeaders(res, upstream.statusCode === 206 ? 206 : 200, headers);
       upstream.on('data', (chunk) => {
-        if (writer) writer.write(chunk);
+        if (writer) {
+          const ok = writer.write(chunk);
+          if (ok === false) {
+            upstream.pause();
+            writer.onDrain(() => upstream.resume());
+          }
+        }
         if (!res.write(chunk)) {
           upstream.pause();
           res.once('drain', () => upstream.resume());
@@ -923,7 +932,10 @@ class CoverHTTPServer {
     });
 
     res.on('close', () => {
-      if (!completed && writer) writer.abort();
+      if (completed) return;
+      if (writer) writer.abort();
+      try { if (upstreamRes && !upstreamRes.destroyed) upstreamRes.destroy(); } catch { /* 忽略 */ }
+      try { if (!proxyReq.destroyed) proxyReq.destroy(); } catch { /* 忽略 */ }
     });
 
     proxyReq.on('error', () => {
@@ -1007,8 +1019,10 @@ class CoverHTTPServer {
     const lib = url.startsWith('https:') ? require('https') : require('http');
     const urlObj = new URL(url);
     const tlsOpts = urlObj.protocol === 'https:' ? { rejectUnauthorized: false } : {};
+    let upstreamRes = null;
+    let proxyReq = null;
 
-    const proxyReq = lib.request({
+    proxyReq = lib.request({
       hostname: urlObj.hostname,
       port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80),
       path: urlObj.pathname + urlObj.search,
@@ -1022,6 +1036,7 @@ class CoverHTTPServer {
       },
       ...tlsOpts,
     }, (upstream) => {
+      upstreamRes = upstream;
       const contentType = upstream.headers['content-type'] || 'audio/mpeg';
       const contentLength = upstream.headers['content-length'];
       const contentRange = upstream.headers['content-range'];
@@ -1068,6 +1083,11 @@ class CoverHTTPServer {
     });
     proxyReq.setTimeout(120000, () => {
       proxyReq.destroy(new Error('timeout'));
+    });
+    res.on('close', () => {
+      if (res.writableEnded) return;
+      try { if (upstreamRes && !upstreamRes.destroyed) upstreamRes.destroy(); } catch { /* 忽略 */ }
+      try { if (proxyReq && !proxyReq.destroyed) proxyReq.destroy(); } catch { /* 忽略 */ }
     });
     proxyReq.end();
   }

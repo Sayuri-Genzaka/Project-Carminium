@@ -188,16 +188,24 @@
 
 
   // ── 标题栏菜单 ──────────────────────────────────────────────────
-  // 桌面歌词 / 浮窗 / 设置 / 圆饼可视化统一收进这一个入口，菜单壳与液滴动画
-  // 复用 App.contextMenu.showActions（见 pages/context_menu.js）。
-  // 桌面歌词的真相在设置里（desktop_lyrics），这里只做"镜像"：点击后本地先切，
-  // 落盘回来的 settings_changed 再校准（主进程说了算）。
+  // 桌面歌词 / 任务栏歌词 / 浮窗 / 设置 / 圆饼可视化统一收进这一个入口，
+  // 菜单壳与液滴动画复用 App.contextMenu.showActions（见 pages/context_menu.js）。
+  // 两个歌词的真相在设置里（desktop_lyrics / taskbar_lyrics），这里只做"镜像"：
+  // 点击后本地先切，落盘回来的 settings_changed 再校准（主进程说了算）。
   var _desktopLyricsOn = false;
+  var _taskbarLyricsOn = false;
 
   function _toggleDesktopLyrics() {
     _desktopLyricsOn = !_desktopLyricsOn;
     if (App.utils && App.utils.call) {
       App.utils.call('save_settings', JSON.stringify({ desktop_lyrics: _desktopLyricsOn }));
+    }
+  }
+
+  function _toggleTaskbarLyrics() {
+    _taskbarLyricsOn = !_taskbarLyricsOn;
+    if (App.utils && App.utils.call) {
+      App.utils.call('save_settings', JSON.stringify({ taskbar_lyrics: _taskbarLyricsOn }));
     }
   }
 
@@ -209,6 +217,9 @@
       if (!s) return;
       if (typeof s.desktop_lyrics !== 'undefined') {
         _desktopLyricsOn = !!s.desktop_lyrics;
+      }
+      if (typeof s.taskbar_lyrics !== 'undefined') {
+        _taskbarLyricsOn = !!s.taskbar_lyrics;
       }
       if (typeof s.titlebar_icon_style === 'string') {
         setWindowIconStyle(s.titlebar_icon_style);
@@ -222,42 +233,57 @@
     _desktopLyricsOn = enabled;
   }
 
+  function syncTaskbarLyrics(enabled) {
+    if (typeof enabled !== 'boolean') return;
+    _taskbarLyricsOn = enabled;
+  }
+
   function _openTitleBarMenu(btn) {
     if (!App.contextMenu || !App.contextMenu.showActions) return;
     var t = (App.i18n && App.i18n.t) ? App.i18n.t : function (k) { return k; };
     var eggOn = !!(App.nowPlaying && App.nowPlaying.isLogoEggActive && App.nowPlaying.isLogoEggActive());
     var r = btn.getBoundingClientRect();
 
+    var items = [
+      {
+        id: 'desktop_lyrics', icon: 'lyrics', text: t('np.lyricsDesktop'),
+        checked: _desktopLyricsOn, onSelect: _toggleDesktopLyrics,
+      },
+    ];
+    if (_isWin) {
+      items.push({
+        id: 'taskbar_lyrics', icon: 'subtitles', text: t('np.lyricsTaskbar'),
+        checked: _taskbarLyricsOn, onSelect: _toggleTaskbarLyrics,
+      });
+    }
+    items.push(
+      {
+        id: 'mini_window', icon: 'picture_in_picture', text: t('np.floating'),
+        onSelect: function () {
+          if (window.__electronAPI) window.__electronAPI.invoke('toggle_floating_window');
+        },
+      },
+      {
+        id: 'settings', icon: 'settings', text: t('nav.settings'),
+        onSelect: function () {
+          if (App.navigate) App.navigate('settings');
+        },
+      },
+      {
+        id: 'logo_egg', icon: 'radio_button_checked', text: t('title.logoViz'),
+        checked: eggOn,
+        onSelect: function () {
+          if (App.nowPlaying && App.nowPlaying.toggleLogoEgg) {
+            App.nowPlaying.toggleLogoEgg(document.getElementById('title-bar-logo'));
+          }
+        },
+      }
+    );
+
     btn.setAttribute('aria-expanded', 'true');
     App.contextMenu.showActions(
       { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
-      [
-        {
-          id: 'desktop_lyrics', icon: 'lyrics', text: t('np.lyricsDesktop'),
-          checked: _desktopLyricsOn, onSelect: _toggleDesktopLyrics,
-        },
-        {
-          id: 'mini_window', icon: 'picture_in_picture', text: t('np.floating'),
-          onSelect: function () {
-            if (window.__electronAPI) window.__electronAPI.invoke('toggle_floating_window');
-          },
-        },
-        {
-          id: 'settings', icon: 'settings', text: t('nav.settings'),
-          onSelect: function () {
-            if (App.navigate) App.navigate('settings');
-          },
-        },
-        {
-          id: 'logo_egg', icon: 'radio_button_checked', text: t('title.logoViz'),
-          checked: eggOn,
-          onSelect: function () {
-            if (App.nowPlaying && App.nowPlaying.toggleLogoEgg) {
-              App.nowPlaying.toggleLogoEgg(document.getElementById('title-bar-logo'));
-            }
-          },
-        },
-      ],
+      items,
       { sourceEl: btn, sourceHide: true, compact: true });
   }
 
@@ -391,6 +417,7 @@
     init: init,
     updateBackButton: _updateBackButton,
     syncDesktopLyrics: syncDesktopLyrics,
+    syncTaskbarLyrics: syncTaskbarLyrics,
     setWindowIconStyle: setWindowIconStyle,
     toggleTrafficLights: function () {
       var isOn = document.body.classList.toggle('platform-non-win');

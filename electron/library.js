@@ -282,6 +282,54 @@ function normalizeLyricsText(text) {
   return out;
 }
 
+// 曲库文件夹里的同名侧车歌词：按格式信息量从高到低优先
+const LYRIC_SIDECAR_EXT = ['.ttml', '.yrc', '.qrc', '.krc', '.lrc', '.srt', '.ass', '.txt'];
+const LYRIC_SIDECAR_RANK = new Map(LYRIC_SIDECAR_EXT.map((ext, i) => [ext, i]));
+const LYRIC_SIDECAR_SET = new Set(LYRIC_SIDECAR_EXT);
+
+function _decodeLyricsBuffer(buf) {
+  if (!buf || buf.length === 0) return '';
+  if (buf.length >= 2) {
+    if (buf[0] === 0xFF && buf[1] === 0xFE) return buf.slice(2).toString('utf16le');
+    if (buf[0] === 0xFE && buf[1] === 0xFF) {
+      const swapped = Buffer.from(buf.slice(2));
+      for (let i = 0; i + 1 < swapped.length; i += 2) {
+        const t = swapped[i];
+        swapped[i] = swapped[i + 1];
+        swapped[i + 1] = t;
+      }
+      return swapped.toString('utf16le');
+    }
+  }
+  if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
+    return buf.slice(3).toString('utf8');
+  }
+  const utf8 = buf.toString('utf8');
+  if (utf8.indexOf('\uFFFD') < 0) return utf8;
+  try {
+    return new TextDecoder('gb18030').decode(buf);
+  } catch {
+    return utf8;
+  }
+}
+
+function _convertSidecarLyrics(buf, ext) {
+  if (!buf || buf.length === 0) return '';
+  const lyrics = require('./lyrics');
+  if (ext === '.krc') return (lyrics.krcBufferToEnhancedLrc(buf) || '').trim();
+  if (ext === '.qrc') return (lyrics.qrcBufferToEnhancedLrc(buf) || '').trim();
+  const text = _decodeLyricsBuffer(buf);
+  if (!text.trim()) return '';
+  if (ext === '.ttml') {
+    const conv = lyrics.ttmlToEnhancedLrc(text);
+    return conv && conv.lrc ? conv.lrc.trim() : '';
+  }
+  if (ext === '.yrc') return (lyrics.yrcToEnhancedLrc(text) || '').trim();
+  if (ext === '.srt') return (lyrics.srtToEnhancedLrc(text) || '').trim();
+  if (ext === '.ass') return (lyrics.assToEnhancedLrc(text) || '').trim();
+  return normalizeLyricsText(text).trim();
+}
+
 class MusicLibrary {
   constructor(settings) {
     this._settings = settings;
@@ -303,6 +351,7 @@ class MusicLibrary {
     this._closed = false;
     this._dedupCache = null;
     this._dedupLocalPathCache = null;
+    this._sidecarDirCache = null;
 
     this._coverDataCache = new Map();
     this._coverDataCacheMax = 24;
@@ -468,6 +517,15 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
 
   async scanFolder(folderPath, opts = {}) {
+    this._sidecarDirCache = new Map();
+    try {
+      return await this._scanFolder(folderPath, opts);
+    } finally {
+      this._sidecarDirCache = null;
+    }
+  }
+
+  async _scanFolder(folderPath, opts = {}) {
     const onProgress = opts.onProgress || null;
     const fid = this._folderId(folderPath);
     if (fid === null) return;
@@ -655,6 +713,15 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   }
 
   async syncFolderIncremental(folderPath, opts = {}) {
+    this._sidecarDirCache = new Map();
+    try {
+      return await this._syncFolderIncremental(folderPath, opts);
+    } finally {
+      this._sidecarDirCache = null;
+    }
+  }
+
+  async _syncFolderIncremental(folderPath, opts = {}) {
     const p = path.resolve(folderPath);
     const fid = this._folderId(p);
     if (fid === null) return null;
@@ -707,7 +774,27 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
       (row) => row.genre !== 'osu!' && osuMap.has(row.path)
     ));
 
-    if (toRemoveIds.length === 0 && toAdd.length === 0 && toUpdate.length === 0 && !needsOsuUpgrade) {
+    // 同名歌词文件刷新：手动重扫检查整库，自动监控只检查事件涉及的曲目
+    const lyricRefreshRows = [];
+    if (opts.refreshLyrics) {
+      for (const row of commonRows) lyricRefreshRows.push(row);
+    } else if (opts.lyricPaths && opts.lyricPaths.length > 0) {
+      const wanted = new Set();
+      for (const lp of opts.lyricPaths) {
+        const abs = path.resolve(lp);
+        const key = path.dirname(abs).toLowerCase() + '\0' +
+          path.basename(abs, path.extname(abs)).toLowerCase();
+        wanted.add(key);
+      }
+      for (const row of commonRows) {
+        const key = path.dirname(row.path).toLowerCase() + '\0' +
+          path.basename(row.path, path.extname(row.path)).toLowerCase();
+        if (wanted.has(key)) lyricRefreshRows.push(row);
+      }
+    }
+
+    if (toRemoveIds.length === 0 && toAdd.length === 0 && toUpdate.length === 0 &&
+        !needsOsuUpgrade && lyricRefreshRows.length === 0) {
       this._db.prepare('UPDATE folders SET last_scan=? WHERE id=?').run(now, fid);
       return { added: 0, removed: 0, updated: 0, total: diskPaths.length, changed: false };
     }
@@ -846,12 +933,40 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
       }
       if (pendingRows.length > 0) updateTx(pendingRows);
     }
+    let lyricsUpdated = 0;
+    if (lyricRefreshRows.length > 0) {
+      const updLyricsStmt = this._db.prepare(
+        'UPDATE tracks SET lyrics=? WHERE id=? AND (lyrics IS NULL OR lyrics <> ?)'
+      );
+      const updLyricsTx = this._db.transaction((items) => {
+        let n = 0;
+        for (const it of items) {
+          n += updLyricsStmt.run(it.lyrics, it.id, it.lyrics).changes;
+        }
+        return n;
+      });
+      const pendingLyrics = [];
+      for (const row of lyricRefreshRows) {
+        try {
+          const sidecar = await this._findSidecarLyricsAsync(row.path);
+          if (sidecar === null) continue;
+          pendingLyrics.push({ id: row.id, lyrics: sidecar });
+          if (pendingLyrics.length >= SCAN_FLUSH_SIZE) {
+            lyricsUpdated += updLyricsTx(pendingLyrics.splice(0));
+          }
+        } catch {
+        }
+      }
+      if (pendingLyrics.length > 0) lyricsUpdated += updLyricsTx(pendingLyrics);
+    }
 
     this._db.prepare('UPDATE folders SET last_scan=? WHERE id=?').run(now, fid);
     this._invalidateDedupCache();
     return {
-      added, removed: toRemoveIds.length, updated: updated + osuUpgraded,
-      total: diskPaths.length, changed: true,
+      added, removed: toRemoveIds.length,
+      updated: updated + osuUpgraded + lyricsUpdated,
+      total: diskPaths.length,
+      changed: added > 0 || toRemoveIds.length > 0 || updated > 0 || osuUpgraded > 0 || lyricsUpdated > 0,
     };
   }
 
@@ -938,22 +1053,78 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     return null;
   }
 
-  async _findSidecarLrcAsync(filePath) {
-    const lrcPath = filePath.replace(/\.[^.]+$/, '.lrc');
-    try {
-      const buf = await fsp.readFile(lrcPath, 'utf-8');
-      return buf;
-    } catch {
-      return null;
+  _sidecarDirIndex(dir) {
+    if (this._sidecarDirCache) {
+      const cached = this._sidecarDirCache.get(dir);
+      if (cached) return cached;
     }
+    const index = new Map();
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!LYRIC_SIDECAR_SET.has(ext)) continue;
+      const base = entry.name.slice(0, entry.name.length - ext.length).toLowerCase();
+      let list = index.get(base);
+      if (!list) {
+        list = [];
+        index.set(base, list);
+      }
+      list.push({
+        path: path.join(dir, entry.name),
+        ext,
+        rank: LYRIC_SIDECAR_RANK.get(ext),
+      });
+    }
+    for (const list of index.values()) {
+      list.sort((a, b) => a.rank - b.rank);
+    }
+    if (this._sidecarDirCache) {
+      if (this._sidecarDirCache.size >= 256) this._sidecarDirCache.clear();
+      this._sidecarDirCache.set(dir, index);
+    }
+    return index;
+  }
+
+  _sidecarCandidates(filePath) {
+    const dir = path.dirname(filePath);
+    const base = path.basename(filePath, path.extname(filePath)).toLowerCase();
+    return this._sidecarDirIndex(dir).get(base) || [];
+  }
+
+  async _findSidecarLyricsAsync(filePath) {
+    for (const cand of this._sidecarCandidates(filePath)) {
+      try {
+        const buf = await fsp.readFile(cand.path);
+        const text = _convertSidecarLyrics(buf, cand.ext);
+        if (text) return text;
+      } catch {
+      }
+    }
+    return null;
+  }
+
+  _findSidecarLyricsSync(filePath) {
+    for (const cand of this._sidecarCandidates(filePath)) {
+      try {
+        const buf = fs.readFileSync(cand.path);
+        const text = _convertSidecarLyrics(buf, cand.ext);
+        if (text) return text;
+      } catch {
+      }
+    }
+    return null;
   }
 
   _extractLrcSync(filePath, metadata = null) {
     try {
-      const lrcPath = filePath.replace(/\.[^.]+$/, '.lrc');
-      if (fs.existsSync(lrcPath)) {
-        return normalizeLyricsText(fs.readFileSync(lrcPath, 'utf-8'));
-      }
+      const sidecar = this._findSidecarLyricsSync(filePath);
+      if (sidecar !== null) return sidecar;
       return this._extractEmbeddedLyrics(metadata);
     } catch {
       return null;
@@ -961,8 +1132,8 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   }
 
   async _extractLrcAsync(filePath, metadata = null) {
-    const sidecar = await this._findSidecarLrcAsync(filePath);
-    if (sidecar !== null) return normalizeLyricsText(sidecar);
+    const sidecar = await this._findSidecarLyricsAsync(filePath);
+    if (sidecar !== null) return sidecar;
     return this._extractEmbeddedLyrics(metadata);
   }
 
@@ -3311,7 +3482,13 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
        p.source, p.server_id, p.remote_id, p.remote_changed, p.cover_art_id,
        p.owner, p.owner_email,
        (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id=p.id) AS track_count,
-       (SELECT s.name FROM subsonic_sources s WHERE s.id=p.server_id) AS server_name
+       (SELECT s.name FROM subsonic_sources s WHERE s.id=p.server_id) AS server_name,
+       (SELECT GROUP_CONCAT(id) FROM (
+          SELECT t.id AS id FROM playlist_tracks pt INNER JOIN tracks t ON t.id = pt.track_id
+          WHERE pt.playlist_id = p.id AND t.has_cover = 1
+          GROUP BY COALESCE(NULLIF(t.album, ''), 'id_' || t.id)
+          ORDER BY pt.position LIMIT 4
+       )) AS cover_track_ids
        FROM playlists p ORDER BY p.updated_at DESC`
     ).all();
   }
@@ -4304,4 +4481,7 @@ function webdavTrackId(serverId, relativePath) {
   return `w${parseInt(serverId, 10)}_${pathHash}`;
 }
 
-module.exports = { MusicLibrary, trackId, subsonicTrackId, webdavTrackId, SUPPORTED_EXT };
+module.exports = {
+  MusicLibrary, trackId, subsonicTrackId, webdavTrackId, SUPPORTED_EXT,
+  LYRIC_SIDECAR_EXT, LYRIC_SIDECAR_SET,
+};

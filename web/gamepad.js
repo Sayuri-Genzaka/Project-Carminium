@@ -851,6 +851,7 @@
     var selectors = [
       '.track-row',
       '.album-card',
+      '.ym-card',
       '.artist-card',
       '.folder-item',
       '.playlist-item',

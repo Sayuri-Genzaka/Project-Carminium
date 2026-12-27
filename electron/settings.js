@@ -45,6 +45,8 @@ const DEFAULTS = {
   circular_cover: false,
   // 歌曲信息与专辑图的上下顺序：'below_cover' = 专辑图在上（默认），'above_cover' = 歌曲信息在上
   np_info_position: 'below_cover',
+  // 全窗口视图布局：'compact' = 内容居中紧凑，'fill' = 铺满窗口（封面+控件靠左、歌词靠右）
+  np_fullscreen_layout: 'compact',
   wave_progress: true,
   video_background: false,
   ui_font: DEFAULT_FONT_STACK_CN,
@@ -136,8 +138,6 @@ const DEFAULTS = {
   spatial_reflections: 62,
   spatial_tail: 60,
 
-  vbe_enabled: false,
-  vbe_amount: 50,
   // Background scans and remote refreshes can be expensive, so opt in.
   library_auto_refresh: false,
   library_auto_watch: true,
@@ -169,7 +169,7 @@ function normalizeLegacySettings(data) {
     data.automix = true;
     migrated = true;
   }
-  for (const legacy of ['automix_v2', 'automix_wsola', 'gapless', 'vbe_cutoff']) {
+  for (const legacy of ['automix_v2', 'automix_wsola', 'gapless', 'vbe_cutoff', 'vbe_harm', 'vbe_enabled', 'vbe_amount']) {
     if (legacy in data) {
       delete data[legacy];
       migrated = true;

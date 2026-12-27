@@ -177,7 +177,7 @@
     var api = window.__electronAPI;
     if (!api || typeof api.onAudioFfmpegState !== 'function') return;
     var started = Object.create(null);
-    api.onAudioFfmpegState(function (channel, finished) {
+    api.onAudioFfmpegState(function (channel, streamId, finished, error) {
       if (finished) {
         delete started[channel];
         endAfter('decode:' + channel, 0);

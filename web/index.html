@@ -37,7 +37,7 @@
       </div>
       <div class="title-bar-center" id="title-bar-gamepad-hints" style="display:none;"></div>
       <div class="title-bar-right">
-        <!-- 桌面歌词 / 浮窗 / 设置 / 圆饼可视化统一收进这个菜单入口，条目由 titlebar.js 通过 App.contextMenu.showActions 弹出。 -->
+        <!-- 桌面歌词 / 任务栏歌词 / 浮窗 / 设置 / 圆饼可视化统一收进这个菜单入口，条目由 titlebar.js 通过 App.contextMenu.showActions 弹出。 -->
 
 
 
@@ -108,9 +108,7 @@
           <span class="nav-label" data-i18n="nav.liked">喜爱</span>
         </button>
         <button class="nav-item nav-item-desktop-only nav-has-submenu" id="nav-playlists" data-i18n-aria-label="nav.playlists" aria-haspopup="menu" aria-expanded="false">
-          <span class="nav-indicator">
-            <span class="material-symbols-rounded">queue_music</span>
-          </span>
+          <span class="nav-indicator" id="nav-playlists-indicator"></span>
           <span class="nav-label" data-i18n="nav.playlists">歌单</span>
         </button>
       </div>
@@ -136,22 +134,10 @@
     <aside class="now-playing-pane" id="now-playing-pane" aria-label="全窗口视图">
 
       <div class="np-bg" aria-hidden="true">
-        <div class="np-bg-covers" id="np-bg-covers">
-
-          <div class="np-bg-cover" id="np-bg-cover-a">
-            <div class="np-bg-cover-base"></div>
-            <div class="np-bg-cover-surge"></div>
-          </div>
-          <div class="np-bg-cover" id="np-bg-cover-b">
-            <div class="np-bg-cover-base"></div>
-            <div class="np-bg-cover-surge"></div>
-          </div>
-        </div>
-        <div class="np-bg-scrim" aria-hidden="true"></div>
-        <div class="np-bg-noise"></div>
-        <div class="np-bg-mask"></div>
-        <div class="np-bg-fluid" aria-hidden="true"><canvas class="np-bg-fluid-canvas" id="np-bg-fluid-canvas"></canvas></div>
-        <div class="np-bg-grade" aria-hidden="true"></div>
+        <canvas class="np-bg-mesh" id="np-bg-mesh"></canvas>
+        <div class="np-bg-tint" aria-hidden="true"></div>
+        <canvas class="np-bg-pixels" id="np-bg-pixels" aria-hidden="true"></canvas>
+        <div class="np-bg-shapes" id="np-bg-shapes" aria-hidden="true"></div>
       </div>
 
       <!-- Logo 彩蛋：点击标题栏 Logo 后铺满全窗口的 Logo 画面。
@@ -174,15 +160,17 @@
         <div class="np-gamepad-hints" id="np-gamepad-hints" style="display:none;"></div>
 
         <div class="np-content-switch" id="np-content-switch" role="radiogroup" data-i18n-aria-label="np.content.label">
-          <div class="np-content-thumb" aria-hidden="true"></div>
           <button class="np-content-seg" data-mode="solo" role="radio" aria-checked="false" data-i18n-title="np.content.solo">
             <span class="material-symbols-rounded">album</span>
+            <span class="np-content-seg-label"><span data-i18n="np.content.soloShort">正在播放</span></span>
           </button>
           <button class="np-content-seg active" data-mode="duo" role="radio" aria-checked="true" data-i18n-title="np.content.duo">
             <span class="material-symbols-rounded">dock_to_right</span>
+            <span class="np-content-seg-label"><span data-i18n="np.content.duoShort">双栏</span></span>
           </button>
           <button class="np-content-seg" data-mode="lyrics" role="radio" aria-checked="false" data-i18n-title="np.content.lyrics">
             <span class="material-symbols-rounded">lyrics</span>
+            <span class="np-content-seg-label"><span data-i18n="np.content.lyricsShort">歌词</span></span>
           </button>
         </div>
         <div class="split-button" id="np-split-btn">
@@ -331,6 +319,27 @@
             <button class="np-lyrics-tool-btn" id="np-lyrics-settings-btn" data-i18n-title="np.lyricsSettings" data-i18n-aria-label="np.lyricsSettings">
               <span class="material-symbols-rounded">tune</span>
             </button>
+            <button class="np-lyrics-tool-btn" id="np-bg-mode-btn" data-i18n-title="np.bgMode" data-i18n-aria-label="np.bgMode" aria-haspopup="menu" aria-expanded="false">
+              <span class="material-symbols-rounded">wallpaper</span>
+            </button>
+          </div>
+
+          <div class="np-bg-mode-menu mdx md-seglist" id="np-bg-mode-menu" role="menu" data-i18n-aria-label="np.bgMode" style="display:none">
+            <button class="np-bg-mode-option" data-mode="cover" role="menuitemradio" aria-checked="true" type="button">
+              <span class="material-symbols-rounded">blur_on</span>
+              <span class="np-bg-mode-option-label" data-i18n="np.bgMode.cover">封面混色</span>
+              <span class="material-symbols-rounded np-bg-mode-check">check</span>
+            </button>
+            <button class="np-bg-mode-option" data-mode="material" role="menuitemradio" aria-checked="false" type="button">
+              <span class="material-symbols-rounded">auto_awesome</span>
+              <span class="np-bg-mode-option-label" data-i18n="np.bgMode.material">材料美学</span>
+              <span class="material-symbols-rounded np-bg-mode-check">check</span>
+            </button>
+            <button class="np-bg-mode-option" data-mode="solid" role="menuitemradio" aria-checked="false" type="button">
+              <span class="material-symbols-rounded">circle</span>
+              <span class="np-bg-mode-option-label" data-i18n="np.bgMode.solid">纯色</span>
+              <span class="material-symbols-rounded np-bg-mode-check">check</span>
+            </button>
           </div>
 
           <div class="np-lyrics-settings-popup mdx" id="np-lyrics-settings-popup" style="display:none">
@@ -359,7 +368,7 @@
                     <span data-i18n="np.lyricsFontSize">字体大小</span>
                   </span>
                   <div class="np-lyrics-setting-control">
-                    <input type="range" class="settings-slider np-lyrics-setting-slider" id="np-lyrics-font-size-slider" min="12" max="28" step="1" value="16">
+                    <input type="range" class="settings-slider np-lyrics-setting-slider" id="np-lyrics-font-size-slider" min="12" max="64" step="1" value="16">
                     <span class="np-lyrics-setting-value" id="np-lyrics-font-size-value">16px</span>
                   </div>
                 </div>
@@ -533,6 +542,8 @@
   <script src="pages/az_index.js"></script>
   <script src="pages/card_color.js"></script>
   <script src="pages/context_menu.js"></script>
+  <script src="mesh_background.js"></script>
+  <script src="material_aesthetics.js"></script>
   <script src="pages/now_playing.js"></script>
   <script src="pages/roam.js"></script>
   <script src="pages/your_mix.js"></script>
@@ -553,6 +564,7 @@
   <script src="audio_buffer_cache.js"></script>
   <script src="cover_cache.js"></script>
     <script src="time_stretch.js"></script>
+    <script src="automix_render.js"></script>
     <script src="vocal_separator.js"></script>
     <script src="audio_engine.js"></script>
 

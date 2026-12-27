@@ -9,6 +9,8 @@
   var GITHUB_ISSUES = 'https://github.com/Seirai-Haraguchi/Project-Carminium/issues';
   var GITHUB_RELEASES = 'https://github.com/Seirai-Haraguchi/Project-Carminium/releases';
   var GITLAB_REPO = 'https://gitlab.com/Seirai-Haraguchi/carminium';
+  var AMLL_REPO = 'https://github.com/amll-dev/applemusic-like-lyrics';
+  var M3_SHAPES_REPO = 'https://github.com/androidx/androidx/tree/androidx-main/graphics/graphics-shapes';
 
   var CHEVRON_SVG = '<svg class="about-chevron" viewBox="0 0 24 24" width="20" height="20">' +
     '<path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z" fill="currentColor"/></svg>';
@@ -130,6 +132,26 @@
         '<div class="settings-group-header" data-i18n="about.community">社区与资讯</div>' +
         '<div class="md-seglist about-grid">' +
           COMMUNITY_LINKS.map(_renderCommunityCard).join('') +
+        '</div>' +
+      '</div>' +
+
+      '<div class="settings-group">' +
+        '<div class="settings-group-header" data-i18n="about.licenses">开源许可</div>' +
+        '<div class="md-seglist">' +
+          '<a class="settings-row about-action-row about-link-card" href="' + AMLL_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">Apple Music-like Lyrics (AMLL)</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.amll"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
+          '<a class="settings-row about-action-row about-link-card" href="' + M3_SHAPES_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">Material Shapes (AndroidX graphics-shapes)</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.shapes"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
         '</div>' +
       '</div>';
   }

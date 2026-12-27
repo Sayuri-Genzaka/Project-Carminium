@@ -72,6 +72,68 @@
   const _cache = new Map();
   const _pending = new Map();
   const _tinted = new Set();
+  const _artCache = new Map();
+  const _artPending = new Map();
+
+  // 歌单图标底色：跳过接近纯黑/纯白的像素，按出现次数与彩度综合选主色；
+  // 没有可用彩色时退回整图平均色。
+  function extractArtColor(img) {
+    try {
+      const N = 20;
+      const cv = document.createElement('canvas');
+      cv.width = N; cv.height = N;
+      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(img, 0, 0, N, N);
+      const data = ctx.getImageData(0, 0, N, N).data;
+      const buckets = new Map();
+      let ar = 0, ag = 0, ab = 0, an = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] < 128) continue;
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        ar += r; ag += g; ab += b; an++;
+        const [, s, l] = rgbToHsl(r, g, b);
+        if (l < 14 || l > 90) continue;
+        const key = (r >> 4) * 256 + (g >> 4) * 16 + (b >> 4);
+        let bk = buckets.get(key);
+        if (!bk) { bk = [0, 0, 0, 0]; buckets.set(key, bk); }
+        bk[0] += r; bk[1] += g; bk[2] += b; bk[3]++;
+      }
+      let best = null, bestScore = -1;
+      buckets.forEach(function (bk) {
+        const r = bk[0] / bk[3], g = bk[1] / bk[3], bl = bk[2] / bk[3];
+        const [, s] = rgbToHsl(r, g, bl);
+        const score = bk[3] * (0.35 + s / 100);
+        if (score > bestScore) { bestScore = score; best = [r, g, bl]; }
+      });
+      if (best) return best;
+      return an ? [ar / an, ag / an, ab / an] : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function getArtColor(url, cb) {
+    if (!url) { cb(null); return; }
+    if (_artCache.has(url)) { cb(_artCache.get(url)); return; }
+    if (_artPending.has(url)) { _artPending.get(url).push(cb); return; }
+    _artPending.set(url, [cb]);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.onload = function () {
+      const rgb = extractArtColor(img);
+      if (rgb) _artCache.set(url, rgb);
+      const cbs = _artPending.get(url) || [];
+      _artPending.delete(url);
+      cbs.forEach(function (fn) { fn(rgb); });
+    };
+    img.onerror = function () {
+      const cbs = _artPending.get(url) || [];
+      _artPending.delete(url);
+      cbs.forEach(function (fn) { fn(null); });
+    };
+    img.src = url;
+  }
 
   function applyCardColor(url, card, isDark) {
     if (!url || !card) return;
@@ -112,8 +174,8 @@
       if (card.dataset.ymTinted === '1') return;
       card.dataset.ymTinted = '1';
 
-      const mosaic = card.querySelector('.ym-mosaic-cover');
-      if (mosaic) { _tintMosaic(card, mosaic, isDark); return; }
+      const collage = card.querySelector('.ym-card-art .pl-art-cover');
+      if (collage) { _tintMosaic(card, collage, isDark); return; }
 
       const img = card.querySelector('.ym-card-art img');
       if (img) {
@@ -240,9 +302,13 @@
 
   function invalidate() {
     _cache.clear();
+    _artCache.clear();
   }
 
-  window.CardColor = { tintCards: tintCards, retint: retint, invalidate: invalidate, rgbToHsl: rgbToHsl };
+  window.CardColor = {
+    tintCards: tintCards, retint: retint, invalidate: invalidate,
+    rgbToHsl: rgbToHsl, getArtColor: getArtColor,
+  };
   _watchTheme();
   void App;
 })();

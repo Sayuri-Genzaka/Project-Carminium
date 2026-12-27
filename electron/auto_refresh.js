@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { SUPPORTED_EXT } = require('./library');
+const { SUPPORTED_EXT, LYRIC_SIDECAR_SET } = require('./library');
 
 const MAX_BATCH_MS = 15000;
 
@@ -179,24 +179,28 @@ class LibraryWatcher {
     this._pending.delete(folderPath);
 
     const sizeCheckPaths = [];
+    const lyricPaths = [];
     for (const rel of p.changedFiles) {
-      if (SUPPORTED_EXT.has(path.extname(rel).toLowerCase())) {
+      const ext = path.extname(rel).toLowerCase();
+      if (SUPPORTED_EXT.has(ext)) {
         sizeCheckPaths.push(path.resolve(folderPath, rel));
+      } else if (LYRIC_SIDECAR_SET.has(ext)) {
+        lyricPaths.push(path.resolve(folderPath, rel));
       }
     }
-    this._checkFolder(folderPath, { reason: 'watch', sizeCheckPaths });
+    this._checkFolder(folderPath, { reason: 'watch', sizeCheckPaths, lyricPaths });
   }
 
-  async _checkFolder(folderPath, { reason, sizeCheckPaths = null } = {}) {
+  async _checkFolder(folderPath, { reason, sizeCheckPaths = null, lyricPaths = null } = {}) {
     if (this._closed) return;
     const state = this._scanState.get(folderPath);
     if (state && state.running) {
-      state.queued = { reason, sizeCheckPaths };
+      state.queued = { reason, sizeCheckPaths, lyricPaths };
       return;
     }
     this._scanState.set(folderPath, { running: true, queued: null });
     try {
-      const stats = await this._scanFn(folderPath, { sizeCheckPaths });
+      const stats = await this._scanFn(folderPath, { sizeCheckPaths, lyricPaths });
       if (stats && stats.changed) {
         console.log(
           `[auto-refresh] (${reason}) ${folderPath}: ` +

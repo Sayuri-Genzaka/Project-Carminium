@@ -18,11 +18,17 @@ try {
 
 let ProfileStore = null;
 let AnalysisService = null;
+let AutomixRenderService = null;
 try {
   ({ ProfileStore } = require('./profile_store'));
   ({ AnalysisService } = require('./analysis_service'));
 } catch (e) {
   console.warn('[bridge] ProfileStore/AnalysisService not available:', e.message);
+}
+try {
+  ({ AutomixRenderService } = require('./automix_render_service'));
+} catch (e) {
+  console.warn('[bridge] AutomixRenderService not available:', e.message);
 }
 
 // 必须与 web/analysis/analyzer.js 的 PROFILE_VERSION 保持一致：
@@ -326,6 +332,8 @@ class Bridge extends EventEmitter {
     this._coverServer = coverServer;
     this._bass = bass;
     this._mainWindow = null;
+    this._controlAwaitSeq = 0;
+    this._controlAwaitPending = new Map();
     this._floatingWindow = null;
     this._floatingOpening = false;
     this._floatingClosedCallback = null;
@@ -375,6 +383,18 @@ class Bridge extends EventEmitter {
       }
     } catch (e) {
       console.warn('[bridge] AutoMix infra init failed:', e.message);
+    }
+
+    // 过渡离线渲染（worker_thread）：渲染进程只传交叠附近的干声区域，不阻塞 UI/音频线程
+    this._automixRender = null;
+    try {
+      if (AutomixRenderService) {
+        this._automixRender = new AutomixRenderService({
+          log: (m) => console.log('[automix-render] ' + m),
+        });
+      }
+    } catch (e) {
+      console.warn('[bridge] AutoMix render service init failed:', e.message);
     }
 
     this._loudness = LoudnessAnalyzer ? new LoudnessAnalyzer() : null;
@@ -462,62 +482,37 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
     const renderer = player._renderer;
     if (renderer) {
-      renderer.sendPcmToRenderer = (channel, float32Array) => {
-        this._sendAudioPcm(channel, float32Array);
+      renderer.sendPcmToRenderer = (channel, streamId, float32Array) => {
+        this._sendAudioPcm(channel, streamId, float32Array);
       };
-      renderer.sendFfmpegState = (channel, finished) => {
-        this._sendFfmpegState(channel, finished);
+      renderer.sendFfmpegState = (channel, streamId, finished, error) => {
+        this._sendFfmpegState(channel, streamId, finished, error);
       };
-      // 预载路晋升为主路：在途窗口与暂停状态跟着槽位一起交接。
-      // 只有解码槽位真的从 next 迁到 main 时才交接：过渡到本地 buffer 曲目
-      // （next 没有解码槽）或预载已被取消时，next 的账本与主路无关，
-      // 照搬过去会让主路窗口被高估、ffmpeg 永久停在暂停状态。
-      const promote = renderer.promoteNextToCurrent;
-      if (typeof promote === 'function') {
-        renderer.promoteNextToCurrent = (...args) => {
-          const decoder = renderer._decoder;
-          const hadNextSlot = !!(decoder && decoder.isSlotActive && decoder.isSlotActive('next'));
-          const result = promote.apply(renderer, args);
-          if (hadNextSlot) this._promotePcmWindow();
-          // 告诉渲染侧：主进程的旧曲解码器已经处理完，之后的 main PCM 属于新曲。
-          // 渲染侧在收到之前必须丢弃 main PCM，否则旧曲在途的 PCM 会被推进
-          // 已经切换好的新曲节点，听起来就是上一首突然正常音量冒出来一段。
-          if (this._mainWindow && !this._mainWindow.isDestroyed()) {
-            this._mainWindow.webContents.send('audio_promoted');
-          }
-          return result;
-        };
-      }
-      // 取消预载：next 槽位已死，它的在途量与暂停标志必须一起清掉，
-      // 否则残留会被下一次晋升搬进主路。
-      const cancelPreload = renderer.cancelPreloadNext;
-      if (typeof cancelPreload === 'function') {
-        renderer.cancelPreloadNext = (...args) => {
-          const result = cancelPreload.apply(renderer, args);
-          this._resetPcmWindow('next');
-          return result;
-        };
-      }
     }
 
     player.on('audio_control', (json) => {
-
-      const js = 'if (window.__handleAudioControl) { window.__handleAudioControl(' + json + '); }';
       if (this._mainWindow && !this._mainWindow.isDestroyed()) {
-        this._mainWindow.webContents.executeJavaScript(js).catch(() => {});
+        this._mainWindow.webContents.send('audio_control', json);
       }
     });
 
     player.on('audio_control_await', (json, done) => {
-      const js = '(window.__handleAudioControl ? window.__handleAudioControl(' + json + ') : null)';
       const win = this._mainWindow;
       if (!win || win.isDestroyed()) { done(undefined); return; }
-      win.webContents.executeJavaScript(js, true)
-        .then((v) => done(v))
-        .catch((e) => {
-          console.warn('[bridge] audio_control_await failed:', (e && e.message) || e);
-          done(undefined);
-        });
+      if (!this._controlAwaitPending) this._controlAwaitPending = new Map();
+      const id = ++this._controlAwaitSeq;
+      let t = null;
+      const settle = (value) => {
+        if (t) { clearTimeout(t); t = null; }
+        if (this._controlAwaitPending.get(id) === settle) {
+          this._controlAwaitPending.delete(id);
+        }
+        done(value);
+      };
+      this._controlAwaitPending.set(id, settle);
+      win.webContents.send('audio_control_await', id, json);
+      t = setTimeout(() => { settle(undefined); }, 4000);
+      if (t.unref) t.unref();
     });
   }
 
@@ -735,76 +730,14 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
   }
 
   /**
-   * 流式背压窗口（采样数）：按"已发送 - 已确认消费"控制在途 PCM。
-   * 高水位 3 秒、低水位 1 秒；渲染侧 worklet 环形缓冲最多 8 秒，
-   * 所以即使渲染主线程卡顿、flow_pause 指令迟到，也不会顶爆缓冲、不会丢音频。
-   *
-   * 窗口必须按各槽位自己的声道数换算：过渡时主路与预载路的声道数经常不同
-   * （立体声 → 多声道），借主路的声道数会让预载路的窗口只剩 1 秒（欠载）
-   * 或放大到 9 秒（超出渲染侧环形缓冲硬上限而丢数据）。
-   *
-   * @param {number} sec 秒数
-   * @param {string} [k] 槽位：'main' 或 'next'
-   * @returns {number} 对应的交织采样数
+   * 转发解码 PCM 到渲染侧。背压由 worklet 环形缓冲的水位反馈直接控制 ffmpeg，
+   * 这里只负责带 streamId 转发，不再维护在途账本。
    */
-  _pcmWindow(sec, k) {
-    const r = this._player && this._player._renderer;
-    const sr = (r && r._sampleRate) || 44100;
-    const fmt = (k === 'next' && r && r._nextFormat && r._nextFormat.channels > 0)
-      ? r._nextFormat
-      : (r && r._currentFormat);
-    const ch = (fmt && fmt.channels) || 2;
-    return Math.round(sr * ch * sec);
-  }
-
-  _sendAudioPcm(channel, float32Array) {
-
+  _sendAudioPcm(channel, streamId, float32Array) {
     const ipcChannel = channel === 'main' ? 'audio_pcm_main' : 'audio_pcm_next';
-    const k = channel === 'next' ? 'next' : 'main';
-    if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
-    if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
-    const sent = (this._pcmOutstanding[k] || 0) + float32Array.length;
-    this._pcmOutstanding[k] = sent;
-
-    // 背压：在途 PCM 超过窗口就暂停 ffmpeg 输出。渲染侧一旦卡住不再确认消费，
-    // 这里会立刻停住上游，不必等渲染主线程把 flow_pause 送过来。
-    // 每次超窗都重新下发暂停（幂等）：渲染侧的 flow_resume 可能把 stdout 放开，
-    // 只在"未暂停"时才暂停会让在途量失控、顶爆渲染侧缓冲。
-    if (sent > this._pcmWindow(3, k)) {
-      this._pcmPaused[k] = true;
-      const renderer = this._player && this._player._renderer;
-      if (renderer && renderer.pauseStdout) renderer.pauseStdout(k);
-    }
-
     if (this._mainWindow && !this._mainWindow.isDestroyed()) {
-      this._mainWindow.webContents.send(ipcChannel, float32Array);
+      this._mainWindow.webContents.send(ipcChannel, streamId || 0, float32Array);
     }
-  }
-
-  /**
-   * 清掉某个槽位的在途账本与暂停标志（槽位已死 / 新一段流开始时用）。
-   * 暂停标志必须一起清：stdout 可能仍处于暂停态，而已经没有任何人再为它确认。
-   *
-   * @param {string} k 槽位：'main' 或 'next'
-   */
-  _resetPcmWindow(k) {
-    if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
-    if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
-    this._pcmOutstanding[k] = 0;
-    this._pcmPaused[k] = false;
-  }
-
-  /**
-   * 预载路晋升为主路：解码槽位整体交接，在途窗口与暂停状态必须跟着走，
-   * 否则主路会带着预载路的暂停标志（stdout 已被暂停）却再也没人恢复它。
-   */
-  _promotePcmWindow() {
-    if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
-    if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
-    this._pcmOutstanding.main = this._pcmOutstanding.next || 0;
-    this._pcmPaused.main = this._pcmPaused.next === true;
-    this._pcmOutstanding.next = 0;
-    this._pcmPaused.next = false;
   }
 
   async _ensureVocalModelUrl() {
@@ -921,21 +854,15 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     }
   }
 
-  _sendFfmpegState(channel, finished) {
+  _sendFfmpegState(channel, streamId, finished, error) {
     const k = channel === 'next' ? 'next' : 'main';
     if (!finished) {
-      // 新一段流开始（起播 / seek / 重试）：清空窗口并恢复输出。
-      // 注意：_sendFfmpegState 会在 _sendAudioPcm 之前就被调用（playFile 起播时），
-      // 所以这里必须懒初始化，否则会抛 TypeError 导致播放失败。
-      this._resetPcmWindow(k);
-      // 无条件恢复（resumeStdout 幂等）：新一段流必须能重新拿到数据，
-      // 任何残留的暂停状态都会让播放卡在"转圈不出声"。
+      // 新一段流开始：把可能残留的 stdout 暂停状态恢复掉
       const renderer = this._player && this._player._renderer;
       if (renderer && renderer.resumeStdout) renderer.resumeStdout(k);
     }
-
     if (this._mainWindow && !this._mainWindow.isDestroyed()) {
-      this._mainWindow.webContents.send('audio_ffmpeg_state', channel, finished);
+      this._mainWindow.webContents.send('audio_ffmpeg_state', channel, streamId || 0, finished, error || null);
     }
   }
 
@@ -1134,20 +1061,23 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
   }
 
   registerIpcHandlers() {
+    ipcMain.on('audio_control_reply', (_e, id, value) => {
+      const pending = this._controlAwaitPending;
+      if (!pending) return;
+      const done = pending.get(id);
+      if (!done) return;
+      pending.delete(id);
+      done(value);
+    });
 
-    // 流式背压：渲染侧回报已消费的采样数，降到低水位以下才恢复 ffmpeg 输出
-    ipcMain.on('audio_pcm_ack', (_e, channel, frames) => {
-      const k = channel === 'next' ? 'next' : 'main';
-      if (!this._pcmOutstanding) this._pcmOutstanding = { main: 0, next: 0 };
-      if (!this._pcmPaused) this._pcmPaused = { main: false, next: false };
-      const n = Math.max(0, frames | 0);
-      this._pcmOutstanding[k] = Math.max(0, (this._pcmOutstanding[k] || 0) - n);
-      if (this._pcmPaused[k] && this._pcmOutstanding[k] < this._pcmWindow(1, k)) {
-        this._pcmPaused[k] = false;
-        const renderer = this._player && this._player._renderer;
-        if (renderer && renderer.resumeStdout) renderer.resumeStdout(k);
+    // 渲染侧建好流式节点后通知主进程可以开始送料
+    ipcMain.on('audio_stream_ready', (_e, channel, streamId) => {
+      const renderer = this._player && this._player._renderer;
+      if (renderer && typeof renderer.markStreamReady === 'function') {
+        renderer.markStreamReady(channel === 'next' ? 'next' : 'main', streamId);
       }
     });
+
 
     ipcMain.on('audio_output', (_e, arrayBuffer) => {
       const renderer = this._player._renderer;
@@ -1181,28 +1111,14 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       this._player._handleGaplessSwitch(positionMs, durationMs);
     });
 
-    // 虚拟低音参数由渲染进程算好后送过来，原生 DSP 在设备回调里应用。
-    ipcMain.handle('set_vbe_params', (_e, params) => {
-      if (this._player) this._player.setVbeParams(params);
-      return true;
-    });
-    ipcMain.handle('set_vbe_enabled', (_e, on) => {
-      if (this._player) this._player.setVbeEnabled(!!on);
-      return true;
-    });
-    ipcMain.handle('reset_vbe', () => {
-      if (this._player) this._player.resetVbe();
-      return true;
-    });
-
     ipcMain.handle('ffmpeg_flow_control', (_e, opts) => {
       const renderer = this._player._renderer;
       if (!renderer || !opts) return false;
-      if (opts.pause) {
-        renderer.pauseStdout(opts.channel || 'main');
-      } else {
-        renderer.resumeStdout(opts.channel || 'main');
-      }
+      const channel = opts.channel === 'next' ? 'next' : 'main';
+      const currentId = channel === 'next' ? renderer._nextStreamId : renderer._currentStreamId;
+      if (opts.streamId && currentId && opts.streamId !== currentId) return false;
+      if (opts.pause) renderer.pauseStdout(channel);
+      else renderer.resumeStdout(channel);
       return true;
     });
 
@@ -1376,7 +1292,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       const folderInfo = this._lib.rescanFolder(folderPath);
       const resolvedPath = folderInfo.path || folderPath;
 
-      this._scanFolderAsync(resolvedPath, true);
+      this._scanFolderAsync(resolvedPath, true, { refreshLyrics: true });
       return _dump(folderInfo);
     });
 
@@ -1568,6 +1484,16 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       return Object.assign({ available: true, version: PROFILE_VERSION }, this._analysis.stats());
     });
 
+    ipcMain.handle('render_automix_transition', async (_e, payload) => {
+      if (!this._automixRender) return null;
+      try {
+        return await this._automixRender.render(payload);
+      } catch (e) {
+        console.warn('[bridge] render_automix_transition failed:', e.message);
+        return null;
+      }
+    });
+
     ipcMain.handle('get_track_loudness', async (_e, trackId, filePath) => {
       if (!this._loudness) return null;
       try {
@@ -1656,12 +1582,13 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       if (plan) {
         console.log('[bridge] Transition plan received: start=' + plan.transitionStartMs +
           'ms, duration=' + plan.crossfadeDurationMs + 'ms, confidence=' + plan.confidence);
-        // 流媒体 next 的预滚起点只能在计划确定后重设；本地 buffer 不需要。
-        if (this._player && typeof this._player.applyTransitionPlan === 'function') {
-          this._player.applyTransitionPlan(plan).catch((e) => {
-            console.warn('[bridge] applyTransitionPlan failed:', e.message);
-          });
-        }
+      }
+      // 流媒体 next 的预滚起点只能在计划确定后重设；本地 buffer 不需要。
+      // plan=null 也要通知播放器清掉退出点/交叠时长，否则延迟解码器会被旧计划误触发。
+      if (this._player && typeof this._player.applyTransitionPlan === 'function') {
+        this._player.applyTransitionPlan(plan || null).catch((e) => {
+          console.warn('[bridge] applyTransitionPlan failed:', e.message);
+        });
       }
       return true;
     });
@@ -2733,10 +2660,10 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     return _dump({ accepted: true });
   }
 
-  _scanFolderAsync(folderPath, useIncremental = false) {
+  _scanFolderAsync(folderPath, useIncremental = false, opts = {}) {
     setImmediate(() => {
       const run = useIncremental
-        ? this._scanWorker.syncIncremental(folderPath)
+        ? this._scanWorker.syncIncremental(folderPath, opts)
         : this._scanWorker.scanFolder(folderPath);
       run
         .then((res) => {
@@ -2760,9 +2687,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     try {
       const { LibraryWatcher, RemoteSyncScheduler } = require('./auto_refresh');
       this._libraryWatcher = new LibraryWatcher(this._lib, this._settings, {
-        scan: (folderPath, opts) => this._scanWorker.syncIncremental(
-          folderPath, (opts && opts.sizeCheckPaths) || null
-        ),
+        scan: (folderPath, opts) => this._scanWorker.syncIncremental(folderPath, opts || {}),
         onChanged: (folderPath, stats) => this._onAutoRefreshChanged(folderPath, stats),
       });
       this._remoteSyncScheduler = new RemoteSyncScheduler(
@@ -2917,6 +2842,11 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       ...(icon ? { icon } : {}),
       webPreferences: {
         preload: path.join(__dirname, 'preload.js'),
+        // 🔴 Electron 45 起 window.open 子窗默认 sandbox，preload 无法 require('os')，
+        // __electronAPI 注入失败 → 小窗永远停在静态「未在播放」。必须显式关掉 sandbox。
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
         // 小窗的进度刷新用 rAF 合并，被遮住/最小化时不能被节流，否则进度会停。
         backgroundThrottling: false,
       },

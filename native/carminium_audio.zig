@@ -1,6 +1,5 @@
 
 const std = @import("std");
-const vbe = @import("vbe.zig");
 
 const c = @cImport({
     @cDefine("MA_NO_ENCODING", "");
@@ -9,21 +8,21 @@ const c = @cImport({
     @cInclude("miniaudio.h");
 });
 
-
-const RING_SIZE: u64 = 4 * 1024 * 1024;
-const RING_MASK: u64 = RING_SIZE - 1;
-
+/// 环形缓冲的允许范围。调用方按采样率/声道数算出 1 秒容量传进来，
+/// 这里只做上下限兜底，避免任何路径再分配出 4MB 以上的固定缓冲。
+const MIN_RING_BYTES: u64 = 256 * 1024;
+const MAX_RING_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_RING_BYTES: u64 = 1024 * 1024;
 
 pub const SHARE_SHARED: i32 = 0;
 pub const SHARE_EXCLUSIVE: i32 = 1;
-
 
 var g_device: c.ma_device = undefined;
 var g_context: c.ma_context = undefined;
 var g_has_context: bool = false;
 var g_initialized: bool = false;
 var g_playing: bool = false;
-var g_volume: f32 = 1.0;
+var g_volume_bits: std.atomic.Value(u32) = std.atomic.Value(u32).init(@bitCast(@as(f32, 1.0)));
 var g_share_mode: i32 = SHARE_EXCLUSIVE;
 
 var g_sample_rate: u32 = 0;
@@ -31,15 +30,19 @@ var g_channels: u16 = 0;
 var g_bytes_per_frame: u32 = 0;
 
 var g_ring: ?[]u8 = null;
+var g_ring_size: u64 = 0;
+var g_ring_mask: u64 = 0;
+/// 生产者（主进程 push）与消费者（音频回调）各自推进的单调字节位置。
+/// 清空缓冲只把读指针 CAS 到写指针，不再把两个指针同时归零，
+/// 因此不会出现“音频回调正在读时指针被清零”的竞态。
 var g_ring_w: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 var g_ring_r: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
+/// 自 ca_init 起累计消费的帧数，只增不减；清空缓冲不重置它，
+/// 调用方用基线差值计算播放位置。
 var g_frames_consumed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
 var g_linux_fallback_tried: bool = false;
-
-// 虚拟低音在设备回调里就地处理：没有额外线程、没有分配、没有锁。
-var g_vbe: vbe.Vbe = .{};
 
 fn initContext(context: *c.ma_context) c.ma_result {
     if (@import("builtin").os.tag == .linux) {
@@ -58,7 +61,6 @@ fn initContext(context: *c.ma_context) c.ma_result {
     }
     return c.ma_context_init(null, 0, null, context);
 }
-
 
 fn dataCallback(
     pDevice: ?*c.ma_device,
@@ -85,41 +87,47 @@ fn dataCallback(
         }
     }
 
-    if (frames_written > 0) {
-        const n = @as(usize, frames_written) * @as(usize, g_channels);
-        g_vbe.processInterleaved(out[0..n], @as(usize, g_channels), @as(usize, frames_written));
-    }
-
-    if (g_volume < 1.0) {
-        applyVolume(out[0 .. @as(usize, frames_needed) * g_channels], g_volume);
+    const vol: f32 = @bitCast(g_volume_bits.load(.monotonic));
+    if (vol < 1.0) {
+        applyVolume(out[0 .. @as(usize, frames_needed) * g_channels], vol);
     }
 }
 
 fn readRingToF32Direct(out: [*]f32, max_frames: u32) u32 {
     const ring = g_ring orelse return 0;
     const bytes_per_frame = g_bytes_per_frame;
+    if (bytes_per_frame == 0) return 0;
+
     const want_bytes = @as(u64, max_frames) * bytes_per_frame;
 
-    const wp = g_ring_w.load(.acquire);
     const rp = g_ring_r.load(.acquire);
+    const wp = g_ring_w.load(.acquire);
     const available = wp -% rp;
     const to_read_bytes = @min(want_bytes, available);
     const to_read_frames: u32 = @intCast(to_read_bytes / bytes_per_frame);
     if (to_read_frames == 0) return 0;
+    const read_bytes: u64 = @as(u64, to_read_frames) * bytes_per_frame;
 
     const dst: [*]u8 = @ptrCast(out);
     var read: u64 = 0;
-    while (read < to_read_bytes) {
-        const pos = @as(usize, @intCast((rp + read) & RING_MASK));
-        const chunk = @min(to_read_bytes - read, RING_SIZE - @as(u64, pos));
+    while (read < read_bytes) {
+        const pos: usize = @intCast((rp + read) & g_ring_mask);
+        const chunk: u64 = @min(read_bytes - read, g_ring_size - @as(u64, @intCast(pos)));
+        const chunk_usize: usize = @intCast(chunk);
+        const read_usize: usize = @intCast(read);
         @memcpy(
-            dst[read .. read + @as(usize, @intCast(chunk))],
-            ring[pos .. pos + @as(usize, @intCast(chunk))],
+            dst[read_usize .. read_usize + chunk_usize],
+            ring[pos .. pos + chunk_usize],
         );
         read += chunk;
     }
 
-    g_ring_r.store(rp + to_read_bytes, .release);
+    // 发布读指针；若期间被 ca_clear_buffer 推进过，本次读到的数据属于旧时间轴，
+    // 丢弃并返回 0（调用方会补静音），避免清空后立刻又播出一段旧音频。
+    if (g_ring_r.cmpxchgStrong(rp, rp + read_bytes, .release, .acquire) != null) {
+        return 0;
+    }
+
     _ = g_frames_consumed.fetchAdd(to_read_frames, .monotonic);
     return to_read_frames;
 }
@@ -131,16 +139,26 @@ fn applyVolume(buf: []f32, vol: f32) void {
     }
 }
 
+fn roundUpPowerOfTwo(v: u64) u64 {
+    var n: u64 = MIN_RING_BYTES;
+    while (n < v and n < MAX_RING_BYTES) : (n <<= 1) {}
+    return @min(n, MAX_RING_BYTES);
+}
 
 export fn ca_init(
     share_mode: i32,
     device_index: i32,
     sample_rate: u32,
     channels: u16,
+    ring_bytes: u32,
 ) i32 {
     if (g_initialized) return -1;
 
-    g_ring = std.heap.c_allocator.alloc(u8, @as(usize, @intCast(RING_SIZE))) catch return -4;
+    const requested: u64 = if (ring_bytes == 0) DEFAULT_RING_BYTES else @as(u64, ring_bytes);
+    const ring_size: u64 = roundUpPowerOfTwo(@max(MIN_RING_BYTES, @min(MAX_RING_BYTES, requested)));
+    g_ring_size = ring_size;
+    g_ring_mask = ring_size - 1;
+    g_ring = std.heap.c_allocator.alloc(u8, @as(usize, @intCast(ring_size))) catch return -4;
 
     g_share_mode = if (share_mode == SHARE_EXCLUSIVE) SHARE_EXCLUSIVE else SHARE_SHARED;
     const ch: u32 = if (channels == 0) 2 else @as(u32, channels);
@@ -202,8 +220,6 @@ export fn ca_init(
     g_ring_r.store(0, .monotonic);
     g_frames_consumed.store(0, .monotonic);
 
-    g_vbe.configure(@floatFromInt(g_sample_rate));
-
     g_initialized = true;
     return 0;
 }
@@ -231,21 +247,24 @@ export fn ca_stop() i32 {
 export fn ca_push_pcm(data: [*]const u8, len: u32) i32 {
     const ring = g_ring orelse return -1;
     if (!g_initialized) return -1;
+    if (len == 0) return 0;
 
     const wp = g_ring_w.load(.acquire);
     const rp = g_ring_r.load(.acquire);
     const used = wp -% rp;
-    const available = RING_SIZE - used;
+    const available = g_ring_size - used;
 
     if (@as(u64, len) > available) return -2;
 
     var written: u64 = 0;
     while (written < @as(u64, len)) {
-        const pos = @as(usize, @intCast((wp + written) & RING_MASK));
-        const chunk = @min(@as(u64, len) - written, RING_SIZE - @as(u64, pos));
+        const pos: usize = @intCast((wp + written) & g_ring_mask);
+        const chunk: u64 = @min(@as(u64, len) - written, g_ring_size - @as(u64, @intCast(pos)));
+        const chunk_usize: usize = @intCast(chunk);
+        const written_usize: usize = @intCast(written);
         @memcpy(
-            ring[pos .. pos + @as(usize, @intCast(chunk))],
-            data[@as(usize, @intCast(written)) .. @as(usize, @intCast(written + chunk))],
+            ring[pos .. pos + chunk_usize],
+            data[written_usize .. written_usize + chunk_usize],
         );
         written += chunk;
     }
@@ -255,7 +274,8 @@ export fn ca_push_pcm(data: [*]const u8, len: u32) i32 {
 }
 
 export fn ca_set_volume(vol: f32) void {
-    g_volume = @max(0.0, @min(1.0, vol));
+    const v = @max(0.0, @min(1.0, vol));
+    g_volume_bits.store(@bitCast(v), .monotonic);
 }
 
 export fn ca_get_consumed_frames() u64 {
@@ -265,34 +285,25 @@ export fn ca_get_consumed_frames() u64 {
 export fn ca_get_buffered_bytes() u32 {
     const wp = g_ring_w.load(.acquire);
     const rp = g_ring_r.load(.acquire);
-    return @intCast(wp -% rp);
+    const used = wp -% rp;
+    if (g_ring_size > 0 and used > g_ring_size) return @intCast(g_ring_size);
+    return @intCast(used);
+}
+
+export fn ca_get_capacity_bytes() u32 {
+    return @intCast(g_ring_size);
 }
 
 export fn ca_clear_buffer() void {
-    g_ring_w.store(0, .monotonic);
-    g_ring_r.store(0, .monotonic);
-    g_frames_consumed.store(0, .monotonic);
-}
-
-// ── 虚拟低音参数（线程安全：主线程写，音频回调读） ──────────────────
-export fn ca_vbe_set_enabled(on: i32) void {
-    g_vbe.setEnabled(on != 0);
-}
-
-export fn ca_vbe_set_param(id: i32, value: f32) void {
-    g_vbe.setParam(id, value);
-}
-
-export fn ca_vbe_reset() void {
-    g_vbe.reset();
-}
-
-export fn ca_vbe_is_enabled() i32 {
-    return if (g_vbe.isEnabled()) 1 else 0;
-}
-
-export fn ca_vbe_latency_samples() f32 {
-    return g_vbe.latencySamples();
+    // 只推进读指针到当前写指针（丢弃未读数据）。CAS 保证与音频回调的读指针
+    // 推进不会互相覆盖；消费帧计数保持单调，由调用方维护基线。
+    while (true) {
+        const wp = g_ring_w.load(.acquire);
+        const rp = g_ring_r.load(.acquire);
+        if (rp == wp) break;
+        if (g_ring_r.cmpxchgStrong(rp, wp, .acq_rel, .acquire) != null) continue;
+        break;
+    }
 }
 
 export fn ca_get_sample_rate() u32 {
@@ -325,16 +336,16 @@ export fn ca_close() void {
     }
     g_initialized = false;
     g_playing = false;
-    g_vbe.reset();
     if (g_ring) |ring| {
         std.heap.c_allocator.free(ring);
         g_ring = null;
     }
+    g_ring_size = 0;
+    g_ring_mask = 0;
     g_ring_w.store(0, .monotonic);
     g_ring_r.store(0, .monotonic);
     g_frames_consumed.store(0, .monotonic);
 }
-
 
 var g_devices_json: ?[*:0]u8 = null;
 

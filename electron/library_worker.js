@@ -84,6 +84,8 @@ async function _handle(msg) {
       const res = msg.incremental
         ? await lib.syncFolderIncremental(msg.folderPath, {
             sizeCheckPaths: msg.sizeCheckPaths || null,
+            lyricPaths: msg.lyricPaths || null,
+            refreshLyrics: !!msg.refreshLyrics,
             onProgress,
           })
         : await lib.scanFolder(msg.folderPath, { onProgress });

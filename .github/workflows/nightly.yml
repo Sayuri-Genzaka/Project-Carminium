@@ -81,6 +81,16 @@ jobs:
       - name: Install dependencies
         run: npm ci --include=optional --prefer-offline --no-audit --no-fund
 
+      - name: Verify Electron 45
+        shell: bash
+        run: |
+          ver=$(node -p "require('./node_modules/electron/package.json').version")
+          echo "Electron version: $ver"
+          case "$ver" in
+            45.*) ;;
+            *) echo "::error::Expected Electron 45.x, got $ver"; exit 1 ;;
+          esac
+
       - name: Update version locally
         run: node scripts/update-nightly-version.js
 
@@ -537,6 +547,16 @@ jobs:
       - name: Install dependencies
         run: npm ci --include=optional --prefer-offline --no-audit --no-fund
 
+      - name: Verify Electron 45
+        shell: bash
+        run: |
+          ver=$(node -p "require('./node_modules/electron/package.json').version")
+          echo "Electron version: $ver"
+          case "$ver" in
+            45.*) ;;
+            *) echo "::error::Expected Electron 45.x, got $ver"; exit 1 ;;
+          esac
+
       - name: Update version locally
         run: node scripts/update-nightly-version.js
 
@@ -698,6 +718,16 @@ jobs:
 
       - name: Install dependencies
         run: npm ci --include=optional --prefer-offline --no-audit --no-fund
+
+      - name: Verify Electron 45
+        shell: bash
+        run: |
+          ver=$(node -p "require('./node_modules/electron/package.json').version")
+          echo "Electron version: $ver"
+          case "$ver" in
+            45.*) ;;
+            *) echo "::error::Expected Electron 45.x, got $ver"; exit 1 ;;
+          esac
 
       - name: Update version locally
         run: node scripts/update-nightly-version.js

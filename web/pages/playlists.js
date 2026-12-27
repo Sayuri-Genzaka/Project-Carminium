@@ -148,10 +148,7 @@ owner_email: params.owner_email || null,
     _destroyVirtualList();
     const isRemote = playlist.source === 'subsonic';
 
-    let coverUrl = null;
-    if (isRemote && playlist.cover_art_id && playlist.server_id && window.__coverBase) {
-      coverUrl = window.__coverBase + '/subsonic/cover/' + playlist.server_id + '/' + encodeURIComponent(playlist.cover_art_id) + '?size=512';
-    }
+    const artCovers = App.utils.playlistCovers(playlist, 512);
 
     container.innerHTML = `
       <div class="detail-header playlist-detail-header">
@@ -198,19 +195,17 @@ owner_email: params.owner_email || null,
 
     const blurEl = document.getElementById('pl-cover-blur');
     const mainEl = document.getElementById('pl-cover-main');
-    if (coverUrl) {
-      if (blurEl) blurEl.style.backgroundImage = `url(${coverUrl})`;
-      if (mainEl) {
-        mainEl.style.backgroundImage = `url(${coverUrl})`;
-        mainEl.innerHTML = `<img src="${coverUrl}" alt="" style="width:100%;height:100%;object-fit:cover;" loading="lazy" onerror="this.style.display='none'">`;
+    if (blurEl) {
+      if (artCovers.length) {
+        blurEl.style.background = '';
+        blurEl.style.backgroundImage = `url(${artCovers[0]})`;
+      } else {
+        blurEl.style.background = App.utils.hashColor(playlist.name);
       }
-    } else {
-      const hashColor = App.utils.hashColor(playlist.name);
-      if (blurEl) blurEl.style.background = hashColor;
-      if (mainEl) {
-        mainEl.style.background = hashColor;
-        mainEl.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;background:linear-gradient(135deg, rgba(255,255,255,0.15), rgba(0,0,0,0.15));"><span class="material-symbols-rounded" style="font-size:48px;color:rgba(255,255,255,0.8);">queue_music</span></div>';
-      }
+    }
+    if (mainEl) {
+      mainEl.innerHTML = App.utils.playlistArt({ seed: playlist.name, covers: artCovers });
+      App.utils.tintPlaylistArt(mainEl);
     }
 
     const searchInput = document.getElementById('playlist-search');
@@ -353,19 +348,18 @@ owner_email: params.owner_email || null,
     App.utils.call('get_playlist_tracks', playlistId).then(function (res) {
       tracks = JSON.parse(res);
       if (currentPlaylist && currentPlaylist.source !== 'subsonic') {
-        const trackWithCover = tracks.find(t => t.has_cover);
-        if (trackWithCover && window.coverUrl) {
+        const trackWithCover = window.coverUrl ? tracks.find(t => t.has_cover) : null;
+        if (trackWithCover) {
           const trackCoverUrl = window.coverUrl(trackWithCover.id, 512);
           const blurEl = document.getElementById('pl-cover-blur');
           const mainEl = document.getElementById('pl-cover-main');
-          if (blurEl && !blurEl.querySelector('img')) {
+          if (blurEl) {
             blurEl.style.background = '';
             blurEl.style.backgroundImage = `url(${trackCoverUrl})`;
           }
-          if (mainEl && !mainEl.querySelector('img')) {
-            mainEl.style.background = '';
-            mainEl.style.backgroundImage = `url(${trackCoverUrl})`;
-            mainEl.innerHTML = `<img src="${trackCoverUrl}" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:16px;" loading="lazy" onerror="this.style.display='none'">`;
+          if (mainEl) {
+            mainEl.innerHTML = App.utils.playlistArt({ seed: currentPlaylist.name, covers: [trackCoverUrl] });
+            App.utils.tintPlaylistArt(mainEl);
           }
         }
       }
