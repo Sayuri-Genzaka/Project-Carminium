@@ -580,12 +580,6 @@
               }
             }
 
-            if (s.automix_album_gapless !== undefined ||
-                s.automix_tempo_match !== undefined ||
-                s.automix_auto_transition !== undefined) {
-              _applyAutomixBehaviorSettings(s);
-              _maybeComputePlan();
-            }
           } catch (e) {  }
         });
 
@@ -2123,7 +2117,6 @@
       ea.invoke('get_settings').then(function (res) {
         var settings = JSON.parse(res);
         if (_audioEngine) _audioEngine._settingsCache = settings;
-        _applyAutomixBehaviorSettings(settings);
       }).catch(function () {});
     }
 
@@ -2195,25 +2188,6 @@
   // 必须先知道这两首在专辑里的位置。
   var _currentTrackMeta = null;
   var _nextTrackMeta = null;
-  // AutoMix 行为自定义（设置页开关）：关闭后对应规划能力停用。
-  var _automixBehavior = {
-    albumGapless: true,
-    tempoMatch: true,
-    autoTransition: true,
-  };
-
-  function _applyAutomixBehaviorSettings(s) {
-    if (!s) return;
-    if (s.automix_album_gapless !== undefined) {
-      _automixBehavior.albumGapless = !!s.automix_album_gapless;
-    }
-    if (s.automix_tempo_match !== undefined) {
-      _automixBehavior.tempoMatch = !!s.automix_tempo_match;
-    }
-    if (s.automix_auto_transition !== undefined) {
-      _automixBehavior.autoTransition = !!s.automix_auto_transition;
-    }
-  }
 
   function _initAutoMixAnalysis() {
     _planner = window.AutoMixPlanner || null;
@@ -2366,7 +2340,7 @@
     // 专辑连续曲只依赖元数据。不等分析（新专辑可能要好几百毫秒）就先把
     // seamless 计划交给引擎，否则自然结束时引擎手里还没有计划，会滑进
     // 交叉淡化分支——正好毁掉原过渡。
-    if (_automixBehavior.albumGapless && _isAlbumSequence(_currentTrackMeta, _nextTrackMeta)) _maybeComputePlan();
+    if (_isAlbumSequence(_currentTrackMeta, _nextTrackMeta)) _maybeComputePlan();
     var token = ++_nextProfileToken;
     _profileClient.ensure(track, { priority: 1 }).then(function (profile) {
       if (token !== _nextProfileToken) return;
@@ -2399,9 +2373,6 @@
       // 同专辑按原顺序播放（专辑同名 + 碟/轨连号）＝作者设计好的连续曲，
       // 直接让位给自然结束的无缝切换，不做任何重叠。不看边界留白。
       albumSequence: _isAlbumSequence(_currentTrackMeta, _nextTrackMeta),
-      albumGapless: _automixBehavior.albumGapless,
-      tempoMatch: _automixBehavior.tempoMatch,
-      autoTransition: _automixBehavior.autoTransition,
     });
     _lastPlan = plan;
     _audioEngine.setTransitionPlan(plan);

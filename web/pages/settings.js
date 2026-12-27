@@ -426,7 +426,6 @@
               sub: _t('settings.automix.sub'),
               onChange: function (checked) {
                 App.utils.call('set_automix', checked);
-                _applyAutomixDependents(checked);
               },
             },
             {
@@ -440,32 +439,8 @@
                   App.utils.call('set_automix', true);
                   var automixEl = document.querySelector('input[type="checkbox"][data-bind="automix"]');
                   if (automixEl) automixEl.checked = true;
-                  _applyAutomixDependents(true);
                 }
               },
-            },
-          ],
-        },
-        {
-          titleKey: 'settings.group.automixBehavior',
-          rows: [
-            {
-              type: 'toggle',
-              bind: 'automix_album_gapless',
-              label: _t('settings.automixGapless.label'),
-              sub: _t('settings.automixGapless.sub'),
-            },
-            {
-              type: 'toggle',
-              bind: 'automix_tempo_match',
-              label: _t('settings.automixTempoMatch.label'),
-              sub: _t('settings.automixTempoMatch.sub'),
-            },
-            {
-              type: 'toggle',
-              bind: 'automix_auto_transition',
-              label: _t('settings.automixAutoTransition.label'),
-              sub: _t('settings.automixAutoTransition.sub'),
             },
           ],
         },
@@ -1512,9 +1487,6 @@
     resume_playback: 'play_circle',
     automix: 'auto_awesome',
     radical_transitions: 'bolt',
-    automix_album_gapless: 'album',
-    automix_tempo_match: 'speed',
-    automix_auto_transition: 'swipe_left',
 
     lyrics_font: 'lyrics',
     lyrics_jp_font: 'translate',
@@ -1978,10 +1950,6 @@
       _applyCustomFontDependents(settings.custom_font_enabled !== false);
     }
 
-    if (typeof settings.automix !== 'undefined') {
-      _applyAutomixDependents(!!settings.automix);
-    }
-
     if (typeof settings.taskbar_lyrics !== 'undefined') {
       _applyTaskbarLyricsDependents();
     }
@@ -2295,19 +2263,6 @@
         rows[i].setAttribute('aria-hidden', on ? 'false' : 'true');
       }
     }
-  }
-
-  function _applyAutomixDependents(enabled) {
-    var master = document.querySelector('input[type="checkbox"][data-bind="automix"]');
-    var on = typeof enabled === 'boolean' ? enabled : (master ? master.checked : false);
-    var binds = ['automix_album_gapless', 'automix_tempo_match', 'automix_auto_transition'];
-    binds.forEach(function (b) {
-      var row = document.querySelector('.settings-row[data-bind="' + b + '"]');
-      if (!row) return;
-      row.classList.toggle('settings-row-disabled', !on);
-      var input = row.querySelector('input[type="checkbox"]');
-      if (input) input.disabled = !on;
-    });
   }
 
   function _applySpatialParam(key, value) {

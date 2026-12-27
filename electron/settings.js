@@ -30,10 +30,6 @@ const DEFAULTS = {
   // 缓冲有界且不丢音频。人声分离、扩展特效、变速/变调这些依赖整段缓冲的
   // 功能会自动回退到整曲解码。
   stream_local_decode: true,
-  // AutoMix 行为自定义：分别控制专辑连续曲无缝、变速对齐、自动查找过渡点。
-  automix_album_gapless: true,
-  automix_tempo_match: true,
-  automix_auto_transition: true,
   lyrics_progressive_blur: false,
   lyrics_center: false,
   lyrics_font_size: 16,
