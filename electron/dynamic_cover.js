@@ -210,10 +210,20 @@ class DynamicCoverService {
   }
 
   _markNegative(track, file) {
-    this._negative.set(file, Date.now() + NEGATIVE_TTL_MS);
+    const now = Date.now();
+    this._negative.set(file, now + NEGATIVE_TTL_MS);
+    // 负缓存有上限：清理过期/最旧条目，避免长会话/大量曲目下 Map 无限增长
+    if (this._negative.size > 512) {
+      for (const [k, until] of this._negative) {
+        if (until <= now) this._negative.delete(k);
+      }
+      while (this._negative.size > 512) {
+        this._negative.delete(this._negative.keys().next().value);
+      }
+    }
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, String(Date.now()));
+      fs.writeFileSync(file, String(now));
     } catch (_) { }
   }
 
@@ -742,7 +752,16 @@ class DynamicCoverService {
         if (unresolvedError) {
           // 网易云匿名登录态暂时拿不到（注册被限频）：短期内存里跳过，等下来再试，
           // 不能写 24h 负缓存，否则恢复后一整天都不会再查。
-          this._softNegative.set(outPath, Date.now() + SOFT_NEGATIVE_MS);
+          const nowSoft = Date.now();
+          this._softNegative.set(outPath, nowSoft + SOFT_NEGATIVE_MS);
+          if (this._softNegative.size > 256) {
+            for (const [k, until] of this._softNegative) {
+              if (until <= nowSoft) this._softNegative.delete(k);
+            }
+            while (this._softNegative.size > 256) {
+              this._softNegative.delete(this._softNegative.keys().next().value);
+            }
+          }
         } else {
           this._markNegative(track, negPath);
         }

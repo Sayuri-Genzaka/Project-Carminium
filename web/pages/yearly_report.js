@@ -796,7 +796,16 @@
    */
   function _bgmComputePlans(slides) {
     const planner = window.AutoMixPlanner;
-    if (!planner || !planner.plan || !slides || !_bgm) return;
+    if (!planner) {
+      // AutoMix 关闭时 planner 脚本按需加载；故事回放需要它来算过渡点
+      if (window.App && typeof window.App.loadAutoMixScripts === 'function' && _bgm && !_bgm.plannerWait) {
+        _bgm.plannerWait = window.App.loadAutoMixScripts().then(function () {
+          if (_bgm) { _bgm.plannerWait = null; _bgmComputePlans(slides); }
+        }).catch(function () { if (_bgm) _bgm.plannerWait = null; });
+      }
+      return;
+    }
+    if (!planner.plan || !slides || !_bgm) return;
     const items = [];
     const meta = [];
     const options = {

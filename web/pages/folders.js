@@ -154,6 +154,17 @@
     };
   }
 
+  // 离开页面时收掉同步浮层与模块数据引用
+  page.releaseMemory = function () {
+    if (_syncOverlay && typeof _syncOverlay.close === 'function') {
+      try { _syncOverlay.close(); } catch (e) {  }
+    }
+    _pendingSync = {};
+    allFolders = [];
+    filterStr = '';
+    searchText = '';
+  };
+
 page.render = function (container) {
 container.innerHTML = `
       <div class="page-top">

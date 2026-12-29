@@ -24,6 +24,14 @@ class AnalysisSource {
     this._chain = Promise.resolve();
     this._inflight = 0;
     this.lastPath = '';
+    this._cancelActive = null;
+  }
+
+  /** 取消当前正在解码的分析任务（杀掉它的 ffmpeg 子进程并立即结束等待） */
+  cancel() {
+    if (typeof this._cancelActive === 'function') {
+      try { this._cancelActive(); } catch (_) {}
+    }
   }
 
   get busy() { return this._inflight > 0; }
@@ -75,8 +83,16 @@ class AnalysisSource {
         settled = true;
         clearTimeout(timer);
         this._inflight--;
+        this._cancelActive = null;
         if (err) reject(err);
         else resolve({ fedSamples: fed, aborted: aborted });
+      };
+
+      this._cancelActive = () => {
+        if (settled) return;
+        aborted = true;
+        try { proc.kill('SIGKILL'); } catch {  }
+        finish(new Error('analysis cancelled'));
       };
 
       const timer = setTimeout(() => {

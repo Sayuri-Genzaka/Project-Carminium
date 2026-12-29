@@ -14,6 +14,7 @@ class SpatialProcessor extends AudioWorkletProcessor {
       layout: opt.layout || '',
       params: opt.params || {},
     });
+    this._destroyed = false;
     this._planar = [];
     for (let c = 0; c < this._engine.channels; c++) this._planar.push(new Float32Array(128));
     this._outL = new Float32Array(128);
@@ -23,10 +24,19 @@ class SpatialProcessor extends AudioWorkletProcessor {
       const msg = e.data || {};
       if (msg.type === 'params') this._engine.setParams(msg.params);
       else if (msg.type === 'reset') this._engine.reset();
+      else if (msg.type === 'destroy') {
+        this._destroyed = true;
+        this._engine = null;
+        this._planar = null;
+        this._outL = null;
+        this._outR = null;
+        try { this.port.onmessage = null; } catch (err) {  }
+      }
     };
   }
 
   process(inputs, outputs) {
+    if (this._destroyed) return false;
     const input = inputs[0];
     const output = outputs[0];
     if (!output || output.length < 2) return true;

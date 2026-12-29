@@ -289,6 +289,8 @@
       this._cache = new window.AudioBufferCache();
 
       this._pendingLoads = new Map();
+      // 可复用的流式 worklet 节点池（按 role + 声道格式）：切歌时 clear 复用而不是每首重建一个
+      this._streamingPool = new Map();
 
       this.onOutput = null;
       this.onEnded = null;
@@ -518,6 +520,7 @@
       const oldOutput = this._outputNode;
 
       this.stop();
+      this._destroyStreamingPool();
       if (oldOutput && oldOutput.port) oldOutput.port.onmessage = null;
       this._detachGraph();
 
@@ -628,7 +631,8 @@
       }
       if (this._currentStreamingNode) return;
 
-      this._currentStreamingNode = this._createStreamingWorkletNode('current');
+      this._currentStreamingNode = this._takePooledStreamingNode('current', this._formatTag('main')) ||
+        this._createStreamingWorkletNode('current');
       this._currentStreamingGain = this._ctx.createGain();
       this._currentStreamingGain.gain.value = this._effectiveVolume();
       this._currentStreamingNode.connect(this._currentStreamingGain);
@@ -644,7 +648,8 @@
       if (this._nextStreamingNode) return;
       opts = opts || {};
 
-      this._nextStreamingNode = this._createStreamingWorkletNode('next');
+      this._nextStreamingNode = this._takePooledStreamingNode('next', this._formatTag('next')) ||
+        this._createStreamingWorkletNode('next');
       this._nextStreamingStartedAt = performance.now();
       this._nextStreamingGain = this._ctx.createGain();
       this._nextStreamingGain.gain.value = 0;
@@ -700,8 +705,13 @@
         Math.floor((2 * 1024 * 1024) / (ringCh * 4))
       ));
       node.__ringBytes = ringFrames * ringCh * 4;
+      this._attachStreamingHandlers(node, role);
+      return node;
+    }
 
+    _attachStreamingHandlers(node, role) {
       var self = this;
+      node.__role = role;
       node.port.onmessage = function (e) {
         var data = e.data;
         if (data.type === 'dropped') {
@@ -718,14 +728,11 @@
               self.onStreamEnded();
             }
           }
-if (data.type === 'position') {
-          self._streamingConsumedFrames = (data.sourceFrames != null) ? data.sourceFrames : data.consumedFrames;
-          self._streamingConsumedCtxTime = (typeof data.ctxTime === 'number') ? data.ctxTime : null;
-          if (self._vocalStream) self._vocalWakeStream();
-        }
-        if (data.type === 'cleared') {
-          if (self._vocalStream) self._vocalStreamSetFlow('main', false);
-        }
+          if (data.type === 'position') {
+            self._streamingConsumedFrames = (data.sourceFrames != null) ? data.sourceFrames : data.consumedFrames;
+            self._streamingConsumedCtxTime = (typeof data.ctxTime === 'number') ? data.ctxTime : null;
+            if (self._vocalStream) self._vocalWakeStream();
+          }
           if (data.type === 'cleared') {
             if (self._vocalStream) self._vocalStreamSetFlow('main', false);
           }
@@ -758,17 +765,68 @@ if (data.type === 'position') {
           }
         }
       };
+      try {
+        node.port.postMessage({ type: 'tempo_pitch', tempo: this._userRate, pitch: this._userPitch });
+        node.port.postMessage({ type: 'params', params: this._spatialParams });
+      } catch (_) {}
+    }
 
+    // 切歌时把旧节点从音轨上摘下来放回池子（clear 复用环形缓冲），
+    // 下一首同格式直接取回；避免每切一首歌都新建 0.5MB+ 的 worklet 节点/端口/缓冲，
+    // 也避免这些原生对象要等一次 JS GC 才会释放导致内存基准线一路上行。
+    _recycleStreamingNode(node, gain, role) {
+      if (gain) {
+        try { gain.disconnect(); } catch (_) {}
+      }
+      if (!node) return;
+      try { node.port.postMessage({ type: 'clear' }); } catch (_) {}
+      try { node.port.onmessage = null; } catch (_) {}
+      try { node.disconnect(); } catch (_) {}
+      var tag = node.__format || '';
+      var key = role + '|' + tag;
+      if (!this._streamingPool) this._streamingPool = new Map();
+      if (this._streamingPool.has(key)) {
+        this._destroyStreamingNode(node);
+        return;
+      }
+      while (this._streamingPool.size >= 4) {
+        var firstKey = this._streamingPool.keys().next().value;
+        var old = this._streamingPool.get(firstKey);
+        this._streamingPool.delete(firstKey);
+        this._destroyStreamingNode(old);
+      }
+      this._streamingPool.set(key, node);
+    }
+
+    _takePooledStreamingNode(role, tag) {
+      if (!this._streamingPool || !this._streamingPool.size) return null;
+      var key = role + '|' + tag;
+      var node = this._streamingPool.get(key);
+      if (!node) return null;
+      this._streamingPool.delete(key);
+      try { node.port.postMessage({ type: 'clear' }); } catch (_) {}
+      this._attachStreamingHandlers(node, role);
       return node;
     }
 
+    _destroyStreamingNode(node) {
+      if (!node) return;
+      try { node.port.postMessage({ type: 'clear' }); } catch (_) {}
+      try { node.port.onmessage = null; } catch (_) {}
+      try { node.port.postMessage({ type: 'destroy' }); } catch (_) {}
+      try { node.port.close(); } catch (_) {}
+      try { node.disconnect(); } catch (_) {}
+    }
+
+    _destroyStreamingPool() {
+      if (!this._streamingPool || !this._streamingPool.size) return;
+      var self = this;
+      this._streamingPool.forEach(function (node) { self._destroyStreamingNode(node); });
+      this._streamingPool.clear();
+    }
+
     _disposeStreamingNode(node, gain) {
-      if (node) {
-        try { node.port.postMessage({ type: 'clear' }); } catch (_) {}
-        try { node.port.onmessage = null; } catch (_) {}
-        try { node.port.close(); } catch (_) {}
-        try { node.disconnect(); } catch (_) {}
-      }
+      if (node) this._destroyStreamingNode(node);
       if (gain) {
         try { gain.disconnect(); } catch (_) {}
       }
@@ -1100,8 +1158,16 @@ if (data.type === 'position') {
 
       this._stopVocalAll();
 
-      this._disposeStreamingNode(this._currentStreamingNode, this._currentStreamingGain);
-      this._disposeStreamingNode(this._nextStreamingNode, this._nextStreamingGain);
+      if (this._currentStreamingNode) {
+        this._recycleStreamingNode(this._currentStreamingNode, this._currentStreamingGain, 'current');
+      } else if (this._currentStreamingGain) {
+        try { this._currentStreamingGain.disconnect(); } catch (_) {}
+      }
+      if (this._nextStreamingNode) {
+        this._recycleStreamingNode(this._nextStreamingNode, this._nextStreamingGain, 'next');
+      } else if (this._nextStreamingGain) {
+        try { this._nextStreamingGain.disconnect(); } catch (_) {}
+      }
 
       this._pendingStreamingPcm = [];
       this._pendingNextStreamingPcm = [];
@@ -3616,6 +3682,7 @@ if (data.type === 'position') {
       if (s.vocalsNode) {
         try { s.vocalsNode.port.postMessage({ type: 'clear' }); } catch (_) { }
         try { s.vocalsNode.port.onmessage = null; } catch (_) { }
+        try { s.vocalsNode.port.postMessage({ type: 'destroy' }); } catch (_) { }
         try { s.vocalsNode.port.close(); } catch (_) { }
         try { s.vocalsNode.disconnect(); } catch (_) { }
       }
@@ -5347,7 +5414,8 @@ if (data.type === 'position') {
         node.__spatial = null;
         var idx = this._spatialLive.indexOf(sp);
         if (idx >= 0) this._spatialLive.splice(idx, 1);
-        try { sp.port.postMessage({ type: 'reset' }); } catch (_) {}
+        try { sp.port.postMessage({ type: 'destroy' }); } catch (_) {}
+        try { sp.port.close(); } catch (_) {}
         try { sp.disconnect(); } catch (_) {}
       }
       try { node.disconnect(); } catch (_) {}

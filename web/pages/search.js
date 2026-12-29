@@ -140,6 +140,15 @@
     try { input.setSelectionRange(input.value.length, input.value.length); } catch (err) {  }
   };
 
+  page.releaseMemory = function () {
+    if (_debounceTimer) {
+      clearTimeout(_debounceTimer);
+      _debounceTimer = null;
+    }
+    _searchGen++;
+    _lastParams = null;
+  };
+
   page.updatePlayState = function () {
     const body = document.getElementById('search-body');
     if (!body) return;

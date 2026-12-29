@@ -26,6 +26,23 @@ const LOSSY_EXTS = new Set([
   'mp3', 'mp2', 'aac', 'm4a', 'mp4', 'm4b', 'ogg', 'oga', 'opus', 'wma', 'weba', 'webm', 'mpc', 'ac3', 'eac3', 'ec3',
 ]);
 
+// 原生容器探测（Zig）：覆盖 FLAC/WAV/MP3/OGG/MP4；未命中时回退 ffprobe
+let _nativeProbeFn = null;
+let _nativeProbeLoaded = false;
+function _nativeProbe(filePath) {
+  if (!_nativeProbeLoaded) {
+    _nativeProbeLoaded = true;
+    try {
+      const wasapi = require('./wasapi');
+      if (wasapi && typeof wasapi.probeAudioNative === 'function') {
+        _nativeProbeFn = wasapi.probeAudioNative;
+      }
+    } catch (e) { _nativeProbeFn = null; }
+  }
+  if (!_nativeProbeFn) return null;
+  try { return _nativeProbeFn(filePath); } catch (e) { return null; }
+}
+
 let _ffprobePathCache;
 
 function _ffprobePath() {
@@ -174,6 +191,10 @@ class AudioQualityProbe {
     if (pending) return pending;
 
     const promise = new Promise((resolve) => {
+      while (this._queue.length >= 16) {
+        const dropped = this._queue.shift();
+        try { dropped.resolve(null); } catch (_) {}
+      }
       this._queue.push({ key, filePath, ctx: ctx || {}, resolve });
       this._pump();
     });
@@ -242,7 +263,6 @@ class AudioQualityProbe {
 
   _probe(filePath) {
     return new Promise((resolve) => {
-      const bin = _ffprobePath();
       let stat = null;
       try {
         stat = fs.statSync(filePath);
@@ -250,6 +270,29 @@ class AudioQualityProbe {
         return resolve(null);
       }
       if (!stat.isFile() || stat.size === 0) return resolve(null);
+
+      const native = _nativeProbe(filePath);
+      if (native && native.codec) {
+        const info = {
+          codec: native.codec || '',
+          profile: native.profile || '',
+          longName: native.longName || '',
+          tagString: native.tagString || '',
+          formatName: native.formatName || '',
+          formatLongName: native.formatLongName || '',
+          sampleRate: parseInt(native.sampleRate, 10) || 0,
+          channels: parseInt(native.channels, 10) || 0,
+          bits: parseInt(native.bits, 10) || 0,
+          bitrate: parseInt(native.bitrate, 10) || 0,
+          tags: Array.isArray(native.tags) ? native.tags : [],
+        };
+        const q = classify(info);
+        if (q) {
+          return resolve({ q, codec: info.codec, sr: info.sampleRate, bits: info.bits, br: info.bitrate, at: Date.now() });
+        }
+      }
+
+      const bin = _ffprobePath();
       if (!bin) return resolve(null);
 
       const args = [

@@ -814,7 +814,7 @@
     const numCell = document.createElement('div');
     numCell.className = 'track-num';
     if (showMiniCover) {
-      numCell.appendChild(utils.miniCover(track, coverSize || 128));
+      numCell.appendChild(utils.miniCover(track, coverSize || 96));
     } else {
       numCell.innerHTML = `
         <span class="track-num-text">${index}</span>
@@ -2596,7 +2596,7 @@
 
   utils.playlistCovers = function (pl, size) {
     if (!pl) return [];
-    var sz = size || 512;
+    var sz = size || 256;
     if (pl.source === 'subsonic' && pl.cover_art_id && pl.server_id && window.__coverBase) {
       return [window.__coverBase + '/subsonic/cover/' + pl.server_id + '/' +
         encodeURIComponent(pl.cover_art_id) + '?size=' + sz];

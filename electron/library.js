@@ -1652,14 +1652,30 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     return { clause: ` AND id NOT IN ${placeholders}`, params: Array.from(dupIds) };
   }
 
+  /**
+   * Track / TrackDetail 分层：列表、搜索、队列只拿不含 lyrics 的轻量列。
+   * 歌词体积大（逐字时间轴、翻译、音译），属于 TrackDetail，只能通过
+   * getLyricsByIds / getTrack 针对当前曲按需读取，不随列表或队列常驻。
+   */
+  _lightCols(table, alias = '') {
+    if (!this._lightColsCache) this._lightColsCache = new Map();
+    const key = table + '|' + alias;
+    let cols = this._lightColsCache.get(key);
+    if (!cols) {
+      const names = this._db.prepare(`PRAGMA table_info(${table})`).all()
+        .map((r) => r.name)
+        .filter((n) => n !== 'lyrics');
+      cols = names.map((n) => (alias ? `${alias}.${n}` : n)).join(', ');
+      this._lightColsCache.set(key, cols);
+    }
+    return cols;
+  }
+
   getAllTracks(opts) {
     const withLyrics = !!(opts && opts.withLyrics);
     const sql = withLyrics
       ? 'SELECT * FROM tracks ORDER BY added_at'
-      : `SELECT id, path, title, artist, album, album_artist, track_number,
-                disc_number, year, duration_ms, file_size, has_cover,
-                alias_title, added_at, source
-         FROM tracks ORDER BY added_at`;
+      : `SELECT ${this._lightCols('tracks')} FROM tracks ORDER BY added_at`;
     const rows = this._db.prepare(sql).all();
     const tracks = this._dedupeTracks(rows);
     const linkMap = this._artistLinkMap();
@@ -2372,7 +2388,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     const { clause, params } = this._dedupExcludeClause();
     const linkMap = this._artistLinkMap();
     const rows = this._db.prepare(
-      `SELECT * FROM tracks WHERE album=?${clause}
+      `SELECT ${this._lightCols('tracks')} FROM tracks WHERE album=?${clause}
        ORDER BY disc_number, track_number`
     ).all(album, ...params);
     const targetText = albumArtist ? this._canonicalArtistText(albumArtist, linkMap) : null;
@@ -2387,7 +2403,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   getArtistTracks(artist) {
     const { clause, params } = this._dedupExcludeClause();
     const rows = this._db.prepare(
-      `SELECT * FROM tracks WHERE 1=1${clause} ORDER BY LOWER(COALESCE(album,'')), disc_number, track_number`
+      `SELECT ${this._lightCols('tracks')} FROM tracks WHERE 1=1${clause} ORDER BY LOWER(COALESCE(album,'')), disc_number, track_number`
     ).all(...params);
     const linkMap = this._artistLinkMap();
     const link = linkMap.get(this._artistKey(artist));
@@ -2408,7 +2424,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     const q = `%${query}%`;
     const { clause, params } = this._dedupExcludeClause();
     const rows = this._db.prepare(
-      `SELECT * FROM tracks WHERE (title LIKE ? OR artist LIKE ? OR album LIKE ? OR alias_title LIKE ?)${clause}
+      `SELECT ${this._lightCols('tracks')} FROM tracks WHERE (title LIKE ? OR artist LIKE ? OR album LIKE ? OR alias_title LIKE ?)${clause}
        ORDER BY LOWER(COALESCE(artist,'')), LOWER(COALESCE(album,'')), track_number`
     ).all(q, q, q, q, ...params);
     const linkMap = this._artistLinkMap();
@@ -2424,12 +2440,12 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     let rows = [];
     try {
       rows = this._db.prepare(
-        `SELECT * FROM tracks WHERE lyrics IS NOT NULL AND lyrics <> ''
+        `SELECT ${this._lightCols('tracks')}, lyrics FROM tracks WHERE lyrics IS NOT NULL AND lyrics <> ''
          AND lyrics LIKE ? ESCAPE '\\'${clause}`
       ).all(`%${escaped}%`, ...params);
     } catch {
       rows = this._db.prepare(
-        `SELECT * FROM tracks WHERE lyrics IS NOT NULL AND lyrics <> ''${clause}`
+        `SELECT ${this._lightCols('tracks')}, lyrics FROM tracks WHERE lyrics IS NOT NULL AND lyrics <> ''${clause}`
       ).all(...params).filter((row) => String(row.lyrics || '').toLowerCase().includes(needle));
     }
     const linkMap = this._artistLinkMap();
@@ -2538,6 +2554,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
         || null;
     } catch { row = null; }
     if (row) {
+      delete row.lyrics;
       this._decorateTrack(row);
       row.external = false;
       return row;
@@ -2614,7 +2631,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
   getLikedTracks() {
     const rows = this._db.prepare(
-      `SELECT t.*, l.liked_at FROM tracks t
+      `SELECT ${this._lightCols('tracks', 't')}, l.liked_at FROM tracks t
        INNER JOIN liked_tracks l ON t.id = l.track_id
        ORDER BY l.liked_at DESC`
     ).all();
@@ -2833,7 +2850,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   getPlayHistory(limit = 200) {
     const lim = parseInt(limit, 10) || 200;
     const rows = this._db.prepare(
-      `SELECT t.*, h.played_at FROM tracks t
+      `SELECT ${this._lightCols('tracks', 't')}, h.played_at FROM tracks t
        INNER JOIN (
          SELECT track_id, MAX(played_at) AS played_at
          FROM play_history GROUP BY track_id
@@ -2849,7 +2866,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     let extRows = [];
     try {
       extRows = this._db.prepare(
-        `SELECT e.*, h.played_at FROM external_tracks e
+        `SELECT ${this._lightCols('external_tracks', 'e')}, h.played_at FROM external_tracks e
          INNER JOIN (
            SELECT track_id, MAX(played_at) AS played_at
            FROM external_plays GROUP BY track_id
@@ -3040,7 +3057,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     ).all(...args);
 
     const trackRows = this._dedupeTracks(db.prepare(
-      `SELECT t.*, COUNT(*) AS play_count
+      `SELECT ${this._lightCols('tracks', 't')}, COUNT(*) AS play_count
        FROM play_history h JOIN tracks t ON t.id = h.track_id
        WHERE ${range}
        GROUP BY t.id
@@ -3089,7 +3106,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     // 只取榜单前 5 的艺人/专辑与 12 个月，避免把整年的曲目都带进渲染进程。
     const artistBgmRows = this._dedupeTracks(db.prepare(
       `SELECT * FROM (
-         SELECT t.*, COUNT(*) AS play_count,
+         SELECT ${this._lightCols('tracks', 't')}, COUNT(*) AS play_count,
                 ROW_NUMBER() OVER (
                   PARTITION BY t.artist
                   ORDER BY COUNT(*) DESC, MAX(h.played_at) DESC
@@ -3101,7 +3118,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     ).all(...args));
     const albumBgmRows = this._dedupeTracks(db.prepare(
       `SELECT * FROM (
-         SELECT t.*, COUNT(*) AS play_count,
+         SELECT ${this._lightCols('tracks', 't')}, COUNT(*) AS play_count,
                 ROW_NUMBER() OVER (
                   PARTITION BY t.album, COALESCE(NULLIF(t.album_artist, ''), t.artist, '')
                   ORDER BY COUNT(*) DESC, MAX(h.played_at) DESC
@@ -3118,7 +3135,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
                   ORDER BY x.play_count DESC, x.last_played DESC
                 ) AS rn
          FROM (
-           SELECT t.*,
+           SELECT ${this._lightCols('tracks', 't')},
                   CAST(strftime('%m', h.played_at, 'unixepoch', 'localtime') AS INTEGER) AS month,
                   COUNT(*) AS play_count,
                   MAX(h.played_at) AS last_played
@@ -3500,7 +3517,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     ).all().map(r => r.name);
 
     const allTracks = db.prepare(
-      `SELECT * FROM tracks WHERE 1=1${clause} ORDER BY added_at DESC LIMIT 500`
+      `SELECT ${this._lightCols('tracks')} FROM tracks WHERE 1=1${clause} ORDER BY added_at DESC LIMIT 500`
     ).all(...params);
 
     const result = [];
@@ -3590,7 +3607,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
     for (const g of topGenres) {
       const tracks = db.prepare(
-        `SELECT * FROM tracks WHERE genre = ?${clause}
+        `SELECT ${this._lightCols('tracks')} FROM tracks WHERE genre = ?${clause}
           ORDER BY added_at DESC LIMIT 60`
       ).all(g.name, ...params);
 
@@ -3816,12 +3833,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
     const linkMap = this._artistLinkMap();
     for (const p of out) this._decorateTrack(p.row, linkMap);
-    // 补上内嵌歌词：追加到队列的曲目不会再走一遍歌词注水
-    const lyricsMap = this.getLyricsByIds(out.map((p) => p.row.id));
-    for (const p of out) {
-      const text = lyricsMap.get(p.row.id);
-      if (text) p.row.lyrics = text;
-    }
+    // 队列曲目保持轻量：歌词由播放器只对当前曲按需读取（不为一整队歌曲预载歌词）
     return out.map((p) => p.row);
   }
 
@@ -3962,7 +3974,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
   getPlaylistTracks(playlistId) {
     const rows = this._db.prepare(
-      `SELECT t.*, pt.position, pt.added_at AS playlist_added_at
+      `SELECT ${this._lightCols('tracks', 't')}, pt.position, pt.added_at AS playlist_added_at
        FROM tracks t INNER JOIN playlist_tracks pt ON t.id = pt.track_id
        WHERE pt.playlist_id=? ORDER BY pt.position`
     ).all(playlistId);
@@ -4600,7 +4612,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   }
 
   getTracksByFolder(folderId) {
-    return this._db.prepare('SELECT * FROM tracks WHERE folder_id=?').all(folderId);
+    return this._db.prepare(`SELECT ${this._lightCols('tracks')} FROM tracks WHERE folder_id=?`).all(folderId);
   }
 
   getSMBServerForTrack(trackId) {

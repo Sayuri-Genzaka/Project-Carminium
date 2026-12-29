@@ -17,6 +17,10 @@ const { Worker } = require('worker_threads');
 
 const WORKER_PATH = path.join(__dirname, 'analysis_worker.js');
 const IDLE_WORKER_TIMEOUT_MS = 30_000;
+// 分析线程是有独立 V8 堆的 worker_threads；跑太多首歌后堆内残留会抬高主进程 RSS，
+// 因此每完成若干首（或队列清空时）就重启工作线程，保证内存曲线周期性回落。
+const WORKER_MAX_JOBS = 6;
+const ANALYSIS_QUEUE_MAX = 12;
 
 class AnalysisService {
   constructor(opts) {
@@ -32,6 +36,7 @@ class AnalysisService {
     this._queue = [];
     this._active = false;
     this._idleTimer = null;
+    this._workerJobs = 0;
     this._stats = { analyzed: 0, failures: 0, cacheHits: 0, totalCostMs: 0 };
   }
 
@@ -58,9 +63,9 @@ class AnalysisService {
       // 让所有在途任务失败，下次重建线程
       this._pending.forEach((job) => job.reject(e));
       this._pending.clear();
-      this._worker = null;
+      if (this._worker === w) { this._worker = null; this._workerJobs = 0; }
     });
-    w.on('exit', () => { this._worker = null; });
+    w.on('exit', () => { if (this._worker === w) { this._worker = null; this._workerJobs = 0; } });
     // 空闲时不拖住进程退出；有任务时 ref（见 _pump/done）
     if (w.unref) w.unref();
     this._worker = w;
@@ -112,9 +117,22 @@ class AnalysisService {
 
   _enqueue(trackId, filePath, meta) {
     return new Promise((resolve) => {
+      // 快速切歌时陈旧的分析请求不应无限堆积；只保留最近一批
+      while (this._queue.length >= ANALYSIS_QUEUE_MAX) {
+        const dropped = this._queue.shift();
+        try { dropped.resolve(null); } catch (_) {}
+      }
       this._queue.push({ trackId, filePath, meta: meta || {}, resolve });
       this._pump();
     });
+  }
+
+  _retireWorker(w) {
+    const worker = w || this._worker;
+    if (!worker) return;
+    if (this._worker === worker) this._worker = null;
+    this._workerJobs = 0;
+    try { worker.terminate(); } catch (_) {}
   }
 
   _pump() {
@@ -127,8 +145,10 @@ class AnalysisService {
 
     const done = (profile, err) => {
       if (err) {
-        self._stats.failures++;
-        self._log('analysis failed for ' + job.trackId + ': ' + err.message);
+        if (err.message !== 'analysis cancelled') {
+          self._stats.failures++;
+          self._log('analysis failed for ' + job.trackId + ': ' + err.message);
+        }
         job.resolve(null);
       } else {
         const cost = profile.costMs || (Date.now() - t0);
@@ -142,6 +162,12 @@ class AnalysisService {
         job.resolve(profile);
       }
       self._active = false;
+      self._workerJobs++;
+      // 队列清空：立刻回收 worker 的隔离堆与原生内存（下一首再按需新建）；
+      // 队列非空但已连续处理多首：也重启线程，避免 worker 堆只增不降。
+      if (self._worker && (!self._queue.length || self._workerJobs >= WORKER_MAX_JOBS)) {
+        self._retireWorker();
+      }
       if (!self._active && !self._queue.length && self._worker && self._worker.unref) {
         try { self._worker.unref(); } catch (_) {}
       }
@@ -177,6 +203,21 @@ class AnalysisService {
     }
   }
 
+  /**
+   * AutoMix 被关闭/请求方不再需要分析：丢弃排队任务并取消当前在分析的任务，
+   * 立即停掉它的 ffmpeg 子进程；当前任务返回后会按空队列回收 worker。
+   */
+  cancelAll() {
+    const queued = this._queue.splice(0);
+    for (const job of queued) {
+      try { job.resolve(null); } catch (_) {}
+    }
+    if (this._worker) {
+      try { this._worker.postMessage({ type: 'cancel' }); } catch (_) {}
+    }
+    if (!this._active) this._retireWorker();
+  }
+
   stats() {
     return Object.assign({}, this._stats, {
       queued: this._queue.length,
@@ -191,10 +232,7 @@ class AnalysisService {
       clearTimeout(this._idleTimer);
       this._idleTimer = null;
     }
-    if (this._worker) {
-      try { this._worker.terminate(); } catch {  }
-      this._worker = null;
-    }
+    this._retireWorker();
   }
 }
 

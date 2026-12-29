@@ -20,6 +20,10 @@
 
   page.releaseMemory = function () {
     _destroyVirtualList();
+    tracks = [];
+    currentPlaylist = null;
+    filterStr = '';
+    searchText = '';
     if (window.CoverCache && window.CoverCache.releaseElement) {
       // 页面离开时把仍在 DOM 外持有的封面引用放掉
       window.CoverCache.clearViewport && window.CoverCache.clearViewport();
@@ -148,7 +152,7 @@ owner_email: params.owner_email || null,
     _destroyVirtualList();
     const isRemote = playlist.source === 'subsonic';
 
-    const artCovers = App.utils.playlistCovers(playlist, 512);
+    const artCovers = App.utils.playlistCovers(playlist, 384);
 
     container.innerHTML = `
       <div class="detail-header playlist-detail-header">
@@ -350,7 +354,7 @@ owner_email: params.owner_email || null,
       if (currentPlaylist && currentPlaylist.source !== 'subsonic') {
         const trackWithCover = window.coverUrl ? tracks.find(t => t.has_cover) : null;
         if (trackWithCover) {
-          const trackCoverUrl = window.coverUrl(trackWithCover.id, 512);
+          const trackCoverUrl = window.coverUrl(trackWithCover.id, 384);
           const blurEl = document.getElementById('pl-cover-blur');
           const mainEl = document.getElementById('pl-cover-main');
           if (blurEl) {

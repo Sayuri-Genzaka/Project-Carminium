@@ -1452,6 +1452,20 @@
 
   var _activeSectionId = 'appearance';
 
+  // 离开设置页：收起打开的弹层/下拉菜单、停止快捷键录制、清空搜索索引与设置缓存，
+  // 不让这些以 body 级浮层或模块变量形式继续挂着。
+  page.releaseMemory = function () {
+    if (_shortcutRecorder) {
+      try { _stopShortcutRecording(); } catch (e) {  }
+    }
+    if (_npEditorEl) {
+      try { _closeNpEditor(); } catch (e) {  }
+    }
+    try { _closeAllDropdowns(); } catch (e) {  }
+    _searchEntries = [];
+    _lastSettings = null;
+  };
+
   page.render = function (container) {
 
     page.container = container;

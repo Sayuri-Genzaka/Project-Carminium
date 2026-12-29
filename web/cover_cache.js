@@ -245,7 +245,7 @@
     var img = new Image();
     img.crossOrigin = 'anonymous';
     img.decoding = 'async';
-    var url = window.coverUrl(trackId, size);
+    var url = window.coverUrl(trackId, size || COVER_SIZE);
     var done = false;
 
     img.onload = function () {

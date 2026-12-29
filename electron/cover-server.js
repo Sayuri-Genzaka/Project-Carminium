@@ -70,7 +70,17 @@ const _resizeCache = new Map();
 const _resizeInflight = new Map();
 const RESIZE_CACHE_MAX = 40;
 const RESIZE_CACHE_MAX_BYTES = 12 * 1024 * 1024;
+const COVER_DEFAULT_DIM = 300;   // 未指定 size 时的兜底缩略图尺寸（前端 CoverCache 默认池尺寸）
+const COVER_MAX_DIM = 1024;      // 任何请求（含 max / original）都不会下发超过该像素尺寸的原图
 let _resizeCacheBytes = 0;
+
+function _normalizeCoverDim(sizeStr) {
+  if (!sizeStr || sizeStr === 'default' || sizeStr === 'auto') return COVER_DEFAULT_DIM;
+  if (sizeStr === 'max' || sizeStr === 'original') return COVER_MAX_DIM;
+  const n = parseInt(sizeStr, 10);
+  if (!isFinite(n) || n <= 0) return COVER_DEFAULT_DIM;
+  return Math.max(32, Math.min(COVER_MAX_DIM, n));
+}
 
 function _parseSizeFromUrl(reqUrl) {
   try {
@@ -93,12 +103,9 @@ function _evictResizeCache() {
 }
 
 async function _resizeCover(buffer, keyId, sizeStr) {
-  if (!sizeStr || sizeStr === 'max' || sizeStr === 'original' || sizeStr === 'default') {
-    return buffer;
-  }
-  const n = parseInt(sizeStr, 10);
-  if (!isFinite(n) || n <= 0) return buffer;
-
+  // 后端统一先降到请求尺寸（未指定→300，max/original→1024 封顶），
+  // 前端拿到的直接就是小尺寸 JPEG，解码后的位图内存 = 宽×高×4 显著变小。
+  const n = _normalizeCoverDim(sizeStr);
   const cacheKey = keyId + ':' + n;
   const cached = _resizeCache.get(cacheKey);
   if (cached) {
@@ -350,7 +357,7 @@ class CoverHTTPServer {
       return;
     }
 
-    const reqSize = (size && size !== 'max' && size !== 'original') ? parseInt(size, 10) : 300;
+    const reqSize = _normalizeCoverDim(size);
 
     try {
       const { proxyRemoteCover } = require('./media_servers');

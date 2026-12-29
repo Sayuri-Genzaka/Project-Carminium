@@ -635,7 +635,7 @@ class DesktopLyricsController {
   }
 
   _rebuildLyrics() {
-    const track = this._player.currentTrack;
+    const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
     const raw = track && track.lyrics ? String(track.lyrics) : '';
     this._lines = raw ? parseLyricLines(raw) : [];
     this._lineIdx = this._lines.length > 0 ? this._indexAt(Number(this._player.position) || 0) : -1;
@@ -652,6 +652,9 @@ class DesktopLyricsController {
 
   _onPosition(pos) {
     if (!this._cfg.enabled) return;
+    // 隐藏窗口不再接收高频 position 推送（状态在重新显示时由 _pushState 对齐）
+    const win = this._win;
+    if (!win || win.isDestroyed() || !win.isVisible()) return;
     const ms = Number(pos) || 0;
 
     if (this._lines.length > 0) {
@@ -670,7 +673,7 @@ class DesktopLyricsController {
   }
 
   _buildState() {
-    const track = this._player.currentTrack;
+    const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
     const cfg = this._cfg;
     const isDark = this._isDark();
     // 主窗的 `.np-lyrics.jp` 是整首歌级别的判定（track.lyrics 含かな + 独立字体开关），
@@ -730,15 +733,18 @@ class DesktopLyricsController {
     if (hasContent) {
       if (!win.isVisible()) {
         try { win.showInactive(); } catch { }
+        this._startHoverPolling();
       }
     } else if (win.isVisible()) {
       win.hide();
+      this._stopHoverPolling();
     }
   }
 
   _send(payload) {
     const win = this._win;
     if (!win || win.isDestroyed()) return;
+    if (!win.isVisible() && payload && (payload.type === 'position' || payload.type === 'state')) return;
     if (win.webContents.isLoading()) return;
     try {
       win.webContents.send('desktop_lyrics:state', payload);

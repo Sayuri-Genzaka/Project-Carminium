@@ -1,5 +1,6 @@
 
 const std = @import("std");
+const audio_probe = @import("audio_probe.zig");
 
 const c = @cImport({
     @cDefine("MA_NO_ENCODING", "");
@@ -198,6 +199,11 @@ export fn ca_init(
         c.ma_share_mode_exclusive
     else
         c.ma_share_mode_shared;
+    // 参考 SPlayer-Next 的线程优先级策略：WASAPI 共享/独占都尽量注册 MMCSS "Pro Audio"，
+    // 让音频回调线程获得系统级实时优先级，减少掉音与爆音。
+    if (@hasField(@TypeOf(config.wasapi), "usage")) {
+        config.wasapi.usage = c.ma_wasapi_usage_pro_audio;
+    }
 
     if (has_device_id) {
         config.playback.pDeviceID = &device_id;
@@ -425,4 +431,9 @@ export fn ca_free_string(str: ?[*:0]u8) void {
     if (str) |s| {
         std.heap.c_allocator.free(std.mem.span(s));
     }
+}
+
+/// 轻量音频容器探测：直接读头部/尾部返回 JSON（不启动 ffprobe）。
+export fn ca_probe_audio(path: [*:0]const u8, out: [*]u8, out_cap: u32) i32 {
+    return audio_probe.probeAudio(path, out, out_cap);
 }

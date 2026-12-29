@@ -334,6 +334,7 @@
 
   // 只有逐字高亮或长行滚动才需要逐帧刷新，暂停 / 静态时停掉 rAF。
   function needsTick() {
+    if (document.hidden) return false;
     if (!clock.playing) return false;
     var lines = lyricColumn.children;
     for (var i = 0; i < lines.length; i++) {
@@ -573,6 +574,9 @@
   window.addEventListener('resize', function () {
     updateOverflow();
     scheduleContentWidthReport();
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { updateOverflow(); scheduleContentWidthReport(); scheduleTick(); }
   });
 
   if (api && typeof api.onTaskbarLyrics === 'function') {

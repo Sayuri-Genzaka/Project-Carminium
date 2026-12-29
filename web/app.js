@@ -1367,6 +1367,9 @@
         typeof App.pages[leavingPage].releaseMemory === 'function') {
       try { App.pages[leavingPage].releaseMemory(); } catch (e) {  }
     }
+    if (App.pageDock && typeof App.pageDock.releaseMemory === 'function') {
+      try { App.pageDock.releaseMemory(); } catch (e) {  }
+    }
 
     // 行进方向：返回固定向左；其余按导航顺序判断，详情页默认向右
     var dir = 1;
@@ -2632,8 +2635,10 @@
 
             _applyTrackLoudness(cmd.filePath, cmd.trackId);
 
-            if (_audioEngine._crossfadeEnabled) {
+            if (_autoMixEnabled && _audioEngine._crossfadeEnabled) {
               _analyzeCurrentTrack(cmd);
+            } else {
+              _autoMixPendingTrack = _profileTrack(cmd);
             }
             break;
           case 'play_streaming':
@@ -2647,8 +2652,10 @@
 
             _applyTrackLoudness(cmd.filePath, cmd.trackId);
 
-            if (_audioEngine._crossfadeEnabled) {
+            if (_autoMixEnabled && _audioEngine._crossfadeEnabled) {
               _analyzeCurrentTrack(cmd);
+            } else {
+              _autoMixPendingTrack = _profileTrack(cmd);
             }
             break;
           case 'stop':
@@ -2682,11 +2689,7 @@
             _audioEngine.setVocalQuality(cmd.mode);
             break;
           case 'set_crossfade':
-            _audioEngine.setCrossfadeEnabled(cmd.enabled);
-
-            if (!cmd.enabled) {
-              App.nowPlaying.clearTransitionPoint();
-            }
+            _setAutoMixEnabled(!!cmd.enabled);
             break;
           case 'set_radical_transitions':
             _audioEngine.setRadicalTransitionsEnabled(cmd.enabled);
@@ -2708,7 +2711,7 @@
 
             _prefetchTrackLoudness(cmd.filePath, cmd.trackId);
 
-            if (_audioEngine._crossfadeEnabled) {
+            if (_autoMixEnabled && _audioEngine._crossfadeEnabled) {
               _analyzeNextTrack(cmd);
             }
             break;
@@ -2757,8 +2760,9 @@
     var ea = window.__electronAPI;
     if (ea && ea.invoke) {
       ea.invoke('get_automix').then(function (enabled) {
-        _audioEngine.setCrossfadeEnabled(!!enabled);
-        console.log('[app] Synced AutoMix:', enabled);
+        _setAutoMixEnabled(!!enabled).then(function () {
+          console.log('[app] Synced AutoMix:', enabled);
+        });
       }).catch(function (e) { console.warn('[app] get_automix failed:', e); });
       ea.invoke('get_radical_transitions').then(function (enabled) {
         _audioEngine.setRadicalTransitionsEnabled(!!enabled);
@@ -2827,8 +2831,10 @@
 
   function _prefetchTrackLoudness(filePath, trackId) {
     _nextLoudnessInfo = null;
-    _nextLoudnessFile = filePath || '';
+    _nextLoudnessFile = '';
     if (!_audioEngine || !filePath) return;
+    if (!_audioEngine._normEnabled) return;
+    _nextLoudnessFile = filePath;
     var ea = window.__electronAPI;
     if (!ea || !ea.invoke) return;
     ea.invoke('get_track_loudness', trackId || '', filePath).then(function (res) {
@@ -2899,11 +2905,94 @@
 
   function _initAutoMixAnalysis() {
     _planner = window.AutoMixPlanner || null;
-    _profileClient = (window.App && window.App.profileClient) || null;
-    if (!_planner) console.error('[app] AutoMixPlanner 未加载');
-    console.log('[app] AutoMix initialized',
-      'planner=' + !!_planner,
-      'profileClient=' + !!_profileClient);
+    _profileClient = (window.App && window.App.profileClient) || _profileClient || null;
+    if (_planner) {
+      console.log('[app] AutoMix initialized',
+        'planner=' + !!_planner,
+        'profileClient=' + !!_profileClient);
+    }
+  }
+
+  // ── AutoMix 按需加载与启停 ───────────────────────────────────────────
+  // 关闭 AutoMix 时：不加载 planner/render 脚本、不请求曲目分析、不规划/预渲染过渡；
+  // 关闭瞬间清掉已有档案/计划并取消主进程里排队的分析任务。
+  var _autoMixEnabled = false;
+  var _autoMixEnableToken = 0;
+  var _autoMixScriptsPromise = null;
+  var _autoMixPendingTrack = null;
+
+  function _loadScriptOnce(srcUrl) {
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = srcUrl;
+      s.async = false;
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error('failed to load ' + srcUrl)); };
+      document.head.appendChild(s);
+    });
+  }
+
+  function _loadAutoMixScripts() {
+    if (window.AutoMixPlanner && window.AutoMixRender) return Promise.resolve();
+    if (_autoMixScriptsPromise) return _autoMixScriptsPromise;
+    _autoMixScriptsPromise = _loadScriptOnce('automix_render.js')
+      .then(function () { return _loadScriptOnce('automix_planner.js'); })
+      .catch(function (e) {
+        _autoMixScriptsPromise = null;
+        throw e;
+      });
+    return _autoMixScriptsPromise;
+  }
+  App.loadAutoMixScripts = _loadAutoMixScripts;
+
+  function _resetAutoMixState() {
+    _currentProfileToken++;
+    _nextProfileToken++;
+    _cancelPlanRequest();
+    _currentProfile = null;
+    _nextProfile = null;
+    _lastPlan = null;
+    _currentProfileId = '';
+    _nextProfileId = '';
+    _currentTrackMeta = null;
+    _nextTrackMeta = null;
+    _nextLoudnessInfo = null;
+    _nextLoudnessFile = '';
+    if (_profileClient) {
+      try { _profileClient.cancelPending(); } catch (e) {  }
+      try { _profileClient.release(); } catch (e) {  }
+    }
+    if (_audioEngine) _audioEngine.setTransitionPlan(null);
+    if (App.nowPlaying && App.nowPlaying.clearTransitionPoint) App.nowPlaying.clearTransitionPoint();
+    if (window.__electronAPI && window.__electronAPI.invoke) {
+      try {
+        var p = window.__electronAPI.invoke('cancel_automix_profiles');
+        if (p && p.catch) p.catch(function () {  });
+      } catch (e) {  }
+    }
+  }
+
+  function _setAutoMixEnabled(enabled) {
+    var token = ++_autoMixEnableToken;
+    if (!enabled) {
+      _autoMixEnabled = false;
+      if (_audioEngine && _audioEngine._crossfadeEnabled) _audioEngine.setCrossfadeEnabled(false);
+      _resetAutoMixState();
+      return Promise.resolve(false);
+    }
+    return _loadAutoMixScripts().then(function () {
+      if (token !== _autoMixEnableToken) return false;
+      _autoMixEnabled = true;
+      _initAutoMixAnalysis();
+      if (_audioEngine && !_audioEngine._crossfadeEnabled) _audioEngine.setCrossfadeEnabled(true);
+      var cur = (App.state && App.state.currentTrack) || _autoMixPendingTrack;
+      if (cur) _syncAutoMixCurrent(cur);
+      _autoMixPendingTrack = null;
+      return true;
+    }).catch(function (e) {
+      console.warn('[app] AutoMix scripts load failed:', e && e.message);
+      return false;
+    });
   }
 
   /** 把 audio_control 的载荷包成 profile 客户端需要的 track 形状 */
@@ -2982,6 +3071,8 @@
 
   /** 取（或重取）当前曲档案；token 变化即作废更早的请求 */
   function _ensureCurrentProfile(track) {
+    if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled) return;
+    if (!_planner || !_profileClient) return;
     _currentProfile = null;
     var token = ++_currentProfileToken;
     _profileClient.ensure(track, { priority: 2 }).then(function (profile) {
@@ -2998,6 +3089,7 @@
   }
 
   function _analyzeCurrentTrack(cmd) {
+    if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled) return;
     if (!_planner || !_profileClient) return;
     var track = _profileTrack(cmd);
     if (!track.id) return;
@@ -3032,6 +3124,7 @@
    * 也避免"新 current 分析还没回来、plan 已经按旧 profile 算完"的竞态。
    */
   function _syncAutoMixCurrent(track) {
+    if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled) return;
     if (!_planner || !_profileClient || !track) return;
     var t = _profileTrackFromQueue(track);
     if (!t.id) return;
@@ -3070,6 +3163,7 @@
 
 
   function _analyzeNextTrack(cmd) {
+    if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled) return;
     if (!_planner || !_profileClient) return;
     var track = _profileTrack(cmd);
     if (!track.id) return;
@@ -3148,7 +3242,7 @@
   }
 
   function _maybeComputePlan() {
-    if (!_audioEngine || !_audioEngine._crossfadeEnabled || !_planner) return;
+    if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled || !_planner) return;
     // 任一侧是临时文件/短音频：不规划交叠过渡（见 _isShortOrExternalMeta）。
     if (_isShortOrExternalMeta(_currentTrackMeta) || _isShortOrExternalMeta(_nextTrackMeta)) {
       _clearAutoMixTransition();

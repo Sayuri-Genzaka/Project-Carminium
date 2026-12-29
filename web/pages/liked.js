@@ -28,6 +28,9 @@
 
   page.releaseMemory = function () {
     _destroyVirtualList();
+    allLiked = [];
+    filterStr = '';
+    searchText = '';
   };
 
   page.render = function (container) {

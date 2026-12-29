@@ -438,7 +438,7 @@ class TaskbarLyricsController {
   }
 
   _rebuildLyrics() {
-    const track = this._player.currentTrack;
+    const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
     const raw = track && track.lyrics ? String(track.lyrics) : '';
     this._lines = raw ? parseLyricLines(raw) : [];
     this._lineIdx = this._lines.length > 0 ? this._indexAt(Number(this._player.position) || 0) : -1;
@@ -455,6 +455,8 @@ class TaskbarLyricsController {
 
   _onPosition(pos) {
     if (!this._cfg.enabled) return;
+    const win = this._win;
+    if (!win || win.isDestroyed() || !win.isVisible()) return;
     const ms = Number(pos) || 0;
 
     if (this._lines.length > 0) {
@@ -480,7 +482,7 @@ class TaskbarLyricsController {
   }
 
   _buildState() {
-    const track = this._player.currentTrack;
+    const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
     const cfg = this._cfg;
     const light = _readTaskbarLightTheme();
     const isLight = light === null ? !nativeTheme.shouldUseDarkColors : light;
@@ -564,6 +566,13 @@ class TaskbarLyricsController {
       return;
     }
 
+    // 没有当前曲时不做任务栏几何/UIA 查询：隐藏窗口不为看不见的内容轮询
+    const hasContent = !!this._player.currentTrack;
+    if (!hasContent) {
+      this._region = null;
+      if (win.isVisible()) win.hide();
+      return;
+    }
     const geo = this._computeGeometry();
     if (!geo) {
       this._region = null;
@@ -571,7 +580,6 @@ class TaskbarLyricsController {
       return;
     }
 
-    const hasContent = !!this._player.currentTrack;
     const laid = this._applyLayout(win, geo);
     if (!laid || !hasContent) {
       if (win.isVisible()) win.hide();

@@ -51,6 +51,11 @@ class MusicPlayer extends EventEmitter {
 
     this._original_queue = [];
     this._queue = [];
+
+    // 懒加载歌词缓存：队列里的曲目不再各自携带完整歌词，只缓存当前曲的一份。
+    // 切换曲目时旧歌词字符串自然被替换、可被回收。
+    this._lyricsCacheId = '';
+    this._lyricsCacheText = undefined;
     this._current_index = -1;
     this._shuffle = false;
     this._repeat = 'off';
@@ -427,8 +432,9 @@ class MusicPlayer extends EventEmitter {
     // once：通过「打开方式」临时播放的队列播完即停，不继承单曲/列表循环，
     // 否则复读一条几秒的语音消息会无限循环。
     this._adhocQueue = !!(options && options.once);
-    this._original_queue = [...tracks];
-    this._queue = [...tracks];
+    const cleanTracks = tracks.map((t) => this._stripForQueue(t));
+    this._original_queue = [...cleanTracks];
+    this._queue = [...cleanTracks];
     this._shuffle_history = [];
 
     if (this._shuffle && this._queue.length > 1) {
@@ -446,8 +452,9 @@ class MusicPlayer extends EventEmitter {
   // 跳到曲目的「过渡点」，同时让整条播放状态走真实播放器。
   playTracksAt(tracks, startIndex = 0, positionMs = 0, startPaused = false) {
     this._adhocQueue = false;
-    this._original_queue = [...tracks];
-    this._queue = [...tracks];
+    const cleanTracks = tracks.map((t) => this._stripForQueue(t));
+    this._original_queue = [...cleanTracks];
+    this._queue = [...cleanTracks];
     this._shuffle_history = [];
 
     const index = Math.max(0, Math.min(startIndex, this._queue.length - 1));
@@ -477,17 +484,18 @@ class MusicPlayer extends EventEmitter {
       this.playTracks([track]);
       return;
     }
+    const cleanTrack = this._stripForQueue(track);
     const insertPos = this._current_index + 1;
-    this._queue.splice(insertPos, 0, track);
+    this._queue.splice(insertPos, 0, cleanTrack);
 
     try {
       const origIdx = this._original_queue.findIndex(
         (t) => t.id === this._queue[this._current_index].id
       );
-      if (origIdx >= 0) this._original_queue.splice(origIdx + 1, 0, track);
-      else this._original_queue.push(track);
+      if (origIdx >= 0) this._original_queue.splice(origIdx + 1, 0, cleanTrack);
+      else this._original_queue.push(cleanTrack);
     } catch {
-      this._original_queue.push(track);
+      this._original_queue.push(cleanTrack);
     }
 
     this._emitQueueChanged();
@@ -507,8 +515,9 @@ class MusicPlayer extends EventEmitter {
       return;
     }
     const needsPreload = (this._current_index === this._queue.length - 1);
-    this._queue.push(track);
-    this._original_queue.push(track);
+    const cleanTrack = this._stripForQueue(track);
+    this._queue.push(cleanTrack);
+    this._original_queue.push(cleanTrack);
     this._emitQueueChanged();
 
     if (needsPreload && this._automixEnabled) {
@@ -526,8 +535,9 @@ class MusicPlayer extends EventEmitter {
     }
     const needsPreload = (this._current_index === this._queue.length - 1);
     for (const t of list) {
-      this._queue.push(t);
-      this._original_queue.push(t);
+      const cleanTrack = this._stripForQueue(t);
+      this._queue.push(cleanTrack);
+      this._original_queue.push(cleanTrack);
     }
     this._emitQueueChanged();
 
@@ -642,9 +652,65 @@ class MusicPlayer extends EventEmitter {
     return this._current_index;
   }
 
+  _rememberExternalLyrics(track) {
+    if (!track || !track.id) return;
+    if (!track.external) return;
+    if (typeof track.lyrics !== 'string' || !track.lyrics) return;
+    const id = String(track.id);
+    if (this._externalLyrics.has(id)) this._externalLyrics.delete(id);
+    this._externalLyrics.set(id, track.lyrics);
+    while (this._externalLyrics.size > 16) {
+      this._externalLyrics.delete(this._externalLyrics.keys().next().value);
+    }
+  }
+
+  _stripForQueue(track) {
+    this._rememberExternalLyrics(track);
+    return _stripLyricsForQueue(track);
+  }
+
+  /** 只按需读取当前曲歌词（带单条缓存），绝不把歌词塞进整条队列 */
+  _getLyricsForTrack(track) {
+    if (!track) return undefined;
+    if (typeof track.lyrics === 'string' && track.lyrics) return track.lyrics;
+    const id = track.id;
+    if (!id) return undefined;
+    if (this._lyricsCacheId === id) return this._lyricsCacheText;
+    let text;
+    try {
+      if (this._library && typeof this._library.getLyricsByIds === 'function') {
+        const map = this._library.getLyricsByIds([id]);
+        text = map ? map.get(id) : undefined;
+      }
+    } catch (_) { text = undefined; }
+    if (text === undefined && this._externalLyrics && this._externalLyrics.has(String(id))) {
+      text = this._externalLyrics.get(String(id));
+    }
+    this._lyricsCacheId = id;
+    this._lyricsCacheText = text;
+    return text;
+  }
+
+  /** 对外发送当前曲信息时临时带上歌词，队列里的原始对象保持轻量（无 lyrics 字段） */
+  _withCurrentLyrics(track) {
+    if (!track) return track;
+    const lyrics = this._getLyricsForTrack(track);
+    if (lyrics === undefined && track.lyrics === undefined) return track;
+    const out = {};
+    for (const k in track) {
+      if (k !== 'lyrics') out[k] = track[k];
+    }
+    if (lyrics !== undefined && lyrics !== null) out.lyrics = lyrics;
+    return out;
+  }
+
+  getCurrentTrackWithLyrics() {
+    return this._withCurrentLyrics(this.currentTrack);
+  }
+
   _emitQueueChanged() {
     const data = {
-      queue: this._queue.map(_stripLyricsForQueue),
+      queue: this._queue.map((t) => _stripLyricsForQueue(t)),
       current_index: this._current_index,
     };
     this.emit('queue_changed', JSON.stringify(data));
@@ -772,7 +838,7 @@ class MusicPlayer extends EventEmitter {
       this._fe_position = startMs;
       this._fe_duration = Number(track && track.duration_ms) || 0;
       if (!startPaused) this.emit('state_changed', 'loading');
-      this.emit('track_changed', JSON.stringify(track));
+      this.emit('track_changed', JSON.stringify(this._withCurrentLyrics(track)));
       this.emit('liked_changed', this.isCurrentLiked);
       this._emitQueueChanged();
       this.emit('duration_changed', this._fe_duration);
@@ -833,7 +899,7 @@ class MusicPlayer extends EventEmitter {
       this._renderer._currentFilePath = filePath;
 
       if (!startPaused) this.emit('state_changed', 'loading');
-      this.emit('track_changed', JSON.stringify(track));
+      this.emit('track_changed', JSON.stringify(this._withCurrentLyrics(track)));
       this.emit('liked_changed', this.isCurrentLiked);
       this._emitQueueChanged();
 
@@ -1182,7 +1248,7 @@ class MusicPlayer extends EventEmitter {
       : this._resolveDuration(this._renderer ? this._renderer._durationMs : 0, track);
 
     if (track) {
-      this.emit('track_changed', JSON.stringify(track));
+      this.emit('track_changed', JSON.stringify(this._withCurrentLyrics(track)));
       this.emit('liked_changed', this.isCurrentLiked);
     }
     this.emit('duration_changed', this._fe_duration);
@@ -1196,7 +1262,18 @@ class MusicPlayer extends EventEmitter {
     if (this._settings) {
       this._settings.set('automix', this._automixEnabled);
     }
-    if (this._automixEnabled && this._fe_state === 'playing') {
+    if (!this._automixEnabled) {
+      // 关闭 AutoMix：立即取消已排队的下一首预载/解码器与 next 槽，不再占用额外进程与缓冲
+      this._cancelScheduledPreload();
+      this._plannedTransitionExitMs = 0;
+      this._plannedTransitionOverlapMs = 0;
+      this._plannedNextEntryMs = 0;
+      this._lastAppliedNextEntryMs = -1;
+      try {
+        if (this._renderer && this._renderer.cancelPreloadNext) this._renderer.cancelPreloadNext();
+      } catch (_) {}
+      this._emitAudioControl('clear_next');
+    } else if (this._fe_state === 'playing') {
       // 流式与整曲缓冲都支持预载下一首；流式路径在预载时按规划入轨位置 seek。
       this._preloadNextTrack();
     }
@@ -1415,7 +1492,7 @@ class MusicPlayer extends EventEmitter {
       const track = this._queue[prevIdx];
       this._fe_position = 0;
       this._playNative(track);
-      this.emit('track_changed', JSON.stringify(track));
+      this.emit('track_changed', JSON.stringify(this._withCurrentLyrics(track)));
       return;
     }
     let prv = this._current_index - 1;
@@ -1838,9 +1915,9 @@ class MusicPlayer extends EventEmitter {
       const track = this.currentTrack;
       if (!track) return '{}';
       this._fe_position = 0;
-      this.emit('track_changed', JSON.stringify(track));
+      this.emit('track_changed', JSON.stringify(this._withCurrentLyrics(track)));
       this.emit('liked_changed', this.isCurrentLiked);
-      return JSON.stringify(track);
+      return JSON.stringify(this._withCurrentLyrics(track));
     }
     let nxt = this._current_index + 1;
     if (nxt >= this._queue.length) {
@@ -1858,23 +1935,28 @@ class MusicPlayer extends EventEmitter {
     this._rememberShuffleIndex(nxt);
     const track = this._queue[nxt];
     this._fe_position = 0;
-    this.emit('track_changed', JSON.stringify(track));
+    this.emit('track_changed', JSON.stringify(this._withCurrentLyrics(track)));
     this.emit('liked_changed', this.isCurrentLiked);
     this._emitQueueChanged();
-    return JSON.stringify(track);
+    return JSON.stringify(this._withCurrentLyrics(track));
   }
 
   updateTrackLyrics(trackId, lyrics) {
-    for (const track of this._queue) {
-      if (track.id === trackId) track.lyrics = lyrics;
-    }
-    for (const track of this._original_queue) {
-      if (track.id === trackId) track.lyrics = lyrics;
-    }
     const current = this.currentTrack;
     if (current && current.id === trackId) {
+      // 只更新当前曲的歌词缓存，不改写整条队列
+      this._lyricsCacheId = String(trackId);
+      this._lyricsCacheText = lyrics;
+      if (current.external && this._externalLyrics) this._externalLyrics.set(String(trackId), lyrics || '');
       this.emit('lyrics_changed', JSON.stringify({ trackId, lyrics }));
-      return current;
+      return this._withCurrentLyrics(current);
+    }
+    if (this._lyricsCacheId === String(trackId)) {
+    this._lyricsCacheId = '';
+    this._lyricsCacheText = undefined;
+    // 外部文件（拖入 / 打开方式）没有曲库行，歌词无法从 getLyricsByIds 回查；
+    // 队列里仍只存轻量 Track，歌词暂存在这里（有上限，切走不常驻）。
+    this._externalLyrics = new Map();
     }
     return null;
   }
@@ -2080,15 +2162,16 @@ class MusicPlayer extends EventEmitter {
 
   restoreState(track, positionMs, autoPlay = false) {
     if (!track) return;
-    this._queue = [track];
-    this._original_queue = [track];
+    const clean = this._stripForQueue(track);
+    this._queue = [clean];
+    this._original_queue = [clean];
     this._current_index = 0;
     this._shuffle_history = [];
 
     this._fe_position = Math.max(0, parseInt(positionMs, 10) || 0);
     this._fe_state = autoPlay ? 'playing' : 'paused';
 
-    this._playNative(track, !autoPlay, this._fe_position).then(() => {
+    this._playNative(clean, !autoPlay, this._fe_position).then(() => {
       if (this._renderer && this._renderer.isInitialized) {
         if (!autoPlay) {
           this._renderer.pause();
@@ -2099,15 +2182,30 @@ class MusicPlayer extends EventEmitter {
       }
     });
 
-    this.emit('track_changed', JSON.stringify(track));
+    this.emit('track_changed', JSON.stringify(this._withCurrentLyrics(track)));
     this.emit('liked_changed', this.isCurrentLiked);
     this._emitQueueChanged();
   }
 
   close() {
+    this._cancelScheduledPreload();
+    if (this._queueChangedDelayTimer) {
+      clearTimeout(this._queueChangedDelayTimer);
+      this._queueChangedDelayTimer = null;
+    }
     if (this._renderer) {
       try { this._renderer.close(); } catch {  }
     }
+    // 明确断开队列与歌词引用，退出/重载时不留整库对象在内存里
+    this._queue = [];
+    this._original_queue = [];
+    this._shuffle_history = [];
+    this._lyricsCacheId = '';
+    this._lyricsCacheText = undefined;
+    if (this._externalLyrics) this._externalLyrics.clear();
+    this._queueChangedDelayTimer = null;
+    this._preloadDelayTimer = null;
+    this._currentTrack = null;
   }
 }
 

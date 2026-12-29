@@ -622,6 +622,24 @@
     }
   }
 
+  // 离开页面时断开主题观察器（它观察 documentElement，回调里捕获着旧页面的 logo 元素，
+  // 不断开会让整页 about DOM 一直被旁观者引用住）；顺手清掉点击计时器与缓存数据。
+  page.releaseMemory = function () {
+    if (_logoThemeObserver) {
+      _logoThemeObserver.disconnect();
+      _logoThemeObserver = null;
+    }
+    if (_logoClickTimer) {
+      clearTimeout(_logoClickTimer);
+      _logoClickTimer = null;
+    }
+    _logoClickCount = 0;
+    _contributors = null;
+    _contributorsLoading = false;
+    _lastUpdateResult = null;
+    _updateChecking = false;
+  };
+
   var _logoClickCount = 0;
   var _logoClickTimer = null;
 

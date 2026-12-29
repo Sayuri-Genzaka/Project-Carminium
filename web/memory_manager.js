@@ -2,7 +2,7 @@
   'use strict';
 
 
-  var CLEANUP_INTERVAL_MS = 60_000;
+  var CLEANUP_INTERVAL_MS = 20_000;
   var REPORT_INTERVAL_MS = 60_000;
   var BLOB_MAX_AGE_MS = 3 * 60_000;
   var LISTENER_WARN_THRESHOLD = 500;
@@ -16,8 +16,13 @@
   var _started = false;
 
   var _blobUrls = new Map();
+  var _lastGcAt = 0;
 
-  var _trackedListeners = new Map();
+  // WeakMap：调用方即使忘了手动注销，监听表也不能把已卸载的 DOM 节点
+  // 强引用留在内存里（WeakRef 仅用于定期巡检「已脱离 DOM 的节点」）。
+  var _trackedListeners = new WeakMap();
+  var _trackedTargetRefs = [];
+  var _trackedListenerCount = 0;
 
   var _navigationCleanupCallbacks = [];
 
@@ -64,8 +69,12 @@
     if (!list) {
       list = [];
       _trackedListeners.set(target, list);
+      if (typeof WeakRef === 'function') {
+        _trackedTargetRefs.push(new WeakRef(target));
+      }
     }
     list.push({ type: type, listener: listener, options: options, label: label || '' });
+    _trackedListenerCount++;
 
     if (list.length === LISTENER_WARN_THRESHOLD) {
       console.warn('[MemoryManager] Element has ' + LISTENER_WARN_THRESHOLD +
@@ -82,21 +91,31 @@
       } catch (e) {  }
     }
     _trackedListeners.delete(target);
+    _trackedListenerCount = Math.max(0, _trackedListenerCount - list.length);
   }
 
   function _cleanupDetachedListeners() {
     var cleaned = 0;
-    _trackedListeners.forEach(function (list, target) {
-      if (!(target instanceof Node)) return;
-      if (target.isConnected) return;
-      for (var i = 0; i < list.length; i++) {
-        try {
-          target.removeEventListener(list[i].type, list[i].listener, list[i].options);
-        } catch (e) {  }
+    var keep = [];
+    for (var r = 0; r < _trackedTargetRefs.length; r++) {
+      var ref = _trackedTargetRefs[r];
+      var target = (ref && typeof ref.deref === 'function') ? ref.deref() : null;
+      if (!target) continue;  // 已经被回收
+      if (!(target instanceof Node)) { keep.push(ref); continue; }
+      if (target.isConnected) { keep.push(ref); continue; }
+      var list = _trackedListeners.get(target);
+      if (list) {
+        for (var i = 0; i < list.length; i++) {
+          try {
+            target.removeEventListener(list[i].type, list[i].listener, list[i].options);
+          } catch (e) {  }
+        }
+        _trackedListenerCount = Math.max(0, _trackedListenerCount - list.length);
+        _trackedListeners.delete(target);
       }
-      _trackedListeners.delete(target);
       cleaned++;
-    });
+    }
+    _trackedTargetRefs = keep;
     return cleaned;
   }
 
@@ -157,8 +176,11 @@
   }
 
 
-  function _requestGC() {
+  function _requestGC(minIntervalMs) {
     if (typeof window.gc !== 'function') return false;
+    var now = Date.now();
+    if (minIntervalMs && _lastGcAt && (now - _lastGcAt) < minIntervalMs) return false;
+    _lastGcAt = now;
     var run = function () {
       try { window.gc(); } catch (e) {  }
     };
@@ -172,13 +194,13 @@
 
 
   function onNavigationCleanup(callback) {
-    if (typeof callback === 'function') {
+    if (typeof callback === 'function' && _navigationCleanupCallbacks.indexOf(callback) < 0) {
       _navigationCleanupCallbacks.push(callback);
     }
   }
 
   function onTrackChangeCleanup(callback) {
-    if (typeof callback === 'function') {
+    if (typeof callback === 'function' && _trackChangeCleanupCallbacks.indexOf(callback) < 0) {
       _trackChangeCleanupCallbacks.push(callback);
     }
   }
@@ -197,6 +219,9 @@
         console.warn('[MemoryManager] Track change cleanup error:', e.message);
       }
     }
+    // 每首歌结束都做一次轻量清理；GC 限频（默认 12s 一次），避免短片频繁抖动。
+    _cleanupCaches();
+    if (!document.hidden) _requestGC(12000);
   }
 
 
@@ -204,13 +229,9 @@
     var stats = {
       timestamp: Date.now(),
       blobUrls: _blobUrls.size,
-      trackedElements: _trackedListeners.size,
-      totalTrackedListeners: 0,
+      trackedElements: _trackedTargetRefs.length,
+      totalTrackedListeners: _trackedListenerCount,
     };
-
-    _trackedListeners.forEach(function (list) {
-      stats.totalTrackedListeners += list.length;
-    });
 
     if (performance.memory) {
       stats.jsHeapUsed = performance.memory.usedJSHeapSize;
@@ -259,6 +280,8 @@
 
     _cleanupTimer = setInterval(function () {
       _cleanupCaches();
+      // 播放期间也定期把可回收的原生/JS 对象压下去，而不是等内存顶到阈值
+      if (!document.hidden) _requestGC(12000);
     }, CLEANUP_INTERVAL_MS);
 
     _reportTimer = setInterval(function () {

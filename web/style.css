@@ -5731,6 +5731,11 @@ body:not(.roam-active) .now-playing-pane.fullscreen.np-layout-fill {
   line-height: 1;
   font-variation-settings: 'FILL' 0, 'wght' 500, 'GRAD' 0, 'opsz' 16;
   transform-origin: center;
+  /* 只在过渡标签真正显示时跑弹跳：伪元素动画走的是主线程样式重算，
+     常驻 hidden 也会每帧重算（白耗 CPU 与样式重算次数）。 */
+  animation: none;
+}
+.np-transition-label.visible::before {
   animation: np-mix-icon-bounce 1s cubic-bezier(0.38, 1.21, 0.22, 1) infinite;
 }
 .np-transition-label.visible {

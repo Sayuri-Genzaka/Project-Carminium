@@ -203,6 +203,7 @@
     if (dock) {
       /* 剩下的都是页面重绘后被带离文档的孤儿（洞已经没了），直接扔掉 */
       while (dock.firstChild) dock.removeChild(dock.firstChild);
+      if (!dock.isConnected) dock = null;
     }
     state = null;
   }
@@ -271,7 +272,12 @@
     _scan();
   }
 
-  App.pageDock = { refresh: _scheduleScan };
+  // 组件卸载（页面切换）时由路由主动调用：不要等下一次 rAF 扫描才放下旧页面节点
+  App.pageDock = {
+    refresh: _scheduleScan,
+    refreshNow: _scan,
+    releaseMemory: _teardown,
+  };
 
   init();
 

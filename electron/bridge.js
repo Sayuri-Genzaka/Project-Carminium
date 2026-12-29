@@ -557,55 +557,13 @@ class Bridge extends EventEmitter {
     this._currentTransitionPlan = null;
     this._cacheMigrating = false;
 
-    // 新版档案库（SQLite）+ 分析服务（worker_thread）
+    // AutoMix 基础设施全部改为按需初始化：未开启 AutoMix（也没有打开年度回顾/分析类功能）
+    // 时不打开档案库、不建分析/规划/渲染服务，避免常驻内存与启动时 DB 工作。
     this._profiles = null;
     this._analysis = null;
-    try {
-      if (ProfileStore && library && library._db) {
-        this._profiles = new ProfileStore(library._db);
-        if (this._profiles.pruneOtherVersions) {
-          const pruned = this._profiles.pruneOtherVersions(PROFILE_VERSION);
-          if (pruned) console.log('[bridge] Pruned old AutoMix profiles:', pruned);
-        }
-        console.log('[bridge] ProfileStore ready:', JSON.stringify(this._profiles.stats()));
-      }
-      if (AnalysisService && this._profiles) {
-        const wasapiMod = require('./wasapi');
-        const ffmpeg = (wasapiMod && typeof wasapiMod.findFFmpeg === 'function') ? wasapiMod.findFFmpeg() : null;
-        this._analysis = new AnalysisService({
-          store: this._profiles,
-          ffmpegPath: ffmpeg,
-          version: PROFILE_VERSION,
-          log: (m) => console.log('[analysis] ' + m),
-        });
-        console.log('[analysis] service ready, ffmpeg=' + (ffmpeg ? 'yes' : 'NO'));
-      }
-    } catch (e) {
-      console.warn('[bridge] AutoMix infra init failed:', e.message);
-    }
-
-    // 过渡离线渲染（worker_thread）：渲染进程只传交叠附近的干声区域，不阻塞 UI/音频线程
     this._automixRender = null;
-    try {
-      if (AutomixRenderService) {
-        this._automixRender = new AutomixRenderService({
-          log: (m) => console.log('[automix-render] ' + m),
-        });
-      }
-    } catch (e) {
-      console.warn('[bridge] AutoMix render service init failed:', e.message);
-    }
-
     this._automixPlan = null;
-    try {
-      if (AutomixPlanService) {
-        this._automixPlan = new AutomixPlanService({
-          log: (m) => console.log('[automix-plan] ' + m),
-        });
-      }
-    } catch (e) {
-      console.warn('[bridge] AutoMix plan service init failed:', e.message);
-    }
+    this._automixInfraReady = false;
 
     this._theme = null;
     try {
@@ -766,6 +724,52 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
   // 主进程 event loop 卡顿兜底：有些重活（同步数据库聚合、文件遍历、缩略图批处理）
   // 不是渲染侧发起的 invoke，也不会发进度事件；只有主进程自己能观察到心跳被拖长。
   // 模态对话框会故意把 event loop 停住等用户操作，由 suspend/resume 主动排除。
+  _ensureAutoMixInfra() {
+    if (this._automixInfraReady) return;
+    this._automixInfraReady = true;
+    try {
+      if (ProfileStore && this._lib && this._lib._db) {
+        this._profiles = new ProfileStore(this._lib._db);
+        if (this._profiles.pruneOtherVersions) {
+          const pruned = this._profiles.pruneOtherVersions(PROFILE_VERSION);
+          if (pruned) console.log('[bridge] Pruned old AutoMix profiles:', pruned);
+        }
+        console.log('[bridge] ProfileStore ready:', JSON.stringify(this._profiles.stats()));
+      }
+      if (AnalysisService && this._profiles) {
+        const wasapiMod = require('./wasapi');
+        const ffmpeg = (wasapiMod && typeof wasapiMod.findFFmpeg === 'function') ? wasapiMod.findFFmpeg() : null;
+        this._analysis = new AnalysisService({
+          store: this._profiles,
+          ffmpegPath: ffmpeg,
+          version: PROFILE_VERSION,
+          log: (m) => console.log('[analysis] ' + m),
+        });
+        console.log('[analysis] service ready, ffmpeg=' + (ffmpeg ? 'yes' : 'NO'));
+      }
+    } catch (e) {
+      console.warn('[bridge] AutoMix infra init failed:', e.message);
+    }
+    try {
+      if (AutomixRenderService) {
+        this._automixRender = new AutomixRenderService({
+          log: (m) => console.log('[automix-render] ' + m),
+        });
+      }
+    } catch (e) {
+      console.warn('[bridge] AutoMix render service init failed:', e.message);
+    }
+    try {
+      if (AutomixPlanService) {
+        this._automixPlan = new AutomixPlanService({
+          log: (m) => console.log('[automix-plan] ' + m),
+        });
+      }
+    } catch (e) {
+      console.warn('[bridge] AutoMix plan service init failed:', e.message);
+    }
+  }
+
   _startBusyMonitor() {
     if (this._busyMonitorTimer) return;
     this._busyLagLast = Date.now();
@@ -1168,13 +1172,19 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
   }
 
   _emit(event, payload) {
-
-    if (this._mainWindow && !this._mainWindow.isDestroyed()) {
+    // 高频事件（position_changed）只推给真正可见的窗口：主窗隐藏到托盘/最小化时
+    // 不再每次 tick 唤起渲染层，回前台由 visibility/app foreground 重新对齐一次。
+    const highFreq = event === 'position_changed';
+    const mainVisible = this._mainWindow && !this._mainWindow.isDestroyed() &&
+      this._mainWindow.isVisible() && !this._mainWindow.isMinimized();
+    if (mainVisible || (!highFreq && this._mainWindow && !this._mainWindow.isDestroyed())) {
       this._mainWindow.webContents.send('bridge:event', { event, payload });
     }
 
-    if (this._floatingWindow && !this._floatingWindow.isDestroyed() && FLOATING_EVENTS.has(event)) {
-      this._floatingWindow.webContents.send('bridge:event', { event, payload });
+    const floating = this._floatingWindow;
+    if (floating && !floating.isDestroyed() && FLOATING_EVENTS.has(event) &&
+        (!highFreq || floating.isVisible())) {
+      floating.webContents.send('bridge:event', { event, payload });
     }
 
     this.emit(event, payload);
@@ -1197,30 +1207,6 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     const settingsJson = _dump(this._settings.all());
     this.emit('settings_changed', settingsJson);
     this._emit('settings_changed', settingsJson);
-  }
-
-  _hydrateTrackLyrics(tracks) {
-    if (!Array.isArray(tracks)) return;
-    let need = null;
-    for (const t of tracks) {
-      if (t && t.id && t.lyrics === undefined) {
-        (need || (need = [])).push(t.id);
-      }
-    }
-    if (!need) return;
-    let map;
-    try {
-      map = this._lib.getLyricsByIds(need);
-    } catch {
-      return;
-    }
-    for (const t of tracks) {
-      if (t && t.id && t.lyrics === undefined) {
-        const v = map.get(t.id);
-
-        t.lyrics = v;
-      }
-    }
   }
 
   _onTrackChanged(trackJson) {
@@ -1311,6 +1297,8 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     this._player.refreshTrackMetadata((track) => {
       const fresh = this._lib.getTrack(track.id);
       if (!fresh) return null;
+      // 只刷新显示元数据，不把整段歌词重新写回队列里每一首曲目
+      delete fresh.lyrics;
       this._lib._decorateTrack(fresh);
       return fresh;
     });
@@ -1351,6 +1339,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     for (const raw of trackIds) {
       const id = String(raw || '');
       if (!id || this._aliasQueued.has(id)) continue;
+      if (this._aliasQueue.length >= 2048) break; // 预取队列封顶，避免扫描整库时无限堆积
       this._aliasQueued.add(id);
       this._aliasQueue.push(id);
       added++;
@@ -1390,6 +1379,9 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     if (!needsTranslation(track.title)) return;
     const hit = await lookupTitleAlias(track.title, track.artist);
     if (!hit || hit.failed || !hit.alias) {
+      if (this._aliasMiss.size >= 4096 && !this._aliasMiss.has(trackId)) {
+        this._aliasMiss.delete(this._aliasMiss.values().next().value);
+      }
       this._aliasMiss.add(trackId);
       return;
     }
@@ -1735,8 +1727,6 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
     ipcMain.handle('play_from_list', (_e, tracksJson, index) => {
       const tracks = JSON.parse(tracksJson);
-
-      this._hydrateTrackLyrics(tracks);
       this._player.playTracks(tracks, index);
     });
 
@@ -1745,8 +1735,6 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('play_tracks_at', (_e, tracksJson, index, positionMs, paused) => {
       const tracks = JSON.parse(tracksJson);
       if (!Array.isArray(tracks) || !tracks.length) return;
-
-      this._hydrateTrackLyrics(tracks);
       this._player.playTracksAt(tracks, parseInt(index, 10) || 0,
         parseInt(positionMs, 10) || 0, !!paused);
     });
@@ -1890,6 +1878,9 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
     ipcMain.handle('set_automix', (_e, enabled) => {
       this._player.setAutomixEnabled(!!enabled);
+      if (!enabled && this._analysis && typeof this._analysis.cancelAll === 'function') {
+        try { this._analysis.cancelAll(); } catch (_) {}
+      }
     });
     ipcMain.handle('get_automix', () => this._player.automixEnabled);
     ipcMain.handle('set_radical_transitions', (_e, enabled) => {
@@ -1905,7 +1896,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('get_system_accent_color', async () => _getSystemAccentColor());
 
     /* ---------- AutoMix：TrackProfile 档案库 ---------- */
-    ipcMain.handle('get_track_profile', (_e, trackId, version, hash) => {
+    ipcMain.handle('get_track_profile', (_e, trackId, version, hash) => { this._ensureAutoMixInfra();
       if (!this._profiles || !trackId) return null;
       try {
         return this._profiles.get(trackId, version, hash);
@@ -1915,7 +1906,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
     });
 
-    ipcMain.handle('save_track_profile', (_e, trackId, version, hash, costMs, profile) => {
+    ipcMain.handle('save_track_profile', (_e, trackId, version, hash, costMs, profile) => { this._ensureAutoMixInfra();
       if (!this._profiles || !trackId || !profile) return false;
       try {
         return this._profiles.set(trackId, version, hash, costMs, profile);
@@ -1925,23 +1916,23 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
     });
 
-    ipcMain.handle('delete_track_profile', (_e, trackId) => {
+    ipcMain.handle('delete_track_profile', (_e, trackId) => { this._ensureAutoMixInfra();
       if (!this._profiles || !trackId) return false;
       try { this._profiles.delete(trackId); return true; } catch { return false; }
     });
 
-    ipcMain.handle('profile_stats', () => {
+    ipcMain.handle('profile_stats', () => { this._ensureAutoMixInfra();
       if (!this._profiles) return { entries: 0, bytes: 0, available: false };
       const s = this._profiles.stats();
       return { entries: s.entries, bytes: s.bytes, available: true };
     });
 
-    ipcMain.handle('prune_track_profiles', (_e, version) => {
+    ipcMain.handle('prune_track_profiles', (_e, version) => { this._ensureAutoMixInfra();
       if (!this._profiles) return 0;
       try { return this._profiles.pruneOtherVersions(version); } catch { return 0; }
     });
 
-    ipcMain.handle('analyze_track_profile', async (_e, trackId, filePath, meta) => {
+    ipcMain.handle('analyze_track_profile', async (_e, trackId, filePath, meta) => { this._ensureAutoMixInfra();
       if (!this._analysis) return null;
       try {
         return await this._analysis.analyze(trackId, filePath, meta || {});
@@ -1951,12 +1942,12 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
     });
 
-    ipcMain.handle('analysis_stats', () => {
+    ipcMain.handle('analysis_stats', () => { this._ensureAutoMixInfra();
       if (!this._analysis) return { available: false };
       return Object.assign({ available: true, version: PROFILE_VERSION }, this._analysis.stats());
     });
 
-    ipcMain.handle('render_automix_transition', async (_e, payload) => {
+    ipcMain.handle('render_automix_transition', async (_e, payload) => { this._ensureAutoMixInfra();
       if (!this._automixRender) return null;
       try {
         return await this._automixRender.render(payload);
@@ -1973,7 +1964,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       try { return this._automixRender.cancel(renderId); } catch (_) { return false; }
     });
 
-    ipcMain.handle('plan_automix_transition', async (_e, payload) => {
+    ipcMain.handle('plan_automix_transition', async (_e, payload) => { this._ensureAutoMixInfra();
       if (!this._automixPlan) return null;
       const p = payload || {};
       try {
@@ -1986,7 +1977,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
     });
 
-    ipcMain.handle('plan_automix_transitions', async (_e, payload) => {
+    ipcMain.handle('plan_automix_transitions', async (_e, payload) => { this._ensureAutoMixInfra();
       if (!this._automixPlan) return null;
       const p = payload || {};
       try {
@@ -2002,6 +1993,11 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('cancel_automix_plan', async (_e, requestKey) => {
       if (!this._automixPlan || typeof this._automixPlan.cancel !== 'function') return false;
       try { return this._automixPlan.cancel(requestKey); } catch (_) { return false; }
+    });
+
+    ipcMain.handle('cancel_automix_profiles', () => {
+      if (!this._analysis || typeof this._analysis.cancelAll !== 'function') return false;
+      try { this._analysis.cancelAll(); return true; } catch (_) { return false; }
     });
 
     ipcMain.handle('compute_color_theme', async (_e, payload) => {
@@ -2831,7 +2827,9 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
     ipcMain.handle('get_player_state', () => {
       return _dump({
-        current_track: this._player.currentTrack,
+        current_track: this._player.getCurrentTrackWithLyrics
+          ? this._player.getCurrentTrackWithLyrics()
+          : this._player.currentTrack,
         state: this._player.state,
         position: this._player.position,
         duration: this._player.duration,
@@ -3560,6 +3558,22 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       try { this._automixPlan.dispose(); } catch { }
       this._automixPlan = null;
     }
+    if (this._automixRender && typeof this._automixRender.dispose === 'function') {
+      try { this._automixRender.dispose(); } catch { }
+      this._automixRender = null;
+    }
+    if (this._analysis && typeof this._analysis.dispose === 'function') {
+      try { this._analysis.dispose(); } catch { }
+      this._analysis = null;
+    }
+    this._profiles = null;
+    this._aliasQueued = null;
+    this._aliasQueue = [];
+    this._aliasMiss = null;
+    this._allTracksJson = null;
+    this._albumsJson = null;
+    this._artistsJson = null;
+    this._foldersJson = null;
     if (this._theme) {
       try { this._theme.dispose(); } catch { }
       this._theme = null;

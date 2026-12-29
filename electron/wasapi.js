@@ -34,8 +34,9 @@ function _loadDll() {
   if (_lib) return true;
 
   const candidates = [
-    path.join(__dirname, 'bin', PLATFORM_SUBDIR, LIB_NAME),
+    // 优先根文件：本地 zig build copy-legacy 会更新它；平台子目录旧 DLL 可能在运行中被占用
     path.join(__dirname, 'bin', LIB_NAME),
+    path.join(__dirname, 'bin', PLATFORM_SUBDIR, LIB_NAME),
     path.join(__dirname, '..', 'native', 'zig-out', 'bin', LIB_NAME),
   ];
   if (!IS_WIN) {
@@ -82,6 +83,7 @@ function _loadDll() {
     ['ca_close',                   'void   ca_close()'],
     ['ca_enumerate_devices',       'char * ca_enumerate_devices()'],
     ['ca_free_string',             'void   ca_free_string(void *str)'],
+    ['ca_probe_audio',             'int32  ca_probe_audio(const char *path, uint8 *out, uint32 cap)'],
   ];
 
   try {
@@ -96,6 +98,20 @@ function _loadDll() {
   }
 
   return true;
+}
+
+// 原生轻量容器探测（Zig）：免 ffprobe 进程，返回 { codec, sampleRate, channels, bits, bitrate, durationMs }
+function _probeNativeAudio(filePath) {
+  if (!filePath || !_loadDll()) return null;
+  try {
+    if (!_f.ca_probe_audio) return null;
+    const buf = Buffer.alloc(2048);
+    const n = _f.ca_probe_audio(filePath, buf, buf.length);
+    if (n <= 0) return null;
+    return JSON.parse(buf.toString('utf8', 0, n));
+  } catch (e) {
+    return null;
+  }
 }
 
 let _ffmpegPath = null, _ffprobePath = null;
@@ -1014,6 +1030,15 @@ class NativeRenderer extends EventEmitter {
   }
 
   _runProbe(filePath) {
+    // 先走 Zig 原生探测（FLAC/WAV/MP3/OGG/MP4 容器直接读头部/尾部），拿不到再回退 ffprobe
+    const native = _probeNativeAudio(filePath);
+    if (native && native.durationMs > 0 && native.channels > 0) {
+      return Promise.resolve({
+        durationMs: native.durationMs,
+        channels: native.channels,
+        layout: normalizeLayout('', native.channels),
+      });
+    }
     const probe = _findFFprobe();
     if (!probe) return Promise.resolve({ durationMs: 0, channels: 0, layout: '' });
     return new Promise((resolve) => {
@@ -1296,6 +1321,12 @@ class NativeRenderer extends EventEmitter {
     this._paused = false;
     this._seekOffsetMs = 0;
     this._dummyMode = false;
+    // 明确断开实例级引用，释放探测缓存与解码池
+    if (this._probeCache) this._probeCache.clear();
+    this._decoder = null;
+    this._currentFilePath = null;
+    this._nextFilePath = null;
+    this._feeds = { main: this._makeFeed('main'), next: this._makeFeed('next') };
   }
 }
 
@@ -1306,4 +1337,5 @@ module.exports = {
   SHARE_EXCLUSIVE,
   findFFmpeg: _findFFmpeg,
   findFFprobe: _findFFprobe,
+  probeAudioNative: _probeNativeAudio,
 };

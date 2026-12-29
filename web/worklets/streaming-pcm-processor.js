@@ -44,6 +44,7 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
     this._ended = false;
     this._flowPaused = false;
     this._paused = false;
+    this._destroyed = false; // 收到 destroy 后 process 返回 false，释放节点驻留的环形缓冲
     this._resumeAtTime = 0;   // 音频时钟上的预定起播时刻（0 表示立即）
 
     this._consumedFrames = 0;
@@ -85,6 +86,22 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
 
   _onMessage(data) {
     switch (data.type) {
+      // 节点被替换/销毁时走这里：主动结束 processor 并立即释放环形缓冲等大对象。
+      // 只做 disconnect + port.close 的话，旧 AudioWorkletNode 会一直驻留
+      // （实测每切一首歌 +1 个 worklet 节点、约 0.6MB 缓冲，内存只增不减）。
+      case 'destroy': {
+        this._destroyed = true;
+        this._paused = true;
+        this._ended = false;
+        this._flowPaused = false;
+        this._buf = null;
+        this._dsp = null;
+        this._spatial = null;
+        this._planar = null;
+        this._pullFn = null;
+        try { this.port.onmessage = null; } catch (e) {  }
+        break;
+      }
       case 'pcm': {
         this._append(new Float32Array(data.samples));
         break;
@@ -304,6 +321,7 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs) {
+    if (this._destroyed) return false;
     const output = outputs[0];
     if (!output || output.length < 2) return true;
 

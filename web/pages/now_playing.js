@@ -332,6 +332,7 @@ let _lyricsCascadePlaying = false;
   var _videoBgGen = 0;
 
   var _beatRafId = 0;
+  var _bgSyncLastAt = 0;
   var _beatPulse = 0;
   var _beatLevel = 0;        // 当前帧混合能量（0..1），Logo 彩蛋的 amplitude container 用
   var _beatSpecBass = 0;
@@ -501,9 +502,15 @@ let _lyricsCascadePlaying = false;
       return;
     }
 
-    // 网格背景只在真正可见时跑（视频背景 / 亚克力 / 纯色 / Logo 彩蛋都会让它让位）
-    _syncMeshBg();
-    _syncMaterialBg();
+    // 背景启停状态在 _syncBgActivity / 视频回调里已经统一同步过；
+    // 循环里按 500ms 低频兜底检查即可，不再每帧做一遍 DOM 查询与 class 判定。
+    var nowT = performance.now();
+    if (nowT - _bgSyncLastAt >= 500) {
+      _bgSyncLastAt = nowT;
+      // 网格背景只在真正可见时跑（视频背景 / 亚克力 / 纯色 / Logo 彩蛋都会让它让位）
+      _syncMeshBg();
+      _syncMaterialBg();
+    }
 
     // 窗口在后台时不做包络与频谱计算，回到前台再继续
     if (_isBackground()) _stopBeatLoop();
@@ -522,7 +529,6 @@ let _lyricsCascadePlaying = false;
     }
 
     // 帧间隔按真实时间取：丢帧或高刷都不会改变包络的时间常数
-    var nowT = performance.now();
     var dt = _beatLastTickT ? (nowT - _beatLastTickT) : 16.7;
     if (dt > 64) dt = 64;             // 长时间挂起后不要一步跳到底
     _beatLastTickT = nowT;
@@ -1274,6 +1280,8 @@ let _lyricsCascadePlaying = false;
             var cur = App.state && App.state.currentTrack;
             if (cur && cur.id) _loadDynamicCover(cur);
           }
+          // 视频背景让位/恢复时立刻同步网格/材料背景的启停
+          _syncBgActivity();
         },
       });
       _videoBg.setEnabled(_videoBgEnabled);
@@ -1985,8 +1993,10 @@ let _lyricsCascadePlaying = false;
       App.state.currentDominantRgb = null;
       _setBgCover(null);
     };
-    // preserveAspect：主封面保留原始宽高比，不裁切
-    App.utils.loadCover(els.coverImg, track.id, 800, { preserveAspect: true });
+    // preserveAspect：主封面保留原始宽高比，不裁切；尺寸按实际展示宽度×DPR 请求，
+    // 侧栏小图不再为了全窗口视图一直解码 800px 大图。
+    _npCoverReqSize = _npCoverTargetSize();
+    App.utils.loadCover(els.coverImg, track.id, _npCoverReqSize, { preserveAspect: true });
   }
 
   function _ensureDynamicVideo() {
@@ -2103,9 +2113,29 @@ let _lyricsCascadePlaying = false;
     _loadMainCover(track);
     els.coverImg.style.display = '';
     els.coverIcon.style.display = 'none';
-    _setBgCover(window.coverUrl ? window.coverUrl(track.id, 384) : null);
+    _setBgCover(window.coverUrl ? window.coverUrl(track.id, 256) : null);
     if (!_dynamicCoverActive) _loadDynamicCover(track);
   };
+
+  var _npCoverReqSize = 0;
+
+  function _npCoverTargetSize() {
+    var wrap = els.coverImg && els.coverImg.closest ? els.coverImg.closest('.np-cover-wrap') : null;
+    var w = wrap ? wrap.getBoundingClientRect().width : 0;
+    if (!(w > 40)) w = 260;
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    var px = Math.ceil(w * dpr);
+    return Math.max(192, Math.min(800, Math.ceil(px / 64) * 64));
+  }
+
+  function _syncNpCoverSize() {
+    var track = App.state && App.state.currentTrack;
+    if (!track || !track.has_cover || !els.coverImg) return;
+    var size = _npCoverTargetSize();
+    if (size === _npCoverReqSize) return;
+    _npCoverReqSize = size;
+    App.utils.loadCover(els.coverImg, track.id, size, { preserveAspect: true });
+  }
 
   function _applyTrack(track) {
     // 直接落内容就作废还在路上的飞入动画，否则它的收尾会用旧曲目盖回来。
@@ -2187,7 +2217,7 @@ let _lyricsCascadePlaying = false;
       }
       els.coverImg.style.display = '';
       els.coverIcon.style.display = 'none';
-      _setBgCover(window.coverUrl ? window.coverUrl(track.id, 384) : null);
+      _setBgCover(window.coverUrl ? window.coverUrl(track.id, 256) : null);
     } else {
       els.coverImg.style.display = 'none';
       els.coverIcon.style.display = '';
@@ -2344,7 +2374,8 @@ let _lyricsCascadePlaying = false;
   // 换到有歌词的曲目时自动切回双栏歌词。
   function _applyAutoContentMode(track) {
     if (!track || !track.lyrics) return;
-    var key = track.id + '\n' + track.lyrics;
+    // 只用曲目 ID + 歌词长度做判定键：不把整段歌词文本拼进长期存活的状态里
+    var key = track.id + '\n' + track.lyrics.length;
     if (key === _autoContentModeKey) return;
     _autoContentModeKey = key;
     if (/纯音乐|純音樂/.test(track.lyrics)) {
@@ -2369,6 +2400,8 @@ let _lyricsCascadePlaying = false;
     _lyricScrollEls = null;
     _miniLrcClear();
     lyricsTimeOffset = 0;
+    // 切歌或无歌词时释放上一首的判定键，避免旧曲目被判定状态拖住
+    if (!track || !track.lyrics || _lyricsTrackId !== track.id) _autoContentModeKey = '';
     _lyricsTrackId = track ? track.id : null;
     interludes = [];
     _activeInterlude = null;
@@ -5701,7 +5734,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     var id = (track && track.has_cover) ? track.id : '';
     if (id === _eggCoverId) return;
     _eggCoverId = id;
-    if (id && window.coverUrl) el.style.setProperty('--egg-cover', 'url("' + window.coverUrl(id, 800) + '")');
+    if (id && window.coverUrl) el.style.setProperty('--egg-cover', 'url("' + window.coverUrl(id, 256) + '")');
     else el.style.removeProperty('--egg-cover');
   }
 
@@ -6065,6 +6098,8 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
         els.panels.forEach(function (p) { if (p.classList.contains('active')) anyActive = true; });
         if (!anyActive) switchTab('info', false);
       }
+      // 全窗口/侧栏切换后按新的封面展示尺寸重新索取对应分辨率的封面
+      _syncNpCoverSize();
       _resyncLyricsScroll();
     }, reduced ? 60 : _MORPH_MS + 50));
   }

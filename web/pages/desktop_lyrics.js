@@ -408,6 +408,7 @@
   }
 
   function needsTick() {
+    if (document.hidden) return false;
     if (!clock.playing) return false;
     if (words && words.length) return true;
     if (motionReduced()) return false;
@@ -600,6 +601,9 @@
   dock.addEventListener('mousedown', function (e) { e.stopPropagation(); });
 
   window.addEventListener('resize', scheduleMeasure);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { scheduleMeasure(); scheduleTick(); }
+  });
 
   if (api && typeof api.onDesktopLyrics === 'function') {
     api.onDesktopLyrics(function (msg) {

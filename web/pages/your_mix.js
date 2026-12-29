@@ -234,6 +234,8 @@
     `;
   }
 
+  var _railCleanups = [];
+
   function _initRail(railId) {
     var rail = document.getElementById(railId);
     if (!rail) return;
@@ -256,15 +258,28 @@
       wrap.classList.toggle('has-more', over && !atEnd);
     }
 
-    prev.addEventListener('click', function () { rail.scrollLeft -= step(); });
-    next.addEventListener('click', function () { rail.scrollLeft += step(); });
+    function onPrev() { rail.scrollLeft -= step(); }
+    function onNext() { rail.scrollLeft += step(); }
+
+    prev.addEventListener('click', onPrev);
+    next.addEventListener('click', onNext);
     rail.addEventListener('scroll', sync, { passive: true });
+    var ro = null;
     if (window.ResizeObserver) {
-      var ro = new ResizeObserver(sync);
+      ro = new ResizeObserver(sync);
       ro.observe(rail);
     }
     requestAnimationFrame(sync);
     rail._ymSync = sync;
+    // 离开页面时主动断开观察器与监听：ResizeObserver 会强引用被观察的旧 rail，
+    // 不 disconnect 会把整页旧 DOM（卡片、按钮、着色等）一起留在内存里。
+    _railCleanups.push(function () {
+      if (ro) ro.disconnect();
+      rail.removeEventListener('scroll', sync);
+      prev.removeEventListener('click', onPrev);
+      next.removeEventListener('click', onNext);
+      rail._ymSync = null;
+    });
   }
 
   function _syncRail(railId) {
@@ -337,7 +352,7 @@
       var key = t.album ? String(t.album) + '|' + String(t.album_artist || t.artist || '') : String(t.id);
       if (seen[key]) continue;
       seen[key] = true;
-      covers.push(window.coverUrl(t.id, size || 512));
+      covers.push(window.coverUrl(t.id, size || 384));
     }
     return covers;
   }
@@ -384,7 +399,7 @@
         name: exName,
         tracks: _exploreData.tracks,
         subtitle: _exploreData.subtitle || '',
-        coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 512),
+        coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 384),
         mix: { type: 'explore', name: exName, subtitle: _exploreData.subtitle || '', tracks: _exploreData.tracks }
       });
     }
@@ -422,7 +437,7 @@
       name: m.name,
       subtitle: m.subtitle || '',
       tracks: m.tracks || [],
-      coverHTML: _buildMixArt(m, 512),
+      coverHTML: _buildMixArt(m, 384),
       mix: m
     };
   }
@@ -434,7 +449,7 @@
       name: r.name,
       subtitle: r.subtitle || '',
       tracks: r.tracks || [],
-      coverHTML: _buildMixArt(fakeMix, 512),
+      coverHTML: _buildMixArt(fakeMix, 384),
       mix: { type: 'recommend', name: r.name, subtitle: r.subtitle || '', tracks: r.tracks || [] }
     };
   }
@@ -528,7 +543,7 @@
       name: exName,
       tracks: _exploreData.tracks,
       subtitle: _exploreData.subtitle || '',
-      coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 512),
+      coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 384),
       mix: { type: 'explore', name: exName, subtitle: _exploreData.subtitle || '', tracks: _exploreData.tracks }
     }));
     _syncRail('ym-explore-rail');
@@ -568,7 +583,7 @@
 
     var tracks = mix.tracks || [];
     var cfg = _mixTypeConfig[mix.type] || { icon: 'auto_awesome', label: 'yourMix.exploreBadge' };
-    var coverHTML = _buildMixArt(mix, 512);
+    var coverHTML = _buildMixArt(mix, 384);
     var detailSub = (mix.subtitle ? mix.subtitle + ' · ' : '') + App.i18n.t('music.trackCount', { count: tracks.length });
 
     container.innerHTML = `
@@ -858,9 +873,49 @@
     }
   };
 
+  var _historyRefreshTimer = 0;
+  var _historyRefreshToken = 0;
+
+  // 播放历史变化（每切一首歌都会来）只增量刷新「最近播放」与统计，
+  // 不重建精选/每日合集整排卡片：那会连带 34 张卡片（含内联 SVG 封面）
+  // 的整棵 DOM、卡片取色画布和全部监听器一起重新生成，切歌越多越卡。
+  function _refreshHistoryLive() {
+    if (_historyRefreshTimer) return;
+    _historyRefreshTimer = setTimeout(function () {
+      _historyRefreshTimer = 0;
+      if (!document.getElementById('ym-mix-rail')) return;
+      var token = ++_historyRefreshToken;
+      Promise.all([
+        App.utils.call('get_play_history', 500),
+        App.utils.call('get_play_stats'),
+      ]).then(function (results) {
+        if (token !== _historyRefreshToken) return;
+        if (!document.getElementById('ym-mix-rail')) return;  // 已离开主页
+        try {
+          _historyTracks = JSON.parse(results[0]);
+          _stats = JSON.parse(results[1]);
+        } catch (e) { return; }
+        _renderRecent();
+        _renderStats();
+      }).catch(function () {});
+    }, 400);
+  }
+
+  page.releaseMemory = function () {
+    if (_historyRefreshTimer) {
+      clearTimeout(_historyRefreshTimer);
+      _historyRefreshTimer = 0;
+    }
+    _historyRefreshToken++;
+    for (var i = 0; i < _railCleanups.length; i++) {
+      try { _railCleanups[i](); } catch (e) {  }
+    }
+    _railCleanups = [];
+  };
+
   page.onHistoryChanged = function () {
     if (document.getElementById('ym-mix-rail')) {
-      _loadData();
+      _refreshHistoryLive();
     }
   };
 

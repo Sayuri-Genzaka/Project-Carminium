@@ -69,9 +69,12 @@
     }
   }
 
+  function _capMap(map, max) {
+    while (map.size > max) map.delete(map.keys().next().value);
+  }
+
   const _cache = new Map();
   const _pending = new Map();
-  const _tinted = new Set();
   const _artCache = new Map();
   const _artPending = new Map();
 
@@ -122,7 +125,7 @@
     img.decoding = 'async';
     img.onload = function () {
       const rgb = extractArtColor(img);
-      if (rgb) _artCache.set(url, rgb);
+      if (rgb) _artCache.set(url, rgb); _capMap(_artCache, 300);
       const cbs = _artPending.get(url) || [];
       _artPending.delete(url);
       cbs.forEach(function (fn) { fn(rgb); });
@@ -138,11 +141,18 @@
   function applyCardColor(url, card, isDark) {
     if (!url || !card) return;
 
+    // 取色是异步的：用弱引用指向卡片，避免图片加载期间页面重渲染后，
+  // 待取色回调把已卸载的旧卡片（及其监听器/子树）强引用住。
+    const cardRef = typeof WeakRef === 'function'
+      ? new WeakRef(card)
+      : { deref: function () { return card; } };
     const paint = function (rgb) {
       if (!rgb) return;
+      const liveCard = cardRef.deref();
+      if (!liveCard || !liveCard.isConnected) return;
 
-      card.dataset.ymRgb = JSON.stringify(rgb);
-      _paint(card, rgb, isDark);
+      liveCard.dataset.ymRgb = JSON.stringify(rgb);
+      _paint(liveCard, rgb, isDark);
     };
 
     if (_cache.has(url)) { paint(_cache.get(url)); return; }
@@ -154,7 +164,7 @@
     img.decoding = 'async';
     img.onload = function () {
       const rgb = extractDominant(img);
-      if (rgb) _cache.set(url, rgb);
+      if (rgb) _cache.set(url, rgb); _capMap(_cache, 300);
       const cbs = _pending.get(url) || [];
       _pending.delete(url);
       cbs.forEach(function (cb) { cb(rgb); });
@@ -170,7 +180,6 @@
   function tintCards(root, isDark) {
     if (!root) return;
     root.querySelectorAll('.ym-card').forEach(function (card) {
-      _tinted.add(card);
       if (card.dataset.ymTinted === '1') return;
       card.dataset.ymTinted = '1';
 
@@ -290,13 +299,13 @@
 
   function retint() {
     const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-    _tinted.forEach(function (card) {
-      if (!card.isConnected) { _tinted.delete(card); return; }
+    // 只重涂当前仍在 DOM 里的卡片：旧卡片已随页面重渲染卸载，
+    // 这里不能再持有一份强引用集合把它们（及其监听器/子树）钉在内存里。
+    document.querySelectorAll('.ym-card[data-ym-rgb]').forEach(function (card) {
       const src = card.dataset.ymRgb;
-      if (src) {
-        const covL = card.dataset.ymCovL ? parseFloat(card.dataset.ymCovL) : undefined;
-        try { _paint(card, JSON.parse(src), isDark, covL); } catch (e) {  }
-      }
+      if (!src) return;
+      const covL = card.dataset.ymCovL ? parseFloat(card.dataset.ymCovL) : undefined;
+      try { _paint(card, JSON.parse(src), isDark, covL); } catch (e) {  }
     });
   }
 

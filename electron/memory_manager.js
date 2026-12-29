@@ -11,7 +11,7 @@ const RSS_CRITICAL_MB = process.platform === 'darwin' ? 800 : 480;
 const MONITOR_NORMAL_MS = 20_000;
 const MONITOR_ELEVATED_MS = 10_000;
 const MONITOR_CRITICAL_MS = 5_000;
-const CLEANUP_INTERVAL_MS = 30_000;
+const CLEANUP_INTERVAL_MS = 20_000;
 const EMERGENCY_REPEAT_MS = 60_000;
 const RENDERER_REPORT_TIMEOUT_MS = 90_000;
 // 进程内存日志：启动一分钟后首次，此后每十分钟一次
@@ -55,6 +55,17 @@ class MemoryManager {
 
   start() {
     if (this._monitorTimer) return;
+    if (!this._gc) {
+      // 主进程 Node 没有 --expose-gc 时，用 v8/vm 拿到 GC 入口；
+      // 周期性 _runCleanup 因此能真正回收主线程 JS 堆，让基准内存呈锯齿回落。
+      try {
+        const v8 = require('v8');
+        const vm = require('vm');
+        v8.setFlagsFromString('--expose_gc');
+        const candidate = vm.runInNewContext('gc');
+        if (typeof candidate === 'function') this._gc = candidate;
+      } catch (_) {}
+    }
     this._scheduleMonitor(MONITOR_NORMAL_MS);
     this._cleanupTimer = setInterval(() => this._runCleanup(), CLEANUP_INTERVAL_MS);
     this._startMetricsLog();

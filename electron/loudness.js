@@ -106,6 +106,10 @@ class LoudnessAnalyzer {
     }
 
     const promise = new Promise((resolve) => {
+      while (this._queue.length >= 16) {
+        const dropped = this._queue.shift();
+        try { dropped.resolve(null); } catch (_) {}
+      }
       this._queue.push({ key, filePath, resolve });
       this._pump();
     });

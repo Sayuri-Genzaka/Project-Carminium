@@ -156,6 +156,14 @@
     if (!overlayEl || overlayEl.style.display === 'none') { _hideSubmenu(); return; }
     _vocalUi = null;
     _hideSubmenu();
+    // 清掉已随菜单/子菜单卸载的取色等待节点引用
+    if (_tintPending && _tintPending.size) {
+      _tintPending.forEach(function (nodes, key) {
+        var live = (nodes || []).filter(function (n) { return n && n.isConnected; });
+        if (live.length) _tintPending.set(key, live);
+        else _tintPending.delete(key);
+      });
+    }
     document.dispatchEvent(new CustomEvent('context-menu-closed'));
     // 关闭时真控件的展开态会立刻变（aria-expanded=false），快照要跟上，
     // 否则缩回结束交接的那一刻按钮底色会跳一下
@@ -891,6 +899,9 @@
       try { rgb = App.utils.extractDominantColor(img); } catch (e) { rgb = null; }
       var hsl = rgb ? _tintHsl(rgb) : '';
       _tintCache.set(url, hsl);
+      while (_tintCache.size > 120) {
+        _tintCache.delete(_tintCache.keys().next().value);
+      }
       (_tintPending.get(url) || []).forEach(function (node) {
         if (node && hsl) node.style.setProperty('--mdx-tint', hsl);
       });

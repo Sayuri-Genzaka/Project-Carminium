@@ -106,6 +106,23 @@ class AutomixRenderService {
     return promise;
   }
 
+  dispose() {
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+    const err = new Error('render service disposed');
+    for (const job of this._pending.values()) {
+      try { job.reject(err); } catch (_) {}
+    }
+    this._pending.clear();
+    const w = this._worker;
+    this._worker = null;
+    if (w) {
+      try { w.terminate(); } catch (_) {}
+    }
+  }
+
   cancel(renderId) {
     if (!renderId) return false;
     let found = false;

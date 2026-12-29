@@ -40,7 +40,14 @@ async function run(msg) {
 }
 
 parentPort.on('message', async (msg) => {
-  if (!msg || msg.type !== 'analyze') return;
+  if (!msg) return;
+  if (msg.type === 'cancel') {
+    if (source && typeof source.cancel === 'function') {
+      try { source.cancel(); } catch (_) {}
+    }
+    return;
+  }
+  if (msg.type !== 'analyze') return;
   try {
     const profile = await run(msg);
     parentPort.postMessage({ id: msg.id, profile: profile });

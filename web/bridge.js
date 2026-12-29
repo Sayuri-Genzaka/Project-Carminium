@@ -78,9 +78,18 @@
 
   window.coverUrl = function (trackId, size) {
     var url = window.__coverBase + '/cover/' + trackId;
-    if (size && size !== 'default' && size !== 'auto') {
-      url += '?size=' + encodeURIComponent(String(size));
+    // 未指定尺寸时也请求 300px 缩略图，避免后端把原始大图发给前端解码占内存；
+    // max/original 也由后端封顶（1024），数值尺寸限制在 32..1024。
+    var dim;
+    if (size === 'max' || size === 'original') {
+      dim = 'original';
+    } else {
+      var n = parseInt(size, 10);
+      if (!isFinite(n) || n <= 0) n = 300;
+      n = Math.max(32, Math.min(1024, n));
+      dim = String(n);
     }
+    url += '?size=' + encodeURIComponent(dim);
     return url;
   };
 

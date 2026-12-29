@@ -9,6 +9,12 @@
   let filterStr = '';
   let searchText = '';
 
+  page.releaseMemory = function () {
+    allHistory = [];
+    filterStr = '';
+    searchText = '';
+  };
+
   page.render = function (container) {
     container.innerHTML = `
       <div class="page-top">

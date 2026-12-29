@@ -1145,7 +1145,16 @@
 
 
   function _onNavigateOrRender() {
+    // 导航瞬间就把旧页面的焦点元素引用释放掉：旧页面 DOM 此时刚离开文档，
+    // 继续留在 _focusElements 里会让整页节点（例如专辑网格 528 张卡片）
+    // 一直无法回收，直到下一次 rAF / 游戏手柄操作才被替换。
+    _clearFocus();
+    if (!_activeGamepad) {
+      _renderHints();
+      return;
+    }
     requestAnimationFrame(function () {
+      if (!_activeGamepad) { _clearFocus(); _renderHints(); return; }
       _focusElements = _getFocusableElements();
       if (_focusIndex >= _focusElements.length) {
         _focusIndex = -1;
@@ -1159,6 +1168,10 @@
 
 
   function init() {
+    // 组件卸载（页面切换）时主动清空焦点元素强引用，不等下一帧或下一次按键
+    if (window.MemoryManager && window.MemoryManager.onNavigationCleanup) {
+      window.MemoryManager.onNavigationCleanup(function () { _clearFocus(); });
+    }
     window.addEventListener('gamepadconnected', _onGamepadConnected);
     window.addEventListener('gamepaddisconnected', _onGamepadDisconnected);
 
