@@ -114,17 +114,36 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           Write-Host "Fetching BtbN/FFmpeg-Builds latest release..."
+          $ErrorActionPreference = 'Stop'
           $headers = @{
             "User-Agent" = "Carminium-nightly"
             "Authorization" = "Bearer $env:GITHUB_TOKEN"
             "Accept" = "application/vnd.github+json"
           }
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest" -Headers $headers
+          # GitHub's API intermittently answers 5xx ("We couldn't respond to
+          # your request in time" / Unicorn page); treat that as transient and
+          # back off instead of failing the whole build.
+          function Invoke-WithRetry {
+            param([scriptblock]$Action, [string]$What, [int]$MaxAttempts = 5)
+            for ($i = 1; $i -le $MaxAttempts; $i++) {
+              try { return & $Action }
+              catch {
+                $status = $null
+                try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+                $transient = ($null -eq $status) -or ($status -ge 500) -or ($status -eq 429)
+                if (-not $transient -or $i -eq $MaxAttempts) { throw }
+                $delay = [math]::Min(60, 5 * [math]::Pow(2, $i - 1))
+                Write-Host "::warning::$What failed (attempt $i/$MaxAttempts, HTTP $status): $($_.Exception.Message); retrying in ${delay}s"
+                Start-Sleep -Seconds ([int]$delay)
+              }
+            }
+          }
+          $release = Invoke-WithRetry { Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest" -Headers $headers -TimeoutSec 60 } "FFmpeg release lookup"
           $pattern = if ('${{ matrix.arch }}' -eq 'arm64') { 'winarm64-gpl\.zip$' } else { 'win64-gpl\.zip$' }
           $asset = $release.assets | Where-Object { $_.name -match $pattern -and $_.name -notmatch "shared" } | Select-Object -First 1
           if (-not $asset) { throw "No FFmpeg asset found for ${{ matrix.arch }}" }
           Write-Host "Downloading $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MB)..."
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg.zip
+          Invoke-WithRetry { Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg.zip -TimeoutSec 600 } "FFmpeg download"
           Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-temp -Force
           $binDir = Get-ChildItem ffmpeg-temp -Directory | Select-Object -First 1
           Copy-Item "$($binDir.FullName)\bin\ffmpeg.exe" electron\bin\win32\ffmpeg.exe -Force
