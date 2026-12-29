@@ -85,7 +85,7 @@
     updatePosition(position);
   }
   var FLY_OUT_EASE = 'cubic-bezier(0.3, 0, 0.8, 0.15)';
-  var FLY_IN_EASE = 'cubic-bezier(0.3, 1.25, 0.44, 1)';
+  var FLY_IN_EASE = 'cubic-bezier(0.38, 1.21, 0.22, 1)'; // M3E spatial spring default
   var flyGen = 0;
   var flyPendingTrack = null;
   var flyOutAnims = [];
@@ -161,7 +161,7 @@
       return it.el.animate([
         { transform: 'translateY(0)', opacity: 1 },
         { transform: 'translateY(-32%)', opacity: 0 }
-      ], { duration: 170, delay: Math.round(it.delay * 0.4), easing: FLY_OUT_EASE, fill: 'forwards' });
+      ], { duration: 100, delay: Math.round(it.delay * 0.2), easing: FLY_OUT_EASE, fill: 'forwards' });
     });
     flyOutAnims = outAnims;
     Promise.all(outAnims.map(function (a) { return a.finished.catch(function () {}); })).then(function () {
@@ -177,7 +177,7 @@
         it.el.animate([
           { transform: 'translateY(46%)', opacity: 0 },
           { transform: 'translateY(0)', opacity: 1 }
-        ], { duration: 430, delay: it.delay, easing: FLY_IN_EASE, fill: 'backwards' });
+        ], { duration: 280, delay: Math.round(it.delay * 0.5), easing: FLY_IN_EASE, fill: 'backwards' });
       });
     });
   }
@@ -229,6 +229,7 @@
   }
 
   function applySettings(settings) {
+    if (window.Motion) window.Motion.setSetting(settings.reduce_motion === true);
     var lang = settings.language || 'zh-CN';
     if (App.i18n.getLang() !== lang) App.i18n.init(lang);
     App.i18n.applyToDOM();

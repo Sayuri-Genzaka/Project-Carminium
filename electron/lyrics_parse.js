@@ -12,7 +12,7 @@
 
 const LRC_TIME_REGEX = /\[(\d{2}):(\d{2})(?:[.:](\d{2,3}))?\]/g;
 const WORD_TIME_REGEX = /<(\d{2}):(\d{2})[.:](\d{2,3})>([^<]*)/g;
-const LEADING_TAG_REGEX = /^\[(?:s:([^\]]*)|bg)\]\s*/;
+const LEADING_TAG_REGEX = /^\[(?:s:([^\]]*)|bg|rm)\]\s*/;
 
 const CLUSTER_MS = 30;
 const FALLBACK_LINE_MS = 6000;
@@ -82,10 +82,12 @@ function parseLyricLines(lrcText) {
 
     let body = line.slice(lastIdx).trim();
     let isBg = false;
+    let isRoman = false;
     let tag;
     LEADING_TAG_REGEX.lastIndex = 0;
     while ((tag = LEADING_TAG_REGEX.exec(body)) !== null) {
       if (tag[0].charAt(1) === 'b') isBg = true;
+      else if (tag[0].charAt(1) === 'r') isRoman = true;
       body = body.slice(tag[0].length);
     }
 
@@ -93,7 +95,7 @@ function parseLyricLines(lrcText) {
     if (!parsed.text) continue;
 
     for (const t of times) {
-      entries.push({ time: t, text: parsed.text, words: parsed.words, isBg });
+      entries.push({ time: t, text: parsed.text, words: parsed.words, isBg, isRoman });
     }
   }
 
@@ -108,7 +110,9 @@ function parseLyricLines(lrcText) {
       cluster.push(entries[j]);
       j++;
     }
-    const normal = cluster.filter((e) => !e.isBg);
+    // 带 [rm] 标记的行是音译，不参与翻译配对
+    const romanEntries = cluster.filter((e) => !e.isBg && e.isRoman);
+    const normal = cluster.filter((e) => !e.isBg && !e.isRoman);
     const pool = normal.length > 0 ? normal : cluster;
     const head = pool[0];
     const item = { time: head.time, text: head.text, words: head.words };
@@ -116,6 +120,7 @@ function parseLyricLines(lrcText) {
       item.translation = pool[1].text;
       item.translationWords = pool[1].words;
     }
+    if (romanEntries.length > 0) item.romaji = romanEntries[0].text;
     lines.push(item);
     k = j;
   }

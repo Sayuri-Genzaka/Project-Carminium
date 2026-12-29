@@ -19,6 +19,8 @@ try {
 let ProfileStore = null;
 let AnalysisService = null;
 let AutomixRenderService = null;
+let AutomixPlanService = null;
+let ThemeService = null;
 try {
   ({ ProfileStore } = require('./profile_store'));
   ({ AnalysisService } = require('./analysis_service'));
@@ -30,10 +32,20 @@ try {
 } catch (e) {
   console.warn('[bridge] AutomixRenderService not available:', e.message);
 }
+try {
+  ({ AutomixPlanService } = require('./automix_plan_service'));
+} catch (e) {
+  console.warn('[bridge] AutomixPlanService not available:', e.message);
+}
+try {
+  ({ ThemeService } = require('./theme_service'));
+} catch (e) {
+  console.warn('[bridge] ThemeService not available:', e.message);
+}
 
 // 必须与 web/analysis/analyzer.js 的 PROFILE_VERSION 保持一致：
-// v5 起 profile 带 analysisTruncated / edges.*Known（截断分析的尾部证据作废）。
-const PROFILE_VERSION = 5;
+// v6 起 profile 带亚帧拍点、段落角色、相对人声置信度、高频亮度、情绪与响度摘要。
+const PROFILE_VERSION = 6;
 
 let AudioQualityProbe = null;
 let _qualityClassifyFromSuffix = null;
@@ -51,6 +63,14 @@ try {
 const { LibraryWorkerHost } = require('./library_worker_host');
 const { LibraryUpdateWorkerHost } = require('./library_update_worker_host');
 const WindowMaterial = require('./window_material');
+const { DynamicCoverService } = require('./dynamic_cover');
+const fileAssociation = require('./file_association');
+let CastService = null;
+try {
+  ({ CastService } = require('./cast'));
+} catch (e) {
+  console.warn('[bridge] CastService module not available:', e.message);
+}
 
 const _syncingServers = new Set();
 const _syncingWebDAVServers = new Set();
@@ -218,6 +238,165 @@ async function _gitlabCandidate(signal) {
   };
 }
 
+// 当前版本的 GitHub 发布日志：优先按 tag 查（v1.2.3 / 1.2.3 都试），
+// 找不到再从最近 releases 里按版本号匹配。只认 GitHub，失败/未发布交给前端兜底。
+const RELEASE_NOTES_CACHE_MS = 10 * 60 * 1000;
+let _releaseNotesCache = { key: '', at: 0, data: null };
+
+function _pickGithubRelease(rel) {
+  if (!rel || !rel.tag_name) return null;
+  return {
+    tag: String(rel.tag_name),
+    name: String(rel.name || ''),
+    publishedAt: String(rel.published_at || ''),
+    body: String(rel.body || ''),
+    url: String(rel.html_url || (UPDATE_GH_WEB + '/releases')),
+  };
+}
+
+function _decodeXmlEntities(s) {
+  return String(s || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&');
+}
+
+// Atom 里的 content 是转义后的 HTML；转成前端那套极简 Markdown，避免富文本清洗问题。
+function _releaseHtmlToMd(html) {
+  let s = String(html || '');
+  s = s.replace(/<img\b[^>]*>/gi, '');
+  s = s.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, lv, inner) =>
+    '\n' + (lv === '1' ? '# ' : '## ') + inner.trim() + '\n');
+  s = s.replace(/<a\b[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, (_, href, text) => {
+    const url = String(href || '').startsWith('/') ? 'https://github.com' + href : href;
+    return '[' + text.replace(/<[^>]+>/g, '').trim() + '](' + url + ')';
+  });
+  s = s.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_, t) => '`' + t.replace(/<[^>]+>/g, '') + '`');
+  s = s.replace(/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi, '**$2**');
+  s = s.replace(/<(em|i)\b[^>]*>([\s\S]*?)<\/\1>/gi, '$2');
+  s = s.replace(/<li\b[^>]*>/gi, '\n- ');
+  s = s.replace(/<\/li>/gi, '\n');
+  s = s.replace(/<\/(ul|ol)>/gi, '\n');
+  s = s.replace(/<blockquote\b[^>]*>([\s\S]*?)<\/blockquote>/gi, (_, inner) =>
+    '\n> ' + inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() + '\n');
+  s = s.replace(/<\/p>/gi, '\n');
+  s = s.replace(/<br\s*\/?>/gi, '\n');
+  s = s.replace(/<\/(div|tr|table|section)>/gi, '\n');
+  s = s.replace(/<[^>]+>/g, '');
+  s = _decodeXmlEntities(s);
+  return s.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function _parseAtomReleases(xml) {
+  const entries = [];
+  const entryRe = /<entry\b[\s\S]*?<\/entry>/gi;
+  let block;
+  while ((block = entryRe.exec(String(xml || '')))) {
+    const raw = block[0];
+    const idm = raw.match(/<id>([\s\S]*?)<\/id>/i);
+    const linkm = raw.match(/<link[^>]*rel="alternate"[^>]*href="([^"]+)"/i) ||
+      raw.match(/<link[^>]*href="([^"]+)"/i);
+    const updatedm = raw.match(/<updated>([\s\S]*?)<\/updated>/i);
+    const titlem = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const contentm = raw.match(/<content[^>]*>([\s\S]*?)<\/content>/i);
+
+    let tag = '';
+    if (idm) {
+      const id = _decodeXmlEntities(idm[1]).trim();
+      const slash = id.lastIndexOf('/');
+      if (slash >= 0) tag = id.slice(slash + 1);
+    }
+    let url = linkm ? _decodeXmlEntities(linkm[1]) : UPDATE_GH_WEB + '/releases';
+    if (!tag && linkm) {
+      const um = linkm[1].match(/\/releases\/tag\/([^/?#]+)/);
+      if (um) tag = decodeURIComponent(um[1]);
+    }
+    entries.push({
+      tag,
+      name: _decodeXmlEntities(titlem ? titlem[1] : '').trim(),
+      publishedAt: updatedm ? updatedm[1].trim() : '',
+      url,
+      html: _decodeXmlEntities(contentm ? contentm[1] : ''),
+    });
+  }
+  return entries;
+}
+
+async function _githubReleaseFromAtom(clean, signal) {
+  const headers = {
+    'User-Agent': 'Carminium/' + (_readVersionInfo().version || '0.0.0'),
+    Accept: 'application/atom+xml, application/xml',
+  };
+  const resp = await net.fetch(UPDATE_GH_WEB + '/releases.atom', { headers, signal });
+  if (!resp.ok) throw new Error('http_' + resp.status);
+  const xml = await resp.text();
+  const hit = _parseAtomReleases(xml).find(
+    (e) => String(e.tag || '').replace(/^[vV]/, '') === clean
+  );
+  if (!hit) return null;
+  return {
+    tag: hit.tag,
+    name: hit.name,
+    publishedAt: hit.publishedAt,
+    body: _releaseHtmlToMd(hit.html),
+    url: hit.url,
+  };
+}
+
+async function _githubReleaseForVersion(version, signal) {
+  const clean = String(version || '').replace(/^[vV]/, '');
+  if (!clean) return null;
+  const isAbort = (e) => e && (e.name === 'AbortError' || e.name === 'TimeoutError');
+
+  // 先走 releases.atom：不占 API 配额、限流/黑洞网络下通常也能拿到最近 10 个版本
+  try {
+    const link = _childSignal(signal, 5000);
+    try {
+      const rel = await _githubReleaseFromAtom(clean, link.signal);
+      if (rel) return rel;
+    } finally {
+      link.done();
+    }
+  } catch (e) {
+    if (isAbort(e) && signal && signal.aborted) throw e;
+  }
+
+  // 再问 API：覆盖较早的版本（Atom 只带最近 10 条）
+  const jsonHeaders = { Accept: 'application/vnd.github+json' };
+  const tags = ['v' + clean, clean];
+  for (const tag of tags) {
+    const link = _childSignal(signal, 2500);
+    try {
+      const rel = await _getJson(UPDATE_GH_API + '/releases/tags/' + encodeURIComponent(tag), link.signal, jsonHeaders);
+      const picked = _pickGithubRelease(rel);
+      if (picked) return picked;
+    } catch (e) {
+      if (isAbort(e) && signal && signal.aborted) throw e;
+    } finally {
+      link.done();
+    }
+  }
+
+  const link = _childSignal(signal, 3000);
+  try {
+    const list = await _getJson(UPDATE_GH_API + '/releases?per_page=30', link.signal, jsonHeaders);
+    if (Array.isArray(list)) {
+      const hit = list.find((r) => r && String(r.tag_name || '').replace(/^[vV]/, '') === clean);
+      if (hit) return _pickGithubRelease(hit);
+    }
+  } catch (e) {
+    if (isAbort(e) && signal && signal.aborted) throw e;
+  } finally {
+    link.done();
+  }
+  return null;
+}
+
 // 并行问两边，谁先给出更高版本就用谁；全部失败才算失败。
 // 单源超时 8s：GitHub 在部分网络下是黑洞，不能把整个检查拖到 12s。
 // 失败一次就冷却 10 分钟，避免连点几次都被同一个不可达的源拖着。
@@ -330,13 +509,29 @@ class Bridge extends EventEmitter {
     this._player = player;
     this._settings = settings;
     this._coverServer = coverServer;
+    this._dynamicCoverService = new DynamicCoverService(library, settings);
+    if (coverServer && typeof coverServer.setDynamicCoverService === 'function') {
+      coverServer.setDynamicCoverService(this._dynamicCoverService);
+    }
     this._bass = bass;
     this._mainWindow = null;
+    this._openFilesToken = 0;
     this._controlAwaitSeq = 0;
     this._controlAwaitPending = new Map();
     this._floatingWindow = null;
     this._floatingOpening = false;
     this._floatingClosedCallback = null;
+
+    // 全局快捷键（系统级热键）：主进程负责注册/注销，按下后经 bridge 事件交给渲染层执行动作
+    this._globalShortcuts = null;
+    try {
+      const { GlobalShortcutManager } = require('./global_shortcuts');
+      this._globalShortcuts = new GlobalShortcutManager((action, combo) => {
+        try { this._emit('shortcut_action', _dump({ action, combo })); } catch {  }
+      });
+    } catch (e) {
+      console.warn('[bridge] GlobalShortcutManager not available:', e.message);
+    }
 
     // 库工作线程：扫描 + 长列表计算都在这里跑，主进程只中转状态
     this._scanWorker = new LibraryWorkerHost(settings, (status) => {
@@ -368,6 +563,10 @@ class Bridge extends EventEmitter {
     try {
       if (ProfileStore && library && library._db) {
         this._profiles = new ProfileStore(library._db);
+        if (this._profiles.pruneOtherVersions) {
+          const pruned = this._profiles.pruneOtherVersions(PROFILE_VERSION);
+          if (pruned) console.log('[bridge] Pruned old AutoMix profiles:', pruned);
+        }
         console.log('[bridge] ProfileStore ready:', JSON.stringify(this._profiles.stats()));
       }
       if (AnalysisService && this._profiles) {
@@ -395,6 +594,28 @@ class Bridge extends EventEmitter {
       }
     } catch (e) {
       console.warn('[bridge] AutoMix render service init failed:', e.message);
+    }
+
+    this._automixPlan = null;
+    try {
+      if (AutomixPlanService) {
+        this._automixPlan = new AutomixPlanService({
+          log: (m) => console.log('[automix-plan] ' + m),
+        });
+      }
+    } catch (e) {
+      console.warn('[bridge] AutoMix plan service init failed:', e.message);
+    }
+
+    this._theme = null;
+    try {
+      if (ThemeService) {
+        this._theme = new ThemeService({
+          log: (m) => console.log('[theme] ' + m),
+        });
+      }
+    } catch (e) {
+      console.warn('[bridge] Theme service init failed:', e.message);
     }
 
     this._loudness = LoudnessAnalyzer ? new LoudnessAnalyzer() : null;
@@ -459,6 +680,32 @@ class Bridge extends EventEmitter {
       });
     } catch (e) {
       console.warn('[bridge] Memory manager integration failed:', e.message);
+    }
+
+    // 投屏（DLNA）：设备发现、远端 SOAP 控制与局域网媒体服务都在 CastService 里，
+    // 播放器只负责把当前曲目/控制命令委托过去，并把设备状态转回常规播放器事件。
+    this._cast = null;
+    if (CastService) {
+      try {
+        this._cast = new CastService({ library: this._lib, coverServer: this._coverServer });
+        this._cast.on('devices', (payload) => {
+          try { this._emit('cast_devices', _dump(payload)); } catch {  }
+        });
+        this._cast.on('state', (state) => {
+          try { this._emit('cast_state', _dump(state)); } catch {  }
+        });
+        this._cast.on('status', (status) => {
+          if (this._player && this._player.applyCastStatus) this._player.applyCastStatus(status);
+        });
+        this._cast.on('track_ended', () => {
+          if (this._player && this._player.handleCastTrackEnded) this._player.handleCastTrackEnded();
+        });
+        this._cast.on('disconnected', (info) => this._onCastDisconnected(info));
+        if (this._player && this._player.setCastController) this._player.setCastController(this._cast);
+      } catch (e) {
+        console.warn('[bridge] CastService init failed:', e.message);
+        this._cast = null;
+      }
     }
 
     player.on('track_changed', (trackJson) => {
@@ -740,10 +987,22 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     }
   }
 
-  async _ensureVocalModelUrl() {
-    const modelUrl = 'https://huggingface.co/AI4future/RVC/resolve/main/UVR_MDXNET_KARA_2.onnx';
-    const fileName = 'UVR_MDXNET_KARA_2.onnx';
-    const MIN_BYTES = 40 * 1024 * 1024;
+  async _ensureVocalModelUrl(quality) {
+    const mode = (quality === 'performance' || quality === 'quality') ? quality : 'balanced';
+    let model;
+    if (mode === 'quality') {
+      model = {
+        name: 'UVR-MDX-NET-Inst_HQ_3',
+        url: 'https://huggingface.co/Blane187/all_public_uvr_models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx',
+      };
+    } else {
+      model = {
+        name: 'UVR_MDXNET_KARA_2',
+        url: 'https://huggingface.co/AI4future/RVC/resolve/main/UVR_MDXNET_KARA_2.onnx',
+      };
+    }
+    const fileName = model.name + '.onnx';
+    const MIN_BYTES = 30 * 1024 * 1024;
     let dir;
     try {
       const { resolveCacheDir } = require('./cache_dir');
@@ -754,24 +1013,66 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     const file = path.join(dir, fileName);
     try {
       const st = await fs.promises.stat(file);
-      if (st.size > MIN_BYTES) return pathToFileURL(file).href;
+      if (st.size > MIN_BYTES) return { url: pathToFileURL(file).href, model: model.name };
     } catch (_) { }
-    if (this._vocalModelPromise) return this._vocalModelPromise;
-    this._vocalModelPromise = (async () => {
+    if (!this._vocalModelPromises) this._vocalModelPromises = new Map();
+    if (this._vocalModelPromises.has(mode)) return this._vocalModelPromises.get(mode);
+    const promise = (async () => {
       await fs.promises.mkdir(dir, { recursive: true });
-      const resp = await net.fetch(modelUrl, { redirect: 'follow' });
-      if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + resp.statusText);
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length < MIN_BYTES) throw new Error('模型文件不完整');
-      const tmp = file + '.part';
-      await fs.promises.writeFile(tmp, buf);
-      await fs.promises.rename(tmp, file);
-      console.log('[vocal] model cached:', file, buf.length + ' bytes');
-      return pathToFileURL(file).href;
+      const mirrorUrl = model.url.replace('https://huggingface.co/', 'https://hf-mirror.com/');
+      const download = async (url, timeoutMs) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+          const resp = await net.fetch(url, {
+            redirect: 'follow',
+            signal: ctrl.signal,
+          });
+          if (!resp.ok) throw new Error('HTTP ' + resp.status + ' ' + resp.statusText);
+          const tmp = file + '.part';
+          if (resp.body && typeof resp.body.pipe === 'function') {
+            await new Promise((resolve, reject) => {
+              const out = fs.createWriteStream(tmp);
+              resp.body.on('error', reject);
+              out.on('error', reject);
+              out.on('close', resolve);
+              resp.body.pipe(out);
+            });
+          } else {
+            const buf = Buffer.from(await resp.arrayBuffer());
+            await fs.promises.writeFile(tmp, buf);
+          }
+          const st = await fs.promises.stat(tmp);
+          if (st.size < MIN_BYTES) throw new Error('模型文件不完整');
+          return st.size;
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+      const attempts = [
+        [model.url, 15000],
+        [mirrorUrl, 20000],
+        [mirrorUrl, 30000],
+      ];
+      let lastError = null;
+      for (const [url, timeoutMs] of attempts) {
+        try {
+          const size = await download(url, timeoutMs);
+          await fs.promises.rename(file + '.part', file);
+          console.log('[vocal] model cached:', model.name, file, size + ' bytes');
+          return { url: pathToFileURL(file).href, model: model.name };
+        } catch (e) {
+          lastError = e;
+          console.warn('[vocal] model download failed:', model.name, timeoutMs, (e && e.message) || e);
+          try { await fs.promises.unlink(file + '.part'); } catch (_) { }
+        }
+      }
+      throw lastError || new Error('模型下载失败');
     })().finally(() => {
-      this._vocalModelPromise = null;
+      this._vocalModelPromises.delete(mode);
     });
-    return this._vocalModelPromise;
+    this._vocalModelPromises.set(mode, promise);
+    return promise;
   }
 
   _vocalWindowSamples() {
@@ -940,6 +1241,47 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     this._emit('track_changed', trackJson);
   }
 
+  /**
+   * 通过系统「打开方式」/命令行/文件关联传入的文件：解析为临时曲目并立即播放。
+   * 与拖拽共用解析逻辑；连续快速双击多个文件时以最后一次请求为准。
+   *
+   * @param {string[]} paths
+   * @returns {Promise<{ok: boolean, count: number, failed: Array<{path: string, reason: string}>}>}
+   */
+  async playOpenedFiles(paths) {
+    const list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p) : [];
+    if (!list.length) return { ok: false, count: 0, failed: [] };
+    const token = ++this._openFilesToken;
+    let result = { tracks: [], failed: [] };
+    try {
+      result = await this._lib.resolveOpenFiles(list);
+    } catch (e) {
+      console.warn('[bridge] resolveOpenFiles failed:', (e && e.message) || e);
+      result = { tracks: [], failed: list.map((p) => ({ path: p, reason: 'unreadable' })) };
+    }
+    if (token !== this._openFilesToken) {
+      // 已有更新的打开请求：这一批直接作废，避免旧解析结果反过来抢播。
+      return { ok: false, count: 0, failed: [], stale: true };
+    }
+    if (result.tracks.length) {
+      try {
+        // 临时文件队列播完即停（不继承循环设置）
+        this._player.playTracks(result.tracks, 0, { once: true });
+      } catch (e) {
+        console.warn('[bridge] playOpenedFiles play failed:', (e && e.message) || e);
+        result.failed.push(...result.tracks.map((t) => ({ path: t.path || t.id || '', reason: 'unreadable' })));
+        result.tracks = [];
+      }
+    }
+    const report = {
+      ok: result.tracks.length > 0,
+      count: result.tracks.length,
+      failed: result.failed,
+    };
+    try { this._emit('open_files_result', _dump(report)); } catch {  }
+    return report;
+  }
+
   _emitPlaylistsChanged() {
     const payload = _dump(this._lib.getPlaylists());
     this.emit('playlists_changed', payload);
@@ -1060,6 +1402,72 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     this._emit('track_aliases_updated', _dump({ [trackId]: row }));
   }
 
+  _getCastState() {
+    if (!this._cast) {
+      return {
+        connected: false, device: null,
+        status: { state: 'idle', positionMs: 0, durationMs: 0 },
+        devices: [], scanning: false,
+      };
+    }
+    return this._cast.getState();
+  }
+
+  _onCastDisconnected(info) {
+    const player = this._player;
+    // 断开（手动 / 设备掉线）后把曲目与进度接回本机继续播放
+    if (player && player.isCasting) {
+      try { player.exitCastMode({ resume: true }); } catch (e) {
+        console.warn('[bridge] exit cast mode failed:', e.message);
+      }
+    }
+    this._emit('cast_state', _dump(this._getCastState()));
+    if (info && info.reason === 'lost') {
+      this._emit('cast_error', _dump({ code: 'lost', deviceName: (info.device && info.device.name) || '' }));
+    }
+  }
+
+  async _castConnect(deviceId) {
+    const cast = this._cast;
+    const player = this._player;
+    if (!cast) return { ok: false, error: 'unavailable', state: this._getCastState() };
+    if (!cast.findDevice(deviceId)) {
+      return { ok: false, error: 'not_found', state: this._getCastState() };
+    }
+    const track = player ? player.currentTrack : null;
+    const positionMs = player ? (player.position || 0) : 0;
+    const wasPlaying = player ? (player.state === 'playing') : false;
+    try {
+      await cast.connect(deviceId);
+    } catch (e) {
+      return { ok: false, error: (e && e.code) || 'connect_failed', state: this._getCastState() };
+    }
+    try {
+      if (player) {
+        player.enterCastMode();
+        try { cast.setVolume(player.volume); } catch {  }
+        if (track) player.castConnectLoad(track, positionMs, wasPlaying);
+      }
+    } catch (e) {
+      console.warn('[bridge] enter cast mode failed:', e.message);
+      try { await cast.disconnect({ silent: true }); } catch {  }
+      return { ok: false, error: 'connect_failed', state: this._getCastState() };
+    }
+    this._emit('cast_state', _dump(this._getCastState()));
+    return { ok: true, state: this._getCastState() };
+  }
+
+  async _castDisconnect() {
+    const cast = this._cast;
+    if (!cast) return { ok: true, state: this._getCastState() };
+    try {
+      await cast.disconnect();
+    } catch (e) {
+      console.warn('[bridge] cast disconnect failed:', e.message);
+    }
+    return { ok: true, state: this._getCastState() };
+  }
+
   registerIpcHandlers() {
     ipcMain.on('audio_control_reply', (_e, id, value) => {
       const pending = this._controlAwaitPending;
@@ -1131,8 +1539,15 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
 
     // 端侧人声分离模型：首次下载后落盘缓存，后续直接给 worker 本地 file URL，
-    // 避免每次开启都重新从 HuggingFace 拉 50MB 权重。
-    ipcMain.handle('get_vocal_model_url', () => this._ensureVocalModelUrl());
+    // 避免每次开启都重新从 HuggingFace 拉权重。
+    ipcMain.handle('get_vocal_model_url', async (_e, quality) => {
+      const info = await this._ensureVocalModelUrl(quality);
+      return info.url;
+    });
+    ipcMain.handle('get_vocal_model_info', async (_e, quality) => {
+      const info = await this._ensureVocalModelUrl(quality);
+      return _dump(info);
+    });
 
     // 人声分离专用的一路 ffmpeg 解码（流式曲目用），带自己的在途窗口
     ipcMain.handle('vocal_decode_start', (_e, opts) => this._startVocalDecode(opts));
@@ -1206,6 +1621,23 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       return this._queryLibrary('artist_tracks', () => this._lib.getArtistTracks(artist), [artist]);
     });
     ipcMain.handle('search_tracks', (_e, query) => _dump(this._lib.searchTracks(query)));
+    ipcMain.handle('search_tracks_by_lyrics', (_e, query) => _dump(this._lib.searchTracksByLyric(query)));
+
+    ipcMain.handle('get_dynamic_cover', async (_e, trackId) => {
+      try {
+        if (!trackId || !this._dynamicCoverService) return _dump({ available: false });
+        const r = await this._dynamicCoverService.resolve(String(trackId));
+        if (!r || !r.available) return _dump({ available: false });
+        const base = this._coverServer ? this._coverServer.baseUrl : '';
+        return _dump({
+          available: true,
+          source: r.source || '',
+          url: base + '/dynamic-cover/' + encodeURIComponent(String(trackId)),
+        });
+      } catch (e) {
+        return _dump({ available: false });
+      }
+    });
 
     ipcMain.handle('open_folder_dialog', () => {
       this.suspendBusyMonitor();
@@ -1359,6 +1791,24 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('prev_track', () => this._player.prevTrack());
     ipcMain.handle('seek', (_e, positionMs) => this._player.seek(positionMs));
 
+    // 投屏（DLNA）：状态 / 搜索 / 连接 / 断开
+    ipcMain.handle('cast_get_state', () => _dump(this._getCastState()));
+    ipcMain.handle('cast_discover', async () => {
+      try {
+        if (!this._cast) return _dump({ devices: [], scanning: false, error: 'unavailable' });
+        const devices = await this._cast.discover();
+        return _dump({ devices, scanning: false });
+      } catch (e) {
+        return _dump({
+          devices: this._cast ? this._cast.listDevices() : [],
+          scanning: false,
+          error: (e && e.code) || String((e && e.message) || e),
+        });
+      }
+    });
+    ipcMain.handle('cast_connect', async (_e, deviceId) => _dump(await this._castConnect(deviceId)));
+    ipcMain.handle('cast_disconnect', async () => _dump(await this._castDisconnect()));
+
     ipcMain.handle('set_volume', (_e, level) => {
       this._player.setVolume(level);
       this._settings.set('volume', level);
@@ -1395,6 +1845,28 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       this.emit('settings_changed', settingsJson);
       this._emit('settings_changed', settingsJson);
       return v;
+    });
+
+    ipcMain.handle('set_vocal_instrumental_volume', (_e, level) => {
+      let v = parseInt(level, 10);
+      if (!isFinite(v)) v = 100;
+      v = Math.max(0, Math.min(100, v));
+      this._settings.set('vocal_instrumental_volume', v);
+      this._player.setVocalInstrumentalVolume(v);
+      const settingsJson = _dump(this._settings.all());
+      this.emit('settings_changed', settingsJson);
+      this._emit('settings_changed', settingsJson);
+      return v;
+    });
+
+    ipcMain.handle('set_vocal_quality_mode', (_e, mode) => {
+      const m = (mode === 'performance' || mode === 'quality') ? mode : 'balanced';
+      this._settings.set('vocal_quality_mode', m);
+      this._player.setVocalQualityMode(m);
+      const settingsJson = _dump(this._settings.all());
+      this.emit('settings_changed', settingsJson);
+      this._emit('settings_changed', settingsJson);
+      return m;
     });
 
     ipcMain.handle('get_audio_devices', () => this._player.getAudioDevices());
@@ -1489,9 +1961,65 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       try {
         return await this._automixRender.render(payload);
       } catch (e) {
-        console.warn('[bridge] render_automix_transition failed:', e.message);
+        if (!e || e.message !== 'render cancelled') {
+          console.warn('[bridge] render_automix_transition failed:', e && e.message);
+        }
         return null;
       }
+    });
+
+    ipcMain.handle('cancel_automix_transition', async (_e, renderId) => {
+      if (!this._automixRender || typeof this._automixRender.cancel !== 'function') return false;
+      try { return this._automixRender.cancel(renderId); } catch (_) { return false; }
+    });
+
+    ipcMain.handle('plan_automix_transition', async (_e, payload) => {
+      if (!this._automixPlan) return null;
+      const p = payload || {};
+      try {
+        return await this._automixPlan.plan(p.profileA || null, p.profileB || null, p.options || {}, p.requestKey);
+      } catch (e) {
+        if (!e || (e.message !== 'plan cancelled' && e.message !== 'plan superseded')) {
+          console.warn('[bridge] plan_automix_transition failed:', e && e.message);
+        }
+        return null;
+      }
+    });
+
+    ipcMain.handle('plan_automix_transitions', async (_e, payload) => {
+      if (!this._automixPlan) return null;
+      const p = payload || {};
+      try {
+        return await this._automixPlan.planBatch(p.items || [], p.options || {}, p.requestKey);
+      } catch (e) {
+        if (!e || (e.message !== 'plan cancelled' && e.message !== 'plan superseded')) {
+          console.warn('[bridge] plan_automix_transitions failed:', e && e.message);
+        }
+        return null;
+      }
+    });
+
+    ipcMain.handle('cancel_automix_plan', async (_e, requestKey) => {
+      if (!this._automixPlan || typeof this._automixPlan.cancel !== 'function') return false;
+      try { return this._automixPlan.cancel(requestKey); } catch (_) { return false; }
+    });
+
+    ipcMain.handle('compute_color_theme', async (_e, payload) => {
+      if (!this._theme) return null;
+      const p = payload || {};
+      try {
+        return await this._theme.compute(p.rgb || [0, 0, 0], p.scheme || 'tonal_spot', !!p.isDark, p.requestKey);
+      } catch (e) {
+        if (!e || (e.message !== 'theme cancelled' && e.message !== 'theme superseded')) {
+          console.warn('[bridge] compute_color_theme failed:', e && e.message);
+        }
+        return null;
+      }
+    });
+
+    ipcMain.handle('cancel_color_theme', async (_e, requestKey) => {
+      if (!this._theme || typeof this._theme.cancel !== 'function') return false;
+      try { return this._theme.cancel(requestKey); } catch (_) { return false; }
     });
 
     ipcMain.handle('get_track_loudness', async (_e, trackId, filePath) => {
@@ -1960,8 +2488,8 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
         return _dump({ error: '所选曲目不属于该 Subsonic 服务器，无法添加到远程歌单', skipped: trackIds.length });
       }
 
-      const { SubsonicClient } = require('./subsonic');
-      const client = new SubsonicClient(cfg.server_url, cfg.username, cfg.password, cfg.protocol_mode || 'subsonic', 30.0);
+      const { createRemoteClient } = require('./media_servers');
+      const client = createRemoteClient(cfg, 30.0);
 
       try {
 
@@ -2000,12 +2528,11 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
 
     ipcMain.handle('test_subsonic_server', async (_e, serverId) => {
-      const { SubsonicClient, SubsonicError } = require('./subsonic');
+      const { createRemoteClient } = require('./media_servers');
+      const { SubsonicError } = require('./subsonic');
       const cfg = this._lib.getSubsonicServer(parseInt(serverId, 10));
       if (!cfg) return _dump({ ok: false, error: '服务器不存在' });
-      const client = new SubsonicClient(
-        cfg.server_url, cfg.username, cfg.password, cfg.protocol_mode || 'subsonic'
-      );
+      const client = createRemoteClient(cfg, 20.0);
       try {
         const resp = await client.ping();
         return _dump({
@@ -2018,7 +2545,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
         if (e instanceof SubsonicError) {
           return _dump({ ok: false, error: e.message, code: e.code });
         }
-        return _dump({ ok: false, error: String(e) });
+        return _dump({ ok: false, error: e.message || String(e) });
       }
     });
 
@@ -2140,12 +2667,11 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
 
     ipcMain.handle('subsonic_browse', async (_e, serverId, endpoint, paramsJson) => {
-      const { SubsonicClient, SubsonicError } = require('./subsonic');
+      const { createRemoteClient } = require('./media_servers');
+      const { SubsonicError } = require('./subsonic');
       const cfg = this._lib.getSubsonicServer(parseInt(serverId, 10));
       if (!cfg) return _dump({ error: '服务器不存在' });
-      const client = new SubsonicClient(
-        cfg.server_url, cfg.username, cfg.password, cfg.protocol_mode || 'subsonic'
-      );
+      const client = createRemoteClient(cfg, 30.0);
       const params = paramsJson ? JSON.parse(paramsJson) : {};
       try {
         let result;
@@ -2165,17 +2691,17 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
 
     ipcMain.handle('get_subsonic_lyrics', async (_e, trackId) => {
-      const { SubsonicClient } = require('./subsonic');
+      const { createRemoteClient } = require('./media_servers');
       const track = this._lib.getTrack(trackId);
       if (!track) return _dump({ lyrics: null, error: '曲目不存在' });
-      if (track.source !== 'subsonic') return _dump({ lyrics: null, error: '非 Subsonic 曲目' });
+      if (track.source !== 'subsonic') return _dump({ lyrics: null, error: '非流媒体曲目' });
 
       const cfg = this._lib.getSubsonicServerForTrack(trackId);
       if (!cfg) return _dump({ lyrics: null, error: '服务器配置不存在' });
 
       let client;
       try {
-        client = new SubsonicClient(cfg.server_url, cfg.username, cfg.password, cfg.protocol_mode || 'subsonic', 15.0);
+        client = createRemoteClient(cfg, 15.0);
       } catch (e) {
         return _dump({ lyrics: null, error: `客户端初始化失败：${e}` });
       }
@@ -2195,10 +2721,10 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
 
     ipcMain.handle('fetch_subsonic_playlists', async (_e, serverId) => {
-      const { SubsonicClient } = require('./subsonic');
+      const { createRemoteClient } = require('./media_servers');
       const cfg = this._lib.getSubsonicServer(parseInt(serverId, 10));
       if (!cfg) return _dump({ error: '服务器不存在' });
-      const client = new SubsonicClient(cfg.server_url, cfg.username, cfg.password, cfg.protocol_mode || 'subsonic', 30.0);
+      const client = createRemoteClient(cfg, 30.0);
       try {
         const playlists = await client.getPlaylists();
         return _dump({ playlists, error: null });
@@ -2208,12 +2734,12 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
 
     ipcMain.handle('import_subsonic_playlists', async (_e, serverId, playlistIdsJson) => {
-      const { SubsonicClient } = require('./subsonic');
+      const { createRemoteClient } = require('./media_servers');
       const { subsonicTrackId } = require('./library');
       const cfg = this._lib.getSubsonicServer(parseInt(serverId, 10));
       if (!cfg) return _dump({ error: '服务器不存在' });
       const playlistIds = JSON.parse(playlistIdsJson || '[]');
-      const client = new SubsonicClient(cfg.server_url, cfg.username, cfg.password, cfg.protocol_mode || 'subsonic', 60.0);
+      const client = createRemoteClient(cfg, 60.0);
       const results = [];
       let imported = 0;
       let skipped = 0;
@@ -2254,7 +2780,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
 
     ipcMain.handle('sync_remote_playlist', async (_e, playlistId) => {
-      const { SubsonicClient } = require('./subsonic');
+      const { createRemoteClient } = require('./media_servers');
       const { subsonicTrackId } = require('./library');
       const info = this._lib.getPlaylistRemoteInfo(playlistId);
       if (!info || info.source !== 'subsonic' || !info.server_id || !info.remote_id) {
@@ -2262,7 +2788,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       }
       const cfg = this._lib.getSubsonicServer(info.server_id);
       if (!cfg) return _dump({ error: '服务器不存在' });
-      const client = new SubsonicClient(cfg.server_url, cfg.username, cfg.password, cfg.protocol_mode || 'subsonic', 60.0);
+      const client = createRemoteClient(cfg, 60.0);
       try {
         const remotePlaylist = await client.getPlaylist(info.remote_id);
         this._lib.updateRemotePlaylist(playlistId, remotePlaylist.name, remotePlaylist.changed, remotePlaylist.cover_art_id, remotePlaylist.owner);
@@ -2334,6 +2860,31 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
 
     ipcMain.handle('get_settings', () => _dump(this._settings.all()));
+
+    // 文件关联：状态 / 注册为打开方式 / 打开系统默认应用设置页
+    ipcMain.handle('file_assoc_status', () => {
+      try { return _dump(fileAssociation.getStatus()); }
+      catch (e) { return _dump({ supported: false, error: String((e && e.message) || e) }); }
+    });
+    ipcMain.handle('file_assoc_register', () => {
+      try { return _dump(fileAssociation.register()); }
+      catch (e) {
+        return _dump({
+          ok: false, error: String((e && e.message) || e),
+          status: fileAssociation.getStatus(),
+        });
+      }
+    });
+    ipcMain.handle('file_assoc_open_settings', async () => {
+      try { return _dump({ ok: await fileAssociation.openSystemDefaultSettings() }); }
+      catch (e) { return _dump({ ok: false, error: String((e && e.message) || e) }); }
+    });
+
+    // 渲染层把解析后的全局绑定发下来：主进程重新注册并回报每个动作是否注册成功
+    ipcMain.handle('sync_global_shortcuts', (_e, payloadJson) => {
+      if (!this._globalShortcuts) return _dump({ enabled: false, supported: false, status: {} });
+      return _dump(this._globalShortcuts.apply(payloadJson));
+    });
 
     ipcMain.handle('save_settings', (_e, dataJson) => {
       const data = JSON.parse(dataJson);
@@ -2543,6 +3094,51 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
         out.source = cand.source || '';
         out.hasUpdate = _isNewerVersion(cand.version, cur.version);
         return _dump(out);
+      } catch (e) {
+        const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
+        return _dump(Object.assign(out, { error: aborted ? 'timeout' : 'network' }));
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
+    // 当前版本的 GitHub 发布日志（按 version.json 匹配 tag）。
+    ipcMain.handle('get_release_notes', async () => {
+      const cur = _readVersionInfo();
+      const out = {
+        ok: false,
+        version: cur.version,
+        tag: '',
+        name: '',
+        publishedAt: '',
+        body: '',
+        url: UPDATE_GH_WEB + '/releases',
+        error: '',
+      };
+
+      const cacheKey = String(cur.version || '');
+      const now = Date.now();
+      if (_releaseNotesCache.key === cacheKey && _releaseNotesCache.data &&
+          now - _releaseNotesCache.at < RELEASE_NOTES_CACHE_MS) {
+        return _dump(_releaseNotesCache.data);
+      }
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      try {
+        const rel = await _githubReleaseForVersion(cur.version, ctrl.signal);
+        if (!rel) return _dump(Object.assign(out, { ok: true, error: 'no_release' }));
+
+        const data = Object.assign(out, {
+          ok: true,
+          tag: rel.tag,
+          name: rel.name,
+          publishedAt: rel.publishedAt,
+          body: String(rel.body || '').slice(0, 20000),
+          url: rel.url,
+        });
+        _releaseNotesCache = { key: cacheKey, at: now, data };
+        return _dump(data);
       } catch (e) {
         const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
         return _dump(Object.assign(out, { error: aborted ? 'timeout' : 'network' }));
@@ -2905,6 +3501,18 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
   close() {
     this._closeFloatingWindow();
 
+    // 投屏：通知远端停止并关掉局域网媒体服务（不触发本机恢复播放）
+    if (this._cast) {
+      try { this._cast.dispose(); } catch {  }
+      this._cast = null;
+    }
+
+    // 退出前先注销本进程注册的系统级热键，避免残留在系统里
+    if (this._globalShortcuts) {
+      try { this._globalShortcuts.dispose(); } catch {  }
+      this._globalShortcuts = null;
+    }
+
     this.stopAutoRefresh();
 
     if (this._busyMonitorTimer) {
@@ -2946,6 +3554,15 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       try { this._quality.flush(); } catch (e) {
         console.warn('[bridge] Quality flush failed:', e.message);
       }
+    }
+
+    if (this._automixPlan) {
+      try { this._automixPlan.dispose(); } catch { }
+      this._automixPlan = null;
+    }
+    if (this._theme) {
+      try { this._theme.dispose(); } catch { }
+      this._theme = null;
     }
   }
 }

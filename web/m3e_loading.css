@@ -80,7 +80,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .m3-loading > svg,
-  .m3-loading > svg > g,
-  .m3-loading .m3-loading-shape { animation: none; }
+  html:not([data-reduce-motion="1"]) .m3-loading > svg,
+  html:not([data-reduce-motion="1"]) .m3-loading > svg > g,
+  html:not([data-reduce-motion="1"]) .m3-loading .m3-loading-shape { animation: none; }
 }

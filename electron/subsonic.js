@@ -551,6 +551,15 @@ class SubsonicClient {
     return this._buildUrl('stream', { id: trackId, maxBitRate: parseInt(maxBitRate, 10) });
   }
 
+  // 供封面/流代理统一调用：返回按优先级排列的候选直链
+  getStreamUrls(trackId, maxBitRate = 0) {
+    let url = this.streamUrl(trackId, maxBitRate);
+    if (this._downgradedToHttp && url.startsWith('https://')) {
+      url = 'http://' + url.slice(8);
+    }
+    return [url];
+  }
+
   async fetchCover(coverId, size = 300) {
     let url = this._buildUrl('getCoverArt', { id: coverId, size: parseInt(size, 10) });
     if (this._downgradedToHttp && url.startsWith('https://')) {

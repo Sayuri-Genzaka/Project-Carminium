@@ -12,6 +12,7 @@
   const IPC_BUSY_IGNORE = new Set([
     'open_folder_dialog', 'pick_cache_folder', 'pick_artist_image', 'pick_tag_editor_path',
     'renderer_ready',
+    'cast_discover', 'cast_connect', 'cast_disconnect',
   ]);
 
   function _busySignal(method, on, pending) {
@@ -116,9 +117,19 @@
     };
   }
 
+  function _notifyAppBackground(background) {
+    var App = window.App;
+    if (App && App.nowPlaying && typeof App.nowPlaying.setAppBackground === 'function') {
+      try { App.nowPlaying.setAppBackground(!!background); } catch (e) {
+        console.error('[bridge] background sync error:', e);
+      }
+    }
+  }
+
   // 回到前台：先落一次后台积压的 UI 事件，再交给 App 做权威状态对齐
   // （后台 rAF 停摆、定时器被节流，只靠事件流很容易停在旧曲目上）。
   function _onAppForeground() {
+    _notifyAppBackground(false);
     if (window.uiSync && typeof window.uiSync.flushNow === 'function') {
       window.uiSync.flushNow();
     }
@@ -146,10 +157,15 @@
 
     // 前台/后台不再做「冻结」：托盘常驻之后窗口隐藏是常态，一旦冻结，进度、歌词、
     // 逐字高亮、曲目信息会停在挂起那一刻，回到前台再对齐也容易漏项（显示成旧数据）。
-    // 现在只保留「回到前台对齐一次」这一件事；隐藏窗口本来就没有帧，
+    // 现在只保留「回前台对齐一次」这一件事；隐藏窗口本来就没有帧，
     // 各处的 document.hidden 判断已经覆盖了真正需要省掉绘制的场景。
+    // 流体背景等重资源的启停则显式跟随 app:visibility：Electron 下 document.hidden
+    // 不一定随窗口隐藏/失焦变化，否则回前台时会停在已释放状态一直不加载。
     window.__bridge.on('app:visibility', function (state) {
-      if (state === 'background') return;
+      if (state === 'background') {
+        _notifyAppBackground(true);
+        return;
+      }
       _onAppForeground();
     });
 

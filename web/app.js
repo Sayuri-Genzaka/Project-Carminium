@@ -175,6 +175,25 @@
     return _tempoOf(_currentProfile, _currentProfileId || id);
   };
 
+  // 当前曲档案里的副歌段，给装饰性效果当 osu 的 Kiai 段用。
+  // 没有档案、或档案里没有段落信息时返回 null（调用方自行退回默认行为）；
+  // 有段落信息但没有副歌时返回空数组。
+  App.getCurrentKiaiSections = function () {
+    var track = App.state && App.state.currentTrack;
+    var id = (track && track.id) || '';
+    if (!_currentProfile || (_currentProfileId && id && _currentProfileId !== id)) return null;
+    var segs = _currentProfile.segments;
+    if (!Array.isArray(segs) || !segs.length) return null;
+    var out = [];
+    for (var i = 0; i < segs.length; i++) {
+      var sg = segs[i];
+      if (!sg || sg.type !== 'chorus') continue;
+      var a = Number(sg.startMs), b = Number(sg.endMs);
+      if (b > a) out.push([a, b]);
+    }
+    return out;
+  };
+
   // 当前曲还没有档案时向档案客户端要一份（命中内存 / 数据库缓存时立即返回）。
   // 只给装饰性效果用，拿不到就当没有，不影响播放。
   App.ensureCurrentTempo = function () {
@@ -340,6 +359,17 @@
             var err = JSON.parse(errJson);
             if (err.type === 'no_audio_device' && App.utils && App.utils.toast) {
               App.utils.toast(App.i18n ? App.i18n.t('audio.noDeviceToast') : err.message);
+            } else if (err.type === 'external_play_failed' && App.utils && App.utils.toast) {
+              App.utils.toast(App.i18n
+                ? App.i18n.t('fileAssoc.openPlayFailed', { name: err.fileName || '' })
+                : ('无法播放：' + (err.fileName || '')));
+            } else if ((err.type === 'cast_failed' || err.type === 'cast_action_failed') && App.utils && App.utils.toast) {
+              var castKey = 'cast.error.loadFailed';
+              if (err.code === 'no_network') castKey = 'cast.error.noNetwork';
+              else if (err.code === 'not_connected') castKey = 'cast.error.notConnected';
+              else if (err.code === 'service_unavailable') castKey = 'cast.error.unsupported';
+              else if (err.type === 'cast_action_failed') castKey = 'cast.error.actionFailed';
+              App.utils.toast(App.i18n ? App.i18n.t(castKey) : '投屏失败');
             }
           } catch (e) {  }
         });
@@ -490,6 +520,11 @@
               App.nowPlaying.refreshBackgroundMode(s.np_background_mode);
             }
 
+            if (s.nomand_bg_effect !== undefined && App.nowPlaying &&
+                App.nowPlaying.refreshNomandBgEffect) {
+              App.nowPlaying.refreshNomandBgEffect(s.nomand_bg_effect);
+            }
+
             if (s.np_info_position !== undefined && App.nowPlaying &&
                 App.nowPlaying.refreshInfoPosition) {
               App.nowPlaying.refreshInfoPosition(s.np_info_position);
@@ -550,10 +585,17 @@
               App.nowPlaying.renderSecondaryActions(s.np_secondary_actions);
             }
 
-            if (s.vocal_control !== undefined || s.vocal_volume !== undefined) {
+            if (s.vocal_control !== undefined || s.vocal_volume !== undefined ||
+                s.vocal_instrumental_volume !== undefined || s.vocal_quality_mode !== undefined) {
               if (_audioEngine) {
                 if (s.vocal_volume !== undefined) {
                   _audioEngine.setVocalVolume(Number(s.vocal_volume) / 100);
+                }
+                if (s.vocal_instrumental_volume !== undefined) {
+                  _audioEngine.setVocalInstrumentalVolume(Number(s.vocal_instrumental_volume) / 100);
+                }
+                if (s.vocal_quality_mode !== undefined) {
+                  _audioEngine.setVocalQuality(String(s.vocal_quality_mode));
                 }
                 if (s.vocal_control !== undefined) {
                   _audioEngine.setVocalControl(!!s.vocal_control);
@@ -562,6 +604,21 @@
               if (App.contextMenu && App.contextMenu.onVocalSettings) {
                 App.contextMenu.onVocalSettings(s);
               }
+            }
+
+            if (s.pitch_follow_speed !== undefined && App.nowPlaying &&
+                App.nowPlaying.refreshPitchFollowSpeed) {
+              App.nowPlaying.refreshPitchFollowSpeed(!!s.pitch_follow_speed);
+            }
+
+            if (s.dynamic_cover !== undefined && App.nowPlaying &&
+                App.nowPlaying.refreshDynamicCover) {
+              App.nowPlaying.refreshDynamicCover(!!s.dynamic_cover);
+            }
+
+            if ((s.shortcuts !== undefined || s.shortcuts_global !== undefined || s.shortcuts_global_enabled !== undefined) &&
+                _shortcutSettingsDiffer(s)) {
+              _applyShortcutSettings(s);
             }
 
             if (s.volume_normalization !== undefined || s.volume_normalization_target !== undefined) {
@@ -616,6 +673,7 @@
         }
 
         App.nowPlaying.init();
+        if (App.cast && App.cast.init) App.cast.init();
 
         _initTheme();
         _loadShortcuts();
@@ -634,11 +692,16 @@
           App.utils.call('get_settings').then(function (res) {
             var settings = null;
             try { settings = JSON.parse(res); } catch (e) {  }
+            _dismissColdStart();
             if (App.onboarding && App.onboarding.checkAndStart && settings && App.onboarding.checkAndStart(settings)) {
               return;
             }
             navigate('your_mix');
-          }).catch(function () { navigate('your_mix'); });
+            if (App.whatsNew && App.whatsNew.checkAndStart) App.whatsNew.checkAndStart(settings || {});
+            if (App.pages && App.pages.update && App.pages.update.autoCheckOnStart) {
+              App.pages.update.autoCheckOnStart(settings || {});
+            }
+          }).catch(function () { _dismissColdStart(); navigate('your_mix'); });
         }).catch(function (err) {
           console.error('[app] 初始化失败:', err);
           _showFatalError(App.i18n ? App.i18n.t('error.initFailed', { message: (err && err.message ? err.message : String(err)) }) : ('初始化失败：' + (err && err.message ? err.message : String(err))));
@@ -650,7 +713,20 @@
     }, 15000);
   }
 
+  var _coldStartDismissed = false;
+  function _dismissColdStart() {
+    if (_coldStartDismissed) return;
+    _coldStartDismissed = true;
+    var el = document.getElementById('cold-start');
+    if (!el) return;
+    el.classList.add('is-hidden');
+    setTimeout(function () {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 420);
+  }
+
   function _showFatalError(msg) {
+    _dismissColdStart();
     var splash = document.getElementById('splash');
     if (splash) {
       splash.innerHTML =
@@ -673,6 +749,7 @@
       App.state.isExclusive = !!state.wasapi_exclusive;
 
       App.nowPlaying.updateTrack(App.state.currentTrack);
+      _lastKnownVolume = Number(state.volume) || 0;
       App.nowPlaying.updateVolume(state.volume);
       App.nowPlaying.updateModes(state.shuffle, state.repeat);
       App.nowPlaying.updateState(App.state.playbackState);
@@ -839,6 +916,8 @@
       var theme = document.documentElement.getAttribute('data-theme');
       if (theme === lastTheme) return;
       lastTheme = theme;
+      var coldLogo = document.getElementById('cold-start-logo');
+      if (coldLogo) coldLogo.src = theme === 'dark' ? 'logo-dark.svg' : 'logo.svg';
       try {
         if (window.__electronAPI && window.__electronAPI.invoke) {
           window.__electronAPI.invoke('set_window_icon_theme', theme).catch(function () {});
@@ -1016,24 +1095,25 @@
     _pendingTrackApply = null;
   }
 
+  var _pendingTrackApplyOpts = null;
   function _flushPendingTrackApply() {
     if (_pendingTrackApplyRaf) {
       cancelAnimationFrame(_pendingTrackApplyRaf);
       _pendingTrackApplyRaf = 0;
     }
     var track = _pendingTrackApply;
+    var opts = _pendingTrackApplyOpts;
     _pendingTrackApply = null;
+    _pendingTrackApplyOpts = null;
     if (!track) return;
-    App.nowPlaying.updateTrack(track);
+    App.nowPlaying.updateTrack(track, opts || undefined);
     _updateListPlayState();
   }
 
   // 交叉淡化/无缝推进后的重绘推迟到下一帧，避免和过渡动画抢同一帧。
-  // 但后台没有帧：以前这里直接 rAF，回调会一直挂到回前台才跑，用的还是
-  // 挂起那一刻的旧曲目，正好把已经生效的新曲目盖回去。所以只保留最新一首，
-  // 后台（无帧）则直接同步落。
-  function _applyTrackSoon(track) {
+  function _applyTrackSoon(track, opts) {
     _pendingTrackApply = track;
+    _pendingTrackApplyOpts = opts || null;
     if (document.hidden) {
       _flushPendingTrackApply();
       return;
@@ -1049,8 +1129,6 @@
     // 🔴 必须在 gapless/crossfade 的提前 return 之前：自动推进也只有这一条通知。
     _syncAutoMixCurrent(track);
 
-    App.nowPlaying.clearTransitionPoint();
-
     if (window.MemoryManager) {
       window.MemoryManager.fireTrackChangeCleanup();
     }
@@ -1059,23 +1137,15 @@
       _gaplessSwitchPending = false;
       _crossfadeSwitchPending = false;
       _skipNextTrackGlitch = false;
-      _applyTrackSoon(track);
+      App.nowPlaying.clearTransitionPoint();
+      _applyTrackSoon(track, { mixHandoff: true });
       return;
     }
 
+    App.nowPlaying.clearTransitionPoint();
     _cancelPendingTrackApply();
     App.nowPlaying.updateTrack(track);
-
-    if (_skipNextTrackGlitch) {
-      _skipNextTrackGlitch = false;
-    } else if (_audioEngine && _audioEngine._isPlaying && !document.hidden) {
-      // 后台看不见这层「mystery」过渡，而且它的收回计时器在后台会被节流到
-      // 很晚，回来时界面可能还是空的。后台直接跳过这段动画。
-      App.nowPlaying.setTrackInfoHidden(true, { guardMs: 1600 });
-      setTimeout(function () {
-        App.nowPlaying.setTrackInfoHidden(false);
-      }, 800);
-    }
+    if (_skipNextTrackGlitch) _skipNextTrackGlitch = false;
 
     _updateListPlayState();
   }
@@ -1121,6 +1191,8 @@
   }
 
   function _onVolumeChanged(vol) {
+    var n = Number(vol);
+    if (isFinite(n)) _lastKnownVolume = n;
     App.nowPlaying.updateVolume(vol);
   }
 
@@ -1185,11 +1257,90 @@
     if (App.titlebar && App.titlebar.updateBackButton) App.titlebar.updateBackButton();
   };
 
+  // ── M3 Expressive 页面切换：新旧页面并行交叉形变 ──────────────────────
+  // 旧页节点原样搬进一个 fixed 剪裁层（保留当前滚动位置），新页立刻在原位渲染；
+  // 旧页加速淡出并向反方向位移/微缩，新页用空间弹簧从行进方向滑入（带过冲），
+  // 新页的顶层块再按 22ms 错峰淡入。两层同帧起跑，不再等旧页退场再渲染。
+  let _pageMorph = null;
+
+  function _finishPageMorph() {
+    if (!_pageMorph) return;
+    var st = _pageMorph;
+    _pageMorph = null;
+    if (st.timer) clearTimeout(st.timer);
+    for (var i = 0; i < st.anims.length; i++) {
+      try { st.anims[i].cancel(); } catch (e) {}
+    }
+    if (st.layer && st.layer.parentNode) st.layer.parentNode.removeChild(st.layer);
+    if (st.container) st.container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back');
+  }
+
+  function _pageNavIndex(id) {
+    var items = document.querySelectorAll('.nav-item[data-page]');
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].getAttribute('data-page') === id) return i;
+    }
+    return -1;
+  }
+
+  function _makeOldPageLayer(container) {
+    var pane = document.getElementById('content-pane');
+    if (!pane || !container || !container.childElementCount) return null;
+    var paneRect = pane.getBoundingClientRect();
+    var pageRect = container.getBoundingClientRect();
+    if (paneRect.width < 2 || paneRect.height < 2) return null;
+    var paneCs = window.getComputedStyle(pane);
+
+    var layer = document.createElement('div');
+    layer.className = 'page-morph-old';
+    layer.setAttribute('aria-hidden', 'true');
+    if ('inert' in layer) layer.inert = true;
+    var ls = layer.style;
+    ls.position = 'fixed';
+    ls.left = paneRect.left + 'px';
+    ls.top = paneRect.top + 'px';
+    ls.width = paneRect.width + 'px';
+    ls.height = paneRect.height + 'px';
+    ls.overflow = 'hidden';
+    ls.pointerEvents = 'none';
+    ls.zIndex = '40';
+    ls.borderRadius = paneCs.borderTopLeftRadius;
+    ls.background = paneCs.backgroundColor;
+    ls.transformOrigin = 'center center';
+
+    var inner = document.createElement('div');
+    inner.className = 'page-morph-old-inner';
+    inner.style.width = pageRect.width + 'px';
+    inner.style.transform = 'translateY(' + (-pane.scrollTop) + 'px)';
+
+    // 旧页节点原样搬过去（不克隆），先摘掉 id 防止与新页短暂重名
+    var nodes = Array.prototype.slice.call(container.childNodes);
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (node.nodeType === 1) {
+        if (node.id) node.removeAttribute('id');
+        var ids = node.querySelectorAll ? node.querySelectorAll('[id]') : [];
+        for (var j = 0; j < ids.length; j++) ids[j].removeAttribute('id');
+      }
+      inner.appendChild(node);
+    }
+    layer.appendChild(inner);
+    document.body.appendChild(layer);
+    return layer;
+  }
+
   function navigate(pageId, params) {
 
     // 漫游不是页面：翻到别处时先把它收起来，底下的页面才露出来
     if (App.roam) App.roam.exit();
 
+    // 全窗口 / 剧场 / 圆饼同样盖在内容区上面：换页前先让出位置，
+    // 否则从正在播放页点歌手、专辑或在标题栏菜单进设置后，新页面会被面板挡住。
+    if (App.nowPlaying && App.nowPlaying.leaveImmersiveForPage) {
+      App.nowPlaying.leaveImmersiveForPage(pageId);
+    }
+
+    var goingBack = !!App.navHistorySuppress;
     if (!App.navHistorySuppress) {
       App.navHistory.push(pageId);
       if (App.navHistory.length > 20) App.navHistory.shift();
@@ -1217,6 +1368,16 @@
       try { App.pages[leavingPage].releaseMemory(); } catch (e) {  }
     }
 
+    // 行进方向：返回固定向左；其余按导航顺序判断，详情页默认向右
+    var dir = 1;
+    if (goingBack) {
+      dir = -1;
+    } else if (leavingPage && leavingPage !== pageId) {
+      var oldIdx = _pageNavIndex(leavingPage);
+      var newIdx = _pageNavIndex(pageId);
+      if (oldIdx >= 0 && newIdx >= 0 && oldIdx !== newIdx) dir = newIdx > oldIdx ? 1 : -1;
+    }
+
     App.scrollMemory.save(App.state.currentPage);
 
     const oldPage = document.querySelector('.nav-item.active');
@@ -1228,12 +1389,14 @@
     App.state.currentPage = pageId;
     App.state.currentPageParams = params;
 
-    // M3E 页面过渡：老内容先加速上滑淡出让位（.page-exit），结束后再渲染新页、
-    // 弹簧进场（.page-enter）。about 页有自己的转场（settings-view-*），不走这套；
+    if (App.playlists && App.playlists.syncActive) App.playlists.syncActive();
+
+    // about 页有自己的转场（settings-view-*），不走这套；
     // prefers-reduced-motion 下跳过动画直接换内容。
-    const useInternalTransition = pageId === 'about';
+    const useInternalTransition = pageId === 'about' || pageId === 'update';
     const reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-    if (pageSwapTimer) clearTimeout(pageSwapTimer);
+    if (pageSwapTimer) { clearTimeout(pageSwapTimer); pageSwapTimer = null; }
+    _finishPageMorph();
 
     const renderPage = () => {
       pageSwapTimer = null;
@@ -1250,20 +1413,58 @@
       } else {
         container.innerHTML = `<h2>${App.i18n.t('error.pageNotFound')}</h2>`;
       }
-      if (!useInternalTransition && !reducedMotion) {
-        container.classList.add('page-enter');
-      }
     };
 
-    container.classList.remove('page-enter');
-    if (!useInternalTransition && !reducedMotion && container.childElementCount > 0) {
-      // 摘掉再戴回 + 强制 reflow：连续导航时出场动画每次都从头播
-      container.classList.remove('page-exit');
-      void container.offsetWidth;
-      container.classList.add('page-exit');
-      pageSwapTimer = setTimeout(renderPage, 160); // 略长于 150ms 出场动画
+    if (useInternalTransition || reducedMotion) {
+      // about 内部转场 / 减少动态效果：直接换内容（沿用极短调度）
+      container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back');
+      pageSwapTimer = setTimeout(renderPage, useInternalTransition ? 10 : 0);
     } else {
-      pageSwapTimer = setTimeout(renderPage, 10);
+      // 旧页快照层（保留原滚动位置）→ 立即渲染新页 → 两层同帧并行转场
+      var layer = _makeOldPageLayer(container);
+      renderPage();
+
+      container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back');
+      void container.offsetWidth;
+      container.classList.add('page-enter', dir > 0 ? 'page-enter-forward' : 'page-enter-back');
+
+      var anims = [];
+      if (layer && typeof layer.animate === 'function') {
+        try {
+          anims.push(layer.animate([
+            { opacity: 1, transform: 'translate3d(0px, 0px, 0px) scale(1)' },
+            { opacity: 0, transform: 'translate3d(' + (-dir * 26) + 'px, 0px, 0px) scale(0.985)' }
+          ], { duration: 140, easing: 'cubic-bezier(0.30, 0.00, 0.80, 0.15)', fill: 'forwards' }));
+        } catch (e) {}
+      }
+
+      // 新页顶层块错峰淡入（只动 opacity，合成层即可）
+      var kids = [];
+      for (var k = 0; k < container.children.length && kids.length < 6; k++) {
+        var kid = container.children[k];
+        if (kid.classList && (kid.classList.contains('page-dock') || kid.classList.contains('pd-dock'))) continue;
+        kids.push(kid);
+      }
+      for (var c = 0; c < kids.length; c++) {
+        try {
+          anims.push(kids[c].animate([
+            { opacity: 0 },
+            { opacity: 1 }
+          ], { duration: 220, delay: 40 + c * 22, easing: 'cubic-bezier(0.34, 0.80, 0.34, 1.00)', fill: 'backwards' }));
+        } catch (e) {}
+      }
+
+      var state = {
+        layer: layer,
+        container: container,
+        anims: anims,
+        timer: setTimeout(function () {
+          if (_pageMorph === state) _pageMorph = null;
+          container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back');
+          if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
+        }, 400)
+      };
+      _pageMorph = state;
     }
 
     if (App.titlebar && App.titlebar.updateBackButton) App.titlebar.updateBackButton();
@@ -1278,6 +1479,29 @@
         var data = JSON.parse(json);
         if (data && data.page && App.pages[data.page]) navigate(data.page);
       } catch (e) {  }
+    });
+    // 通过系统「打开方式」/文件关联播放失败时的提示（成功时由正常播放事件驱动界面）
+    window.__bridge.on('open_files_result', function (json) {
+      var data = null;
+      try { data = JSON.parse(json); } catch (e) { return; }
+      if (!data || !data.failed || !data.failed.length) return;
+      if (!App.utils || !App.utils.toast) return;
+      var tr = function (key, params) {
+        return (App.i18n && App.i18n.t) ? App.i18n.t(key, params) : key;
+      };
+      var failed = data.failed.slice(0, 3);
+      failed.forEach(function (f) {
+        var raw = String((f && (f.path || f.name)) || '');
+        var name = raw.split(/[\\/]/).pop() || raw;
+        var key = 'fileAssoc.openUnsupported';
+        if (f.reason === 'missing') key = 'fileAssoc.openMissing';
+        else if (f.reason === 'empty') key = 'fileAssoc.openEmpty';
+        else if (f.reason === 'unreadable') key = 'fileAssoc.openUnreadable';
+        App.utils.toast(tr(key, { name: name }));
+      });
+      if (data.failed.length > failed.length) {
+        App.utils.toast(tr('fileAssoc.openMoreFailed', { count: data.failed.length - failed.length }));
+      }
     });
   }
 
@@ -1301,166 +1525,568 @@
     });
   }
 
-  const SHORTCUT_ACTIONS = {
-    play_pause: { label: () => App.i18n.t('shortcut.play_pause'), handler: () => {
-      if (!App.backend) return;
-      if (App.state.playbackState === 'playing') App.backend.pause();
-      else App.backend.play();
-    }},
-    next_track: { label: () => App.i18n.t('shortcut.next_track'), handler: () => App.backend && App.backend.next_track && App.backend.next_track() },
-    prev_track: { label: () => App.i18n.t('shortcut.prev_track'), handler: () => App.backend && App.backend.prev_track && App.backend.prev_track() },
-    volume_up: { label: () => App.i18n.t('shortcut.volume_up'), handler: () => App.backend && App.backend.set_volume && _adjustVolume(5) },
-    volume_down: { label: () => App.i18n.t('shortcut.volume_down'), handler: () => App.backend && App.backend.set_volume && _adjustVolume(-5) },
-    toggle_like: { label: () => App.i18n.t('shortcut.toggle_like'), handler: () => App.backend && App.backend.toggle_liked && App.backend.toggle_liked() },
-    toggle_mute: { label: () => App.i18n.t('shortcut.toggle_mute'), handler: () => App.backend && App.backend.set_volume && _toggleMute() },
+  // ── 快捷键系统 ───────────────────────────────────────────────────────────
+  // 动作目录与默认值都在这里定义；每个动作可分别配置「应用内」与「全局」两组绑定：
+  // - 绑定值统一为规范化组合串（如 Ctrl+Shift+ArrowLeft），'' 表示显式未绑定；
+  // - 设置里只存与默认不同的覆盖项，删除条目即回落到默认；
+  // - 全局快捷键由主进程 globalShortcut 注册，按下后经 bridge 事件回来执行动作。
+  const SHORTCUT_MODIFIER_ORDER = ['Ctrl', 'Alt', 'Shift', 'Meta'];
+  const SHORTCUT_MEDIA_KEYS = [
+    'MediaTrackNext', 'MediaTrackPrevious', 'MediaPlayPause', 'MediaStop',
+    'VolumeUp', 'VolumeDown', 'VolumeMute',
+  ];
+  const SHORTCUT_NAMED_KEYS = {
+    Escape: 'Escape', Esc: 'Escape', Enter: 'Enter', Tab: 'Tab',
+    Backspace: 'Backspace', Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End',
+    PageUp: 'PageUp', PageDown: 'PageDown', PrintScreen: 'PrintScreen', ContextMenu: 'ContextMenu',
   };
+  const SHORTCUT_CODE_KEYS = {
+    Space: 'Space', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight', ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown',
+    Escape: 'Escape', Enter: 'Enter', NumpadEnter: 'Enter', Tab: 'Tab', Backspace: 'Backspace', Delete: 'Delete',
+    Insert: 'Insert', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+    PrintScreen: 'PrintScreen', ContextMenu: 'ContextMenu',
+    Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';',
+    Quote: "'", Comma: ',', Period: '.', Slash: '/', Backquote: '`', IntlBackslash: '\\',
+    NumpadMultiply: 'NumpadMultiply', NumpadAdd: 'NumpadAdd', NumpadSubtract: 'NumpadSubtract',
+    NumpadDecimal: 'NumpadDecimal', NumpadDivide: 'NumpadDivide',
+  };
+  const SHORTCUT_DISPLAY_KEYS = {
+    ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓',
+    Escape: 'Esc', PageUp: 'Page Up', PageDown: 'Page Down',
+    MediaTrackNext: 'Media Next', MediaTrackPrevious: 'Media Prev', MediaPlayPause: 'Play / Pause',
+    MediaStop: 'Media Stop', VolumeUp: 'Volume Up', VolumeDown: 'Volume Down', VolumeMute: 'Volume Mute',
+    PrintScreen: 'Print Screen', ContextMenu: 'Menu',
+  };
+  const SHORTCUT_MODIFIER_ALIASES = {
+    ctrl: 'Ctrl', control: 'Ctrl', alt: 'Alt', option: 'Alt', shift: 'Shift',
+    meta: 'Meta', super: 'Meta', win: 'Meta', cmd: 'Meta', command: 'Meta',
+  };
+  const SHORTCUT_KEY_ALIASES = {
+    space: 'Space', spacebar: 'Space', esc: 'Escape', escape: 'Escape', return: 'Enter', enter: 'Enter',
+    del: 'Delete', delete: 'Delete', ins: 'Insert', insert: 'Insert', home: 'Home', end: 'End',
+    pageup: 'PageUp', pagedown: 'PageDown', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight',
+    arrowup: 'ArrowUp', arrowdown: 'ArrowDown', arrowleft: 'ArrowLeft', arrowright: 'ArrowRight',
+    medianexttrack: 'MediaTrackNext', mediaprevioustrack: 'MediaTrackPrevious',
+    medianext: 'MediaTrackNext', mediaprevious: 'MediaTrackPrevious',
+    mediaplaypause: 'MediaPlayPause', mediastop: 'MediaStop',
+    volumeup: 'VolumeUp', volumedown: 'VolumeDown', volumemute: 'VolumeMute',
+    printscreen: 'PrintScreen', tab: 'Tab', backspace: 'Backspace',
+  };
+  // 主进程 Electron accelerator 能表达（并有把握注册成功）的键
+  const SHORTCUT_GLOBAL_KEYS = (function () {
+    const set = {};
+    for (let i = 0; i < 26; i++) set[String.fromCharCode(97 + i)] = true;
+    for (let i = 0; i <= 9; i++) set[String(i)] = true;
+    for (let i = 1; i <= 24; i++) set['F' + i] = true;
+    [
+      'Space', 'Enter', 'Escape', 'Tab', 'Backspace', 'Delete', 'Insert', 'Home', 'End',
+      'PageUp', 'PageDown', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
+      'MediaTrackNext', 'MediaTrackPrevious', 'MediaPlayPause', 'MediaStop',
+      'VolumeUp', 'VolumeDown', 'VolumeMute',
+      '-', '=', '[', ']', '\\', ';', "'", ',', '.', '/', '`',
+    ].forEach(function (k) { set[k] = true; });
+    return set;
+  })();
 
-  let _shortcutConfig = {};
+  const SHORTCUT_IN_APP_DEFAULTS = {
+    play_pause: 'Space',
+    prev_track: 'Ctrl+ArrowLeft',
+    next_track: 'Ctrl+ArrowRight',
+    seek_back_5: 'Shift+ArrowLeft',
+    seek_fwd_5: 'Shift+ArrowRight',
+    volume_up: 'Ctrl+ArrowUp',
+    volume_down: 'Ctrl+ArrowDown',
+    toggle_mute: 'Ctrl+m',
+    toggle_like: 'Ctrl+l',
+    toggle_shuffle: '',
+    cycle_repeat: '',
+  };
+  const SHORTCUT_GLOBAL_DEFAULTS = {
+    play_pause: 'Ctrl+Shift+Space',
+    prev_track: 'Ctrl+Shift+ArrowLeft',
+    next_track: 'Ctrl+Shift+ArrowRight',
+    seek_back_5: '',
+    seek_fwd_5: '',
+    volume_up: 'Ctrl+Shift+ArrowUp',
+    volume_down: 'Ctrl+Shift+ArrowDown',
+    toggle_mute: '',
+    toggle_like: '',
+    toggle_shuffle: '',
+    cycle_repeat: '',
+  };
+  const SHORTCUT_GROUPS = [
+    {
+      id: 'playback',
+      titleKey: 'shortcut.group.playback',
+      actions: [
+        'play_pause', 'prev_track', 'next_track', 'seek_back_5', 'seek_fwd_5',
+        'volume_up', 'volume_down', 'toggle_mute', 'toggle_like', 'toggle_shuffle', 'cycle_repeat',
+      ],
+    },
+  ];
+  const SHORTCUT_ACTION_IDS = [];
+  SHORTCUT_GROUPS.forEach(function (g) {
+    g.actions.forEach(function (id) { if (SHORTCUT_ACTION_IDS.indexOf(id) === -1) SHORTCUT_ACTION_IDS.push(id); });
+  });
+
+  const SHORTCUT_ACTIONS = {
+    play_pause: {
+      group: 'playback', allowRepeat: false,
+      handler: function () {
+        if (!App.backend) return;
+        if (App.state.playbackState === 'playing') App.backend.pause();
+        else App.backend.play();
+      },
+    },
+    prev_track: {
+      group: 'playback', allowRepeat: false,
+      handler: function () { if (App.backend && App.backend.prev_track) App.backend.prev_track(); },
+    },
+    next_track: {
+      group: 'playback', allowRepeat: false,
+      handler: function () { if (App.backend && App.backend.next_track) App.backend.next_track(); },
+    },
+    seek_back_5: {
+      group: 'playback', allowRepeat: true,
+      handler: function () { _seekRelative(-5000); },
+    },
+    seek_fwd_5: {
+      group: 'playback', allowRepeat: true,
+      handler: function () { _seekRelative(5000); },
+    },
+    volume_up: {
+      group: 'playback', allowRepeat: true,
+      handler: function () { _adjustVolume(5); },
+    },
+    volume_down: {
+      group: 'playback', allowRepeat: true,
+      handler: function () { _adjustVolume(-5); },
+    },
+    toggle_mute: {
+      group: 'playback', allowRepeat: false,
+      handler: function () { _toggleMute(); },
+    },
+    toggle_like: {
+      group: 'playback', allowRepeat: false,
+      handler: function () { if (App.backend && App.backend.toggle_liked) App.backend.toggle_liked(); },
+    },
+    toggle_shuffle: {
+      group: 'playback', allowRepeat: false,
+      handler: function () {
+        if (App.backend && App.backend.set_shuffle) App.backend.set_shuffle(!App.state.shuffle);
+      },
+    },
+    cycle_repeat: {
+      group: 'playback', allowRepeat: false,
+      handler: function () {
+        if (!App.backend || !App.backend.set_repeat) return;
+        var cur = App.state.repeat || 'off';
+        var next = cur === 'off' ? 'all' : (cur === 'all' ? 'one' : 'off');
+        App.backend.set_repeat(next);
+      },
+    },
+  };
+  SHORTCUT_ACTION_IDS.forEach(function (id) {
+    if (SHORTCUT_ACTIONS[id]) {
+      SHORTCUT_ACTIONS[id].id = id;
+      SHORTCUT_ACTIONS[id].labelKey = 'shortcut.' + id;
+    }
+  });
+
+  let _shortcutSettings = { shortcuts: {}, shortcuts_global: {}, shortcuts_global_enabled: false };
+  let _inAppBindings = {};
+  let _globalBindings = {};
+  let _inAppComboMap = Object.create(null);
+  let _globalComboMap = Object.create(null);
+  let _globalStatus = {};
+  let _globalSupported = true;
+  let _recordingShortcut = false;
+  let _shortcutSubscribers = [];
+
+  let _lastKnownVolume = null;
   let _lastVolumeBeforeMute = null;
 
-  let _pressedKeys = new Set();
-  let _lastKeyDownTime = 0;
-  const KEY_COMBO_TIMEOUT = 500;
+  function _shortcutKeyFromEvent(e) {
+    const key = e.key || '';
+    if (SHORTCUT_MEDIA_KEYS.indexOf(key) !== -1) return key;
+    const code = e.code || '';
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    if (/^Numpad[0-9]$/.test(code)) return 'Numpad' + code.slice(6);
+    if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+    if (SHORTCUT_CODE_KEYS[code]) return SHORTCUT_CODE_KEYS[code];
+    if (key === ' ' || key === 'Spacebar') return 'Space';
+    if (SHORTCUT_NAMED_KEYS[key]) return SHORTCUT_NAMED_KEYS[key];
+    if (key.length === 1) return key.toLowerCase();
+    return '';
+  }
+
+  function _shortcutModsFromEvent(e) {
+    const mods = [];
+    if (e.ctrlKey) mods.push('Ctrl');
+    if (e.altKey) mods.push('Alt');
+    if (e.shiftKey) mods.push('Shift');
+    if (e.metaKey) mods.push('Meta');
+    return mods;
+  }
+
+  function _shortcutFormatKeyCombo(e) {
+    const mods = _shortcutModsFromEvent(e);
+    const key = _shortcutKeyFromEvent(e);
+    if (!key) return mods.join('+');
+    return mods.concat(key).join('+');
+  }
+
+  function _shortcutComboFromEvent(e) {
+    const key = _shortcutKeyFromEvent(e);
+    if (!key) return '';
+    return _shortcutModsFromEvent(e).concat(key).join('+');
+  }
+
+  function _normalizeShortcutKeyToken(token) {
+    const raw = String(token == null ? '' : token).trim();
+    if (!raw) return '';
+    const lower = raw.toLowerCase();
+    if (SHORTCUT_KEY_ALIASES[lower]) return SHORTCUT_KEY_ALIASES[lower];
+    if (SHORTCUT_MEDIA_KEYS.indexOf(raw) !== -1) return raw;
+    if (/^f([1-9]|1[0-9]|2[0-4])$/i.test(raw)) return raw.toUpperCase();
+    if (/^numpad/i.test(raw)) return 'Numpad' + raw.slice(6);
+    if (raw.length === 1) return lower;
+    const named = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Enter', 'Escape',
+      'Tab', 'Backspace', 'Delete', 'Insert', 'Home', 'End', 'PageUp', 'PageDown'];
+    if (named.indexOf(raw) !== -1) return raw;
+    return raw;
+  }
+
+  function _normalizeShortcutCombo(combo) {
+    if (combo == null || combo === '') return '';
+    const tokens = String(combo).split('+').map(function (s) { return s.trim(); }).filter(Boolean);
+    const mods = [];
+    let key = '';
+    for (const token of tokens) {
+      const alias = SHORTCUT_MODIFIER_ALIASES[token.toLowerCase()];
+      if (alias) {
+        if (mods.indexOf(alias) === -1) mods.push(alias);
+        continue;
+      }
+      if (!key) key = _normalizeShortcutKeyToken(token);
+    }
+    if (!key) return '';
+    const ordered = SHORTCUT_MODIFIER_ORDER.filter(function (m) { return mods.indexOf(m) !== -1; });
+    ordered.push(key);
+    return ordered.join('+');
+  }
+
+  function _shortcutFormatDisplay(combo) {
+    if (!combo) return '';
+    const tokens = String(combo).split('+').map(function (s) { return s.trim(); }).filter(Boolean);
+    const mods = [];
+    const keys = [];
+    for (const token of tokens) {
+      const alias = SHORTCUT_MODIFIER_ALIASES[token.toLowerCase()];
+      if (alias) {
+        if (mods.indexOf(alias) === -1) mods.push(alias);
+        continue;
+      }
+      const key = _normalizeShortcutKeyToken(token);
+      if (key && keys.indexOf(key) === -1) keys.push(key);
+    }
+    const ordered = SHORTCUT_MODIFIER_ORDER.filter(function (m) { return mods.indexOf(m) !== -1; });
+    if (keys.length) ordered.push(keys[0]);
+    return ordered.map(function (t) { return SHORTCUT_DISPLAY_KEYS[t] || t; }).join(' + ');
+  }
+
+  function _resolveShortcutBindings(userMap, defaults) {
+    const out = {};
+    for (const id of SHORTCUT_ACTION_IDS) {
+      const hasOwn = userMap && Object.prototype.hasOwnProperty.call(userMap, id);
+      out[id] = _normalizeShortcutCombo(hasOwn ? userMap[id] : (defaults[id] || ''));
+    }
+    return out;
+  }
+
+  function _rebuildShortcutComboMaps() {
+    _inAppComboMap = Object.create(null);
+    _globalComboMap = Object.create(null);
+    for (const id of SHORTCUT_ACTION_IDS) {
+      const c = _inAppBindings[id];
+      if (c && !_inAppComboMap[c]) _inAppComboMap[c] = id;
+    }
+    for (const id of SHORTCUT_ACTION_IDS) {
+      const c = _globalBindings[id];
+      if (c && !_globalComboMap[c]) _globalComboMap[c] = id;
+    }
+  }
+
+  function _seekRelative(deltaMs) {
+    if (!App.backend || !App.backend.seek) return;
+    App.utils.call('get_player_state').then(function (res) {
+      var state = null;
+      try { state = JSON.parse(res); } catch (e) { return; }
+      if (!state || !state.current_track) return;
+      var duration = Number(state.duration) || 0;
+      if (duration <= 0) return;
+      var target = (Number(state.position) || 0) + deltaMs;
+      target = Math.max(0, Math.min(duration - 1, target));
+      App.backend.seek(Math.floor(target));
+    }).catch(function () {  });
+  }
+
+  function _applyVolume(vol) {
+    var v = Math.max(0, Math.min(100, Math.round(Number(vol) || 0)));
+    _lastKnownVolume = v;
+    if (App.backend && App.backend.set_volume) App.backend.set_volume(v);
+  }
 
   function _adjustVolume(delta) {
-    App.utils.call('get_player_state').then(function (res) {
-      const state = JSON.parse(res);
-      const newVol = Math.max(0, Math.min(100, (state.volume || 80) + delta));
-      App.backend.set_volume(newVol);
-    });
+    if (_lastKnownVolume == null) {
+      App.utils.call('get_player_state').then(function (res) {
+        var state = JSON.parse(res);
+        _lastKnownVolume = Number(state.volume) || 0;
+        _applyVolume(_lastKnownVolume + delta);
+      }).catch(function () {  });
+      return;
+    }
+    var next = _lastKnownVolume + delta;
+    if (next > 0) _lastVolumeBeforeMute = null;
+    _applyVolume(next);
   }
 
   function _toggleMute() {
-    App.utils.call('get_player_state').then(function (res) {
-      const state = JSON.parse(res);
-      const current = state.volume || 0;
-      if (current > 0) {
-        _lastVolumeBeforeMute = current;
-        App.backend.set_volume(0);
-      } else {
-        App.backend.set_volume(_lastVolumeBeforeMute || 80);
-      }
+    if (_lastKnownVolume == null) {
+      App.utils.call('get_player_state').then(function (res) {
+        var state = JSON.parse(res);
+        _lastKnownVolume = Number(state.volume) || 0;
+        _doToggleMute();
+      }).catch(function () {  });
+      return;
+    }
+    _doToggleMute();
+  }
+
+  function _doToggleMute() {
+    if (_lastKnownVolume > 0) {
+      _lastVolumeBeforeMute = _lastKnownVolume;
+      _applyVolume(0);
+    } else {
+      _applyVolume(_lastVolumeBeforeMute || 80);
+      _lastVolumeBeforeMute = null;
+    }
+  }
+
+  function _runShortcutAction(actionId) {
+    const action = SHORTCUT_ACTIONS[actionId];
+    if (!action) return false;
+    try {
+      action.handler();
+      return true;
+    } catch (e) {
+      console.error('[shortcuts] action failed:', actionId, e);
+      return false;
+    }
+  }
+
+  function _notifyShortcutSubscribers() {
+    _shortcutSubscribers.slice().forEach(function (fn) {
+      try { fn(); } catch (e) { console.error('[shortcuts] subscriber failed:', e); }
     });
   }
 
-  function _formatKeyCombo(e) {
-    const parts = [];
-    if (e.ctrlKey) parts.push('Ctrl');
-    if (e.altKey) parts.push('Alt');
-    if (e.shiftKey) parts.push('Shift');
-    if (e.metaKey) parts.push('Meta');
-
-    let key = e.key;
-
-    const mediaKeys = ['MediaTrackNext', 'MediaTrackPrevious', 'MediaPlayPause', 'MediaStop', 'VolumeUp', 'VolumeDown', 'VolumeMute'];
-    if (mediaKeys.includes(key)) {
-
-    } else if (key.length === 1) {
-      key = key.toLowerCase();
-    } else if (key === ' ') {
-      key = 'Space';
+  function _syncGlobalShortcuts() {
+    if (!window.pywebview || !window.pywebview.api || !App.utils || !App.utils.call) {
+      return Promise.resolve(null);
     }
-
-    if (!mediaKeys.includes(key) && key !== 'Control' && key !== 'Alt' && key !== 'Shift' && key !== 'Meta') {
-      parts.push(key);
-    } else if (mediaKeys.includes(key)) {
-      return key;
-    }
-    return parts.join('+');
+    const payload = JSON.stringify({
+      enabled: !!_shortcutSettings.shortcuts_global_enabled,
+      bindings: _shortcutSettings.shortcuts_global_enabled ? _globalBindings : {},
+    });
+    return App.utils.call('sync_global_shortcuts', payload).then(function (res) {
+      var data = null;
+      if (res) {
+        try { data = typeof res === 'string' ? JSON.parse(res) : res; } catch (e) { data = null; }
+      }
+      if (data && data.status) {
+        _globalStatus = data.status || {};
+        _globalSupported = data.supported !== false;
+      } else {
+        _globalStatus = {};
+        _globalSupported = false;
+      }
+      _notifyShortcutSubscribers();
+      return data;
+    }).catch(function (e) {
+      console.warn('[shortcuts] sync global shortcuts failed:', e);
+      _globalStatus = {};
+      _globalSupported = false;
+      _notifyShortcutSubscribers();
+      return null;
+    });
   }
 
-  function _getComboFromPressedKeys() {
-    const parts = [];
+  function _shortcutSettingsDiffer(settings) {
+    const s = settings || {};
+    const inApp = _resolveShortcutBindings(s.shortcuts || {}, SHORTCUT_IN_APP_DEFAULTS);
+    const glob = _resolveShortcutBindings(s.shortcuts_global || {}, SHORTCUT_GLOBAL_DEFAULTS);
+    if (JSON.stringify(inApp) !== JSON.stringify(_inAppBindings)) return true;
+    if (JSON.stringify(glob) !== JSON.stringify(_globalBindings)) return true;
+    return !!s.shortcuts_global_enabled !== !!_shortcutSettings.shortcuts_global_enabled;
+  }
 
-    if (_pressedKeys.has('Control') || _pressedKeys.has('Ctrl')) parts.push('Ctrl');
-    if (_pressedKeys.has('Alt')) parts.push('Alt');
-    if (_pressedKeys.has('Shift')) parts.push('Shift');
-    if (_pressedKeys.has('Meta')) parts.push('Meta');
-
-    const modifierKeys = ['Control', 'Ctrl', 'Alt', 'Shift', 'Meta'];
-    const mainKeys = Array.from(_pressedKeys).filter(k => !modifierKeys.includes(k));
-    if (mainKeys.length > 0) {
-      parts.push(mainKeys[0]);
-    }
-
-    return parts.join('+');
+  function _applyShortcutSettings(settings) {
+    const s = settings || {};
+    const prevEnabled = !!_shortcutSettings.shortcuts_global_enabled;
+    _shortcutSettings = {
+      shortcuts: (s.shortcuts && typeof s.shortcuts === 'object' && !Array.isArray(s.shortcuts)) ? s.shortcuts : {},
+      shortcuts_global: (s.shortcuts_global && typeof s.shortcuts_global === 'object' && !Array.isArray(s.shortcuts_global)) ? s.shortcuts_global : {},
+      shortcuts_global_enabled: !!s.shortcuts_global_enabled,
+    };
+    const nextInApp = _resolveShortcutBindings(_shortcutSettings.shortcuts, SHORTCUT_IN_APP_DEFAULTS);
+    const nextGlobal = _resolveShortcutBindings(_shortcutSettings.shortcuts_global, SHORTCUT_GLOBAL_DEFAULTS);
+    const changed = JSON.stringify(nextInApp) !== JSON.stringify(_inAppBindings) ||
+      JSON.stringify(nextGlobal) !== JSON.stringify(_globalBindings) ||
+      _shortcutSettings.shortcuts_global_enabled !== prevEnabled;
+    _inAppBindings = nextInApp;
+    _globalBindings = nextGlobal;
+    _rebuildShortcutComboMaps();
+    if (!changed) return Promise.resolve(null);
+    if (!_shortcutSettings.shortcuts_global_enabled) _globalStatus = {};
+    _notifyShortcutSubscribers();
+    return _syncGlobalShortcuts();
   }
 
   function _loadShortcuts() {
-    App.utils.call('get_settings').then(function (res) {
-      const settings = JSON.parse(res);
-      _shortcutConfig = settings.shortcuts || {};
+    return App.utils.call('get_settings').then(function (res) {
+      var settings = {};
+      try { settings = JSON.parse(res) || {}; } catch (e) { settings = {}; }
+      return _applyShortcutSettings(settings);
+    }).catch(function (e) {
+      console.error('[shortcuts] load failed:', e);
+      return null;
     });
   }
 
-  function _checkShortcut(combo) {
-    if (!combo) return false;
-    for (const actionId in _shortcutConfig) {
-      if (_shortcutConfig[actionId] === combo) {
-        const action = SHORTCUT_ACTIONS[actionId];
-        if (action) {
-          action.handler();
-          return true;
-        }
+  function _validateShortcutBinding(scope, actionId, combo) {
+    const norm = _normalizeShortcutCombo(combo);
+    if (!norm) return { ok: false, reason: 'invalid' };
+    const tokens = norm.split('+');
+    const key = tokens[tokens.length - 1];
+    const mods = tokens.slice(0, -1);
+
+    if (scope === 'global') {
+      if (!SHORTCUT_GLOBAL_KEYS[key]) return { ok: false, reason: 'unsupportedKey' };
+      const special = SHORTCUT_MEDIA_KEYS.indexOf(key) !== -1 || /^F([1-9]|1[0-9]|2[0-4])$/.test(key);
+      if (!mods.length && !special) return { ok: false, reason: 'needsModifier' };
+    } else if (!mods.length) {
+      // 单键里把界面共用的导航/编辑键留给界面本身
+      if (key === 'Tab' || key === 'Backspace' || key === 'Delete' || key === 'Escape' || key === 'ContextMenu') {
+        return { ok: false, reason: 'reserved' };
       }
     }
-    return false;
+
+    const map = scope === 'global' ? _globalBindings : _inAppBindings;
+    for (const id of SHORTCUT_ACTION_IDS) {
+      if (id === actionId) continue;
+      if (_normalizeShortcutCombo(map[id] || '') === norm) {
+        return { ok: false, reason: 'conflict', action: id };
+      }
+    }
+    return { ok: true, combo: norm };
   }
 
-  function _onKeyDown(e) {
-    if (!App.backend) return;
+  function _getShortcutState() {
+    return {
+      actions: SHORTCUT_ACTIONS,
+      groups: SHORTCUT_GROUPS,
+      actionIds: SHORTCUT_ACTION_IDS.slice(),
+      defaults: { inApp: SHORTCUT_IN_APP_DEFAULTS, global: SHORTCUT_GLOBAL_DEFAULTS },
+      bindings: { inApp: Object.assign({}, _inAppBindings), global: Object.assign({}, _globalBindings) },
+      enabled: !!_shortcutSettings.shortcuts_global_enabled,
+      status: Object.assign({}, _globalStatus),
+      supported: _globalSupported,
+      actionLabel: function (id) {
+        return App.i18n ? App.i18n.t('shortcut.' + id) : id;
+      },
+    };
+  }
 
-    const tag = e.target.tagName;
-    const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || e.target.isContentEditable;
+  function _subscribeShortcuts(fn) {
+    if (typeof fn !== 'function') return function () {  };
+    _shortcutSubscribers.push(fn);
+    return function () {
+      var idx = _shortcutSubscribers.indexOf(fn);
+      if (idx !== -1) _shortcutSubscribers.splice(idx, 1);
+    };
+  }
+
+  function _onShortcutKeyDown(e) {
+    if (!App.backend) return;
+    if (_recordingShortcut) return;
+    if (e.defaultPrevented) return;
+
+    const target = e.target;
+    const tag = target && target.tagName;
+    const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' ||
+      !!(target && target.isContentEditable);
     if (isEditable) return;
 
-    const now = Date.now();
+    // 对话框 / 右键菜单 / 子菜单 / 引导页打开时让位给当前最上层界面
+    if (App.utils && App.utils.hasOpenModal && App.utils.hasOpenModal()) return;
 
-    if (now - _lastKeyDownTime > KEY_COMBO_TIMEOUT) {
-      _pressedKeys.clear();
-    }
-    _lastKeyDownTime = now;
+    const combo = _shortcutComboFromEvent(e);
+    if (!combo) return;
 
-    let keyName = e.key;
-    if (keyName === 'Control') keyName = 'Ctrl';
-    if (keyName.length === 1) keyName = keyName.toLowerCase();
-    if (keyName === ' ') keyName = 'Space';
+    // 同一组合同时被注册成全局热键时，系统会先截获；这里不再重复触发
+    if (_shortcutSettings.shortcuts_global_enabled && _globalComboMap[combo]) return;
 
-    _pressedKeys.add(keyName);
+    const actionId = _inAppComboMap[combo];
+    if (!actionId) return;
+    const action = SHORTCUT_ACTIONS[actionId];
+    if (!action) return;
 
-    if (e.ctrlKey) _pressedKeys.add('Ctrl');
-    if (e.altKey) _pressedKeys.add('Alt');
-    if (e.shiftKey) _pressedKeys.add('Shift');
-    if (e.metaKey) _pressedKeys.add('Meta');
-
-    const combo = _getComboFromPressedKeys();
-    if (_checkShortcut(combo)) {
+    if (e.repeat && !action.allowRepeat) {
       e.preventDefault();
-      _pressedKeys.clear();
+      return;
+    }
+    if (_runShortcutAction(actionId)) {
+      e.preventDefault();
+      e.stopPropagation();
     }
   }
 
-  function _onKeyUp(e) {
-    let keyName = e.key;
-    if (keyName === 'Control') keyName = 'Ctrl';
-    if (keyName.length === 1) keyName = keyName.toLowerCase();
-    if (keyName === ' ') keyName = 'Space';
+  document.addEventListener('keydown', _onShortcutKeyDown);
 
-    _pressedKeys.delete(keyName);
-
-    if (!e.ctrlKey) _pressedKeys.delete('Ctrl');
-    if (!e.altKey) _pressedKeys.delete('Alt');
-    if (!e.shiftKey) _pressedKeys.delete('Shift');
-    if (!e.metaKey) _pressedKeys.delete('Meta');
+  if (window.__bridge && window.__bridge.on) {
+    window.__bridge.on('shortcut_action', function (payload) {
+      if (_recordingShortcut) return;
+      if (App.utils && App.utils.hasOpenModal && App.utils.hasOpenModal()) return;
+      var data = payload;
+      if (typeof data === 'string') {
+        try { data = JSON.parse(data); } catch (e) { return; }
+      }
+      if (!data || !data.action) return;
+      _runShortcutAction(String(data.action));
+    });
   }
 
-  document.addEventListener('keydown', _onKeyDown);
-  document.addEventListener('keyup', _onKeyUp);
   App.shortcuts = {
     actions: SHORTCUT_ACTIONS,
-    formatKeyCombo: _formatKeyCombo,
+    groups: SHORTCUT_GROUPS,
+    defaults: { inApp: SHORTCUT_IN_APP_DEFAULTS, global: SHORTCUT_GLOBAL_DEFAULTS },
+    formatKeyCombo: _shortcutFormatKeyCombo,
+    formatDisplay: _shortcutFormatDisplay,
+    normalizeCombo: _normalizeShortcutCombo,
+    validateBinding: _validateShortcutBinding,
     reload: _loadShortcuts,
-    getConfig: () => _shortcutConfig,
+    syncGlobal: _syncGlobalShortcuts,
+    getState: _getShortcutState,
+    subscribe: _subscribeShortcuts,
+    setRecording: function (on) { _recordingShortcut = !!on; },
+    isRecording: function () { return _recordingShortcut; },
+    trigger: function (actionId) {
+      if (_recordingShortcut) return false;
+      return _runShortcutAction(actionId);
+    },
+    getConfig: function () { return Object.assign({}, _shortcutSettings.shortcuts); },
   };
 
   document.querySelectorAll('.nav-item').forEach(el => {
@@ -1472,221 +2098,257 @@
     });
   });
 
-  const playlistsNavBtn = document.getElementById('nav-playlists');
-  const playlistsSubmenu = document.getElementById('nav-playlists-submenu');
+  const playlistsNavEl = document.getElementById('nav-playlists');
   const playlistsListEl = document.getElementById('nav-playlists-list');
-  const playlistAddBtn = document.getElementById('nav-playlist-add');
-  const playlistImportBtn = document.getElementById('nav-playlist-import');
+  const playlistsNavBtn = document.getElementById('nav-playlists-btn');
+  const playlistsIndicatorEl = document.getElementById('nav-playlists-indicator');
+  const playlistsMenuEl = document.getElementById('nav-playlists-menu');
+  const playlistsMenuListEl = document.getElementById('nav-playlists-menu-list');
+  var _playlistsMode = 'inline';
+  var _playlistsData = [];
 
-  function _positionPlaylistsSubmenu() {
-    if (!playlistsNavBtn || !playlistsSubmenu) return;
+  function _isPlaylistsMenuMode() { return _playlistsMode === 'menu'; }
+
+  // ── 「展开菜单」模式：浮层歌单面板的开合与定位 ─────────────────────────
+  function _positionPlaylistsMenu() {
+    if (!playlistsNavBtn || !playlistsMenuEl) return;
     const rect = playlistsNavBtn.getBoundingClientRect();
-
     const navDrawer = document.getElementById('nav-drawer');
     const navRect = navDrawer ? navDrawer.getBoundingClientRect() : { right: 80 };
-    const submenuWidth = playlistsSubmenu.offsetWidth || 320;
+    const menuWidth = playlistsMenuEl.offsetWidth || 320;
     const viewportWidth = window.innerWidth;
     let left = navRect.right + 4;
-
-    if (left + submenuWidth > viewportWidth - 8) {
-      left = Math.max(8, viewportWidth - submenuWidth - 8);
+    if (left + menuWidth > viewportWidth - 8) {
+      left = Math.max(8, viewportWidth - menuWidth - 8);
     }
-    playlistsSubmenu.style.left = left + 'px';
-
-    const submenuHeight = playlistsSubmenu.offsetHeight || 320;
+    playlistsMenuEl.style.left = left + 'px';
+    const menuHeight = playlistsMenuEl.offsetHeight || 320;
     let top = rect.top + rect.height / 2 - 24;
-    if (top + submenuHeight > window.innerHeight - 8) {
-      top = window.innerHeight - submenuHeight - 8;
+    if (top + menuHeight > window.innerHeight - 8) {
+      top = window.innerHeight - menuHeight - 8;
     }
     if (top < 8) top = 8;
-    playlistsSubmenu.style.top = top + 'px';
+    playlistsMenuEl.style.top = top + 'px';
   }
 
-  function _openPlaylistsSubmenu() {
-    if (!playlistsSubmenu) return;
-    playlistsSubmenu.hidden = false;
+  function _openPlaylistsMenu() {
+    if (!playlistsMenuEl || !_isPlaylistsMenuMode()) return;
+    playlistsMenuEl.hidden = false;
     if (playlistsNavBtn) playlistsNavBtn.setAttribute('aria-expanded', 'true');
-    _positionPlaylistsSubmenu();
-
-    requestAnimationFrame(_positionPlaylistsSubmenu);
+    _positionPlaylistsMenu();
+    requestAnimationFrame(_positionPlaylistsMenu);
+    _syncPlaylistActiveState();
   }
 
-  function _closePlaylistsSubmenu() {
-    if (!playlistsSubmenu) return;
-    playlistsSubmenu.hidden = true;
+  function _closePlaylistsMenu() {
+    if (!playlistsMenuEl) return;
+    playlistsMenuEl.hidden = true;
     if (playlistsNavBtn) playlistsNavBtn.setAttribute('aria-expanded', 'false');
   }
 
-  function _isPlaylistsSubmenuOpen() {
-    return playlistsSubmenu && !playlistsSubmenu.hidden;
+  function _isPlaylistsMenuOpen() {
+    return !!(playlistsMenuEl && !playlistsMenuEl.hidden);
+  }
+
+  function _togglePlaylistsMenu() {
+    if (_isPlaylistsMenuOpen()) _closePlaylistsMenu();
+    else _openPlaylistsMenu();
+  }
+
+  // ── 「铺在侧边栏」模式：拖歌时提示可放下 ─────────────────────────────
+  function _openPlaylistsDropTarget() {
+    if (_isPlaylistsMenuMode()) { _openPlaylistsMenu(); return; }
+    if (!playlistsNavEl) return;
+    playlistsNavEl.classList.add('is-drop-ready');
+    var first = playlistsListEl && playlistsListEl.querySelector('.nav-playlist-item');
+    var scroller = document.getElementById('nav-scroll');
+    if (first && scroller && scroller.scrollHeight > scroller.clientHeight) {
+      try { first.scrollIntoView({ block: 'nearest' }); } catch (e) { /* noop */ }
+    }
+  }
+
+  function _closePlaylistsDropTarget() {
+    if (_isPlaylistsMenuMode()) { _closePlaylistsMenu(); return; }
+    if (playlistsNavEl) playlistsNavEl.classList.remove('is-drop-ready');
+  }
+
+  function _playlistKey(source, id) {
+    return (source === 'subsonic' ? 'remote:' : 'local:') + parseInt(id, 10);
+  }
+
+  function _syncPlaylistActiveState() {
+    var key = null;
+    if (App.state.currentPage === 'playlists' && App.state.currentPageParams && App.state.currentPageParams.playlist_id) {
+      key = _playlistKey(App.state.currentPageParams.source, App.state.currentPageParams.playlist_id);
+    }
+
+    // 侧栏模式：歌单形状高亮；当前歌单被滚出侧栏可视区时带回视野（整条侧栏统一滚动）
+    if (playlistsListEl) {
+      var items = playlistsListEl.querySelectorAll('.nav-playlist-item');
+      var activeEl = null;
+      for (var i = 0; i < items.length; i++) {
+        var on = key !== null && items[i].dataset.playlistKey === key;
+        items[i].classList.toggle('active', on);
+        if (on) activeEl = items[i];
+      }
+      var scroller = document.getElementById('nav-scroll');
+      if (!_isPlaylistsMenuMode() && activeEl && scroller && scroller.scrollHeight > scroller.clientHeight) {
+        var viewRect = scroller.getBoundingClientRect();
+        var itemRect = activeEl.getBoundingClientRect();
+        if (itemRect.top < viewRect.top) {
+          scroller.scrollTop -= (viewRect.top - itemRect.top);
+        } else if (itemRect.bottom > viewRect.bottom) {
+          scroller.scrollTop += (itemRect.bottom - viewRect.bottom);
+        }
+      }
+    }
+
+    // 展开菜单模式：面板行高亮；面板开着时把当前歌单滚进面板可视区
+    if (playlistsMenuListEl) {
+      var menuItems = playlistsMenuListEl.querySelectorAll('.playlist-menu-item');
+      var activeMenuEl = null;
+      for (var j = 0; j < menuItems.length; j++) {
+        var mOn = key !== null && menuItems[j].dataset.playlistKey === key;
+        menuItems[j].classList.toggle('active', mOn);
+        if (mOn) activeMenuEl = menuItems[j];
+      }
+      if (activeMenuEl && _isPlaylistsMenuOpen()) {
+        var view = playlistsMenuListEl.getBoundingClientRect();
+        var ir = activeMenuEl.getBoundingClientRect();
+        if (ir.top < view.top) playlistsMenuListEl.scrollTop -= (view.top - ir.top);
+        else if (ir.bottom > view.bottom) playlistsMenuListEl.scrollTop += (ir.bottom - view.bottom);
+      }
+    }
+
+    // 「歌单」菜单按钮：当前在歌单页时点亮
+    if (playlistsNavBtn) playlistsNavBtn.classList.toggle('active', App.state.currentPage === 'playlists');
   }
 
   function _renderPlaylistsNavIcon(playlists) {
-    var indicator = document.getElementById('nav-playlists-indicator');
-    if (!indicator) return;
+    if (!playlistsIndicatorEl) return;
     var covers = [];
     (playlists || []).some(function (pl) {
       covers = App.utils.playlistCovers(pl, 128);
       return covers.length > 0;
     });
-    indicator.innerHTML = App.utils.playlistArt({ seed: 'playlists', covers: covers });
-    App.utils.tintPlaylistArt(indicator);
+    playlistsIndicatorEl.innerHTML = App.utils.playlistArt({ seed: 'playlists', covers: covers });
+    App.utils.tintPlaylistArt(playlistsIndicatorEl);
   }
 
-  function _renderPlaylistsSubmenu(playlists) {
-    if (!playlistsListEl) return;
+  function _bindPlaylistItem(item, pl) {
+    item.dataset.playlistKey = _playlistKey(pl.source, pl.id);
+    item.dataset.playlistId = pl.id;
+    item.title = pl.name || '';
+    item.setAttribute('aria-label', pl.name || '');
 
-    playlistsListEl.innerHTML = '';
+    item.addEventListener('click', function () {
+      if (_isPlaylistsMenuMode()) _closePlaylistsMenu();
+      navigate('playlists', { playlist_id: pl.id, playlist_name: pl.name, source: pl.source, server_id: pl.server_id, remote_id: pl.remote_id, server_name: pl.server_name, cover_art_id: pl.cover_art_id, owner: pl.owner, owner_email: pl.owner_email });
+    });
+
+    item.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      item.classList.add('drag-over');
+    });
+    item.addEventListener('dragleave', function () {
+      item.classList.remove('drag-over');
+    });
+    item.addEventListener('drop', function (e) {
+      e.preventDefault();
+      item.classList.remove('drag-over');
+
+      if (App._dragCloseTimer) { clearTimeout(App._dragCloseTimer); App._dragCloseTimer = null; }
+      App._dragOpenedSubmenu = false;
+      if (_isPlaylistsMenuMode()) _closePlaylistsMenu();
+      else _closePlaylistsDropTarget();
+
+      var raw = e.dataTransfer.getData('text/plain');
+      if (!raw) return;
+      try {
+        var ids = JSON.parse(raw);
+        if (!Array.isArray(ids) || ids.length === 0) return;
+        var isRemote = pl.source === 'subsonic';
+        var method = isRemote ? 'add_tracks_to_remote_playlist' : 'add_tracks_to_playlist';
+        App.utils.call(method, pl.id, JSON.stringify(ids)).then(function (res) {
+          try {
+            var r = JSON.parse(res);
+            if (r.error) {
+              App.utils.toast(r.error);
+            } else {
+              App.utils.toast(App.i18n.t('playlist.tracksAdded', { count: r.added || 0, name: pl.name }));
+              if (r.skipped > 0) {
+                App.utils.toast(App.i18n.t('playlist.tracksSkipped', { count: r.skipped }));
+              }
+            }
+          } catch (e) {  }
+        });
+      } catch (err) {
+        console.warn('[playlists] drop parse error:', err);
+      }
+    });
+  }
+
+  function _playlistArtHtml(pl) {
+    return App.utils.playlistArt({
+      seed: pl.name || ('pl' + pl.id),
+      covers: App.utils.playlistCovers(pl, 128),
+    });
+  }
+
+  function _renderPlaylistsNav(playlists) {
     var t = App.i18n ? App.i18n.t.bind(App.i18n) : function (k) { return k; };
     var all = playlists || [];
+    _playlistsData = all;
     _renderPlaylistsNavIcon(all);
 
-    function _groupTitle(label) {
-      var el = document.createElement('div');
-      el.className = 'nav-submenu-group-title';
-      var name = document.createElement('span');
-      name.className = 'nav-submenu-group-label';
-      name.textContent = label;
-      el.appendChild(name);
-      return el;
-    }
-
-    function _groupList() {
-      var el = document.createElement('div');
-      el.className = 'md-seglist nav-submenu-group-list';
-      return el;
-    }
-
-    // 一组 = 小标题 + 一个分段列表；组之间不画分隔线（靠小标题分段）
-    function _appendGroup(label, build) {
-      playlistsListEl.appendChild(_groupTitle(label));
-      var list = _groupList();
-      build(list);
-      playlistsListEl.appendChild(list);
-    }
-
-    function _emptyItem() {
-      var el = document.createElement('div');
-      el.className = 'nav-submenu-empty';
-      el.innerHTML = '<span class="material-symbols-rounded">queue_music</span><p>' +
-        App.utils.esc(t('empty.noPlaylists')) + '</p>';
-      return el;
-    }
-
-    function _playlistItem(pl, isRemote) {
-      var item = document.createElement('button');
-      item.type = 'button';
-      item.className = 'nav-submenu-item';
-
-      var iconHtml = App.utils.playlistArt({
-        seed: pl.name || ('pl' + pl.id),
-        covers: App.utils.playlistCovers(pl, 128),
-      });
-
-      item.innerHTML = iconHtml +
-        '<span class="nav-submenu-item-name">' + App.utils.esc(pl.name) + '</span>' +
-        '<span class="nav-submenu-item-count">' + (pl.track_count || 0) + '</span>';
-
-      item.addEventListener('click', function () {
-        _closePlaylistsSubmenu();
-        navigate('playlists', { playlist_id: pl.id, playlist_name: pl.name, source: pl.source, server_id: pl.server_id, remote_id: pl.remote_id, server_name: pl.server_name, cover_art_id: pl.cover_art_id, owner: pl.owner, owner_email: pl.owner_email });
-      });
-
-      item.addEventListener('dragover', function (e) {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'copy';
-        item.classList.add('drag-over');
-      });
-      item.addEventListener('dragleave', function () {
-        item.classList.remove('drag-over');
-      });
-      item.addEventListener('drop', function (e) {
-        e.preventDefault();
-        item.classList.remove('drag-over');
-
-        if (App._dragCloseTimer) { clearTimeout(App._dragCloseTimer); App._dragCloseTimer = null; }
-        if (App._dragOpenedSubmenu) {
-          if (App.playlists && App.playlists.closeSubmenu) App.playlists.closeSubmenu();
-          App._dragOpenedSubmenu = false;
-        }
-        var raw = e.dataTransfer.getData('text/plain');
-        if (!raw) return;
-        try {
-          var ids = JSON.parse(raw);
-          if (!Array.isArray(ids) || ids.length === 0) return;
-          var method = isRemote ? 'add_tracks_to_remote_playlist' : 'add_tracks_to_playlist';
-          App.utils.call(method, pl.id, JSON.stringify(ids)).then(function (res) {
-            try {
-              var r = JSON.parse(res);
-              if (r.error) {
-                App.utils.toast(r.error);
-              } else {
-                App.utils.toast(App.i18n.t('playlist.tracksAdded', { count: r.added || 0, name: pl.name }));
-                if (r.skipped > 0) {
-                  App.utils.toast(App.i18n.t('playlist.tracksSkipped', { count: r.skipped }));
-                }
-              }
-            } catch (e) {  }
-          });
-        } catch (err) {
-          console.warn('[playlists] drop parse error:', err);
-        }
-      });
-
-      return item;
-    }
-
-    // ① 探新 / 每日合集：独立成卡，不挂在任何分类标题下
-    (function () {
-      var featureList = _groupList();
-      var feature = document.createElement('button');
-      feature.type = 'button';
-      feature.className = 'nav-submenu-feature';
-      feature.innerHTML =
-        '<span class="nav-submenu-feature-icon material-symbols-rounded">auto_awesome</span>' +
-        '<span class="nav-submenu-feature-body">' +
-          '<span class="nav-submenu-feature-title">' + App.utils.esc(t('yourMix.title')) + '</span>' +
-          '<span class="nav-submenu-feature-sub">' + App.utils.esc(t('yourMix.featured')) + '</span>' +
-        '</span>' +
-        '<span class="material-symbols-rounded nav-submenu-feature-chevron">chevron_right</span>';
-      feature.addEventListener('click', function () {
-        _closePlaylistsSubmenu();
-        navigate('your_mix');
-      });
-      featureList.appendChild(feature);
-      playlistsListEl.appendChild(featureList);
-    })();
-
-    // ② 本地歌单 / ③ 各远程服务器的歌单
-    var locals = [];
-    var remotesByServer = new Map();
-    all.forEach(function (pl) {
-      if (pl.source === 'subsonic') {
-        var key = pl.server_id || pl.server_name || 'remote';
-        if (!remotesByServer.has(key)) {
-          remotesByServer.set(key, { name: pl.server_name || t('playlist.remote'), items: [] });
-        }
-        remotesByServer.get(key).items.push(pl);
+    // ① 侧栏列表（铺在侧边栏）：形状图标 + 名称；窄侧栏只显示形状，宽侧栏显示名称；不显示曲目数量
+    if (playlistsListEl) {
+      playlistsListEl.innerHTML = '';
+      if (all.length === 0) {
+        var empty = document.createElement('div');
+        empty.className = 'nav-playlist-empty';
+        empty.innerHTML = '<span class="material-symbols-rounded">queue_music</span>' +
+          '<span class="nav-playlist-empty-text">' + App.utils.esc(t('cm.noPlaylists')) + '</span>';
+        playlistsListEl.appendChild(empty);
       } else {
-        locals.push(pl);
+        all.forEach(function (pl) {
+          var item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'nav-playlist-item';
+          item.innerHTML = '<span class="nav-playlist-indicator">' + _playlistArtHtml(pl) + '</span>' +
+            '<span class="nav-playlist-name">' + App.utils.esc(pl.name) + '</span>';
+          _bindPlaylistItem(item, pl);
+          playlistsListEl.appendChild(item);
+        });
       }
-    });
+      App.utils.tintPlaylistArt(playlistsListEl);
+    }
 
-    _appendGroup(t('nav.localPlaylists'), function (list) {
-      if (locals.length === 0) {
-        list.appendChild(_emptyItem());
-        return;
+    // ② 展开菜单面板列表：列表行＝形状图标 + 名称（同样不显示曲目数量）
+    if (playlistsMenuListEl) {
+      playlistsMenuListEl.innerHTML = '';
+      if (all.length === 0) {
+        var mEmpty = document.createElement('div');
+        mEmpty.className = 'nav-submenu-empty';
+        mEmpty.innerHTML = '<span class="material-symbols-rounded">queue_music</span><p>' +
+          App.utils.esc(t('cm.noPlaylists')) + '</p>';
+        playlistsMenuListEl.appendChild(mEmpty);
+      } else {
+        all.forEach(function (pl) {
+          var row = document.createElement('button');
+          row.type = 'button';
+          row.className = 'nav-submenu-item playlist-menu-item';
+          row.innerHTML = _playlistArtHtml(pl) +
+            '<span class="nav-submenu-item-name">' + App.utils.esc(pl.name) + '</span>';
+          _bindPlaylistItem(row, pl);
+          playlistsMenuListEl.appendChild(row);
+        });
       }
-      locals.forEach(function (pl) { list.appendChild(_playlistItem(pl, false)); });
-    });
+      App.utils.tintPlaylistArt(playlistsMenuListEl);
+    }
 
-    remotesByServer.forEach(function (group) {
-      _appendGroup(group.name, function (list) {
-        group.items.forEach(function (pl) { list.appendChild(_playlistItem(pl, true)); });
-      });
-    });
-
-    App.utils.tintPlaylistArt(playlistsListEl);
+    _syncPlaylistActiveState();
   }
 
   App.playlists = App.playlists || {};
@@ -1694,41 +2356,56 @@
     return App.utils.call('get_playlists').then(function (res) {
       const list = JSON.parse(res);
       App.state.allPlaylists = list;
-      _renderPlaylistsSubmenu(list);
+      _renderPlaylistsNav(list);
       return list;
     });
   };
-  App.playlists.openSubmenu = _openPlaylistsSubmenu;
-  App.playlists.closeSubmenu = _closePlaylistsSubmenu;
-  App.playlists.toggleSubmenu = function () {
-    if (_isPlaylistsSubmenuOpen()) _closePlaylistsSubmenu();
-    else _openPlaylistsSubmenu();
+  App.playlists.openSubmenu = _openPlaylistsDropTarget;
+  App.playlists.closeSubmenu = _closePlaylistsDropTarget;
+  App.playlists.syncActive = _syncPlaylistActiveState;
+  App.playlists.setMode = function (mode) {
+    mode = mode === 'menu' ? 'menu' : 'inline';
+    _playlistsMode = mode;
+    document.body.classList.toggle('nav-playlists-menu-mode', mode === 'menu');
+    if (mode !== 'menu') _closePlaylistsMenu();
+    _renderPlaylistsNav(_playlistsData.length ? _playlistsData : (App.state.allPlaylists || []));
   };
+  App.playlists.getMode = function () { return _playlistsMode; };
 
   if (playlistsNavBtn) {
     playlistsNavBtn.addEventListener('click', function (e) {
       e.stopPropagation();
-      App.playlists.toggleSubmenu();
+      if (!_isPlaylistsMenuMode()) return;
+      _togglePlaylistsMenu();
     });
   }
 
-  if (playlistAddBtn) {
-    playlistAddBtn.addEventListener('click', function (e) {
+  document.querySelectorAll('[data-playlist-action]').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
       e.stopPropagation();
-      _promptCreatePlaylist();
+      _closePlaylistsMenu();
+      _closePlaylistsDropTarget();
+      var action = btn.getAttribute('data-playlist-action');
+      if (action === 'add') _promptCreatePlaylist();
+      else if (action === 'import') _promptImportSubsonicPlaylists();
     });
-  }
+  });
 
-  if (playlistImportBtn) {
-    playlistImportBtn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      _promptImportSubsonicPlaylists();
-    });
-  }
+  // 面板开着时：点外面 / Esc / 窗口尺寸变化都收起或重新定位
+  document.addEventListener('click', function (e) {
+    if (!_isPlaylistsMenuOpen()) return;
+    if (playlistsMenuEl && playlistsMenuEl.contains(e.target)) return;
+    if (playlistsNavBtn && playlistsNavBtn.contains(e.target)) return;
+    _closePlaylistsMenu();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && _isPlaylistsMenuOpen()) _closePlaylistsMenu();
+  });
+  window.addEventListener('resize', function () {
+    if (_isPlaylistsMenuOpen()) _positionPlaylistsMenu();
+  });
 
   function _promptCreatePlaylist() {
-
-    _closePlaylistsSubmenu();
 
     const overlay = document.createElement('div');
     overlay.className = 'cmd-dialog-overlay';
@@ -1794,23 +2471,13 @@
     confirmBtn.addEventListener('click', create);
     input.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') create();
-      else if (e.key === 'Escape') close();
+      else if (e.key === 'Escape') { e.stopPropagation(); close(); }
     });
     overlay.addEventListener('click', function (e) {
       if (e.target === overlay) close();
     });
   }
 
-  document.addEventListener('click', function (e) {
-    if (!_isPlaylistsSubmenuOpen()) return;
-    if (playlistsSubmenu && playlistsSubmenu.contains(e.target)) return;
-    if (playlistsNavBtn && playlistsNavBtn.contains(e.target)) return;
-    _closePlaylistsSubmenu();
-  });
-
-  window.addEventListener('resize', function () {
-    if (_isPlaylistsSubmenuOpen()) _positionPlaylistsSubmenu();
-  });
 
   let _resizingTimer = null;
   window.addEventListener('resize', function () {
@@ -1821,11 +2488,6 @@
     }, 120);
   });
 
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && _isPlaylistsSubmenuOpen()) {
-      _closePlaylistsSubmenu();
-    }
-  });
 
   var _audioEngine = null;
 
@@ -1861,38 +2523,39 @@
       window.__electronAPI.sendAudioPositionTick(ms);
     };
     _audioEngine.onCrossfadeStart = function () {
-
       if (window.__electronAPI && window.__electronAPI.sendAudioCrossfadeStart) {
         window.__electronAPI.sendAudioCrossfadeStart();
       }
+      // 混音期间只点亮混音区间与标签：保留封面、歌词、标题与背景，不模糊不隐藏
       App.nowPlaying.showTransition(true);
-      App.nowPlaying.setTrackInfoHidden(true, { guardMs: _crossfadeGuardMs() });
     };
-    // 过渡被中止（seek / stop / next 被丢弃）时引擎不会再发 complete，
-    // 这里必须把“过渡态隐藏”收回来，否则歌词/封面会永久停在蒙层里。
     _audioEngine.onCrossfadeCancel = function () {
+      App.nowPlaying.clearTransitionPoint();
       App.nowPlaying.showTransition(false);
-      App.nowPlaying.setTrackInfoHidden(false);
     };
     _audioEngine.onCrossfadeComplete = function (positionMs, durationMs) {
       _skipNextTrackGlitch = true;
 
-      App.nowPlaying.clearTransitionPoint();
-      App.nowPlaying.setTrackInfoHidden(false);
+      if (App.nowPlaying.beginMixHandoff) App.nowPlaying.beginMixHandoff();
 
       _crossfadeSwitchPending = true;
+      _promoteAutoMixLoudness(typeof _nextProfileId !== 'undefined' ? _nextProfileId : '');
       window.__electronAPI.sendAudioCrossfadeComplete(positionMs, durationMs);
 
       setTimeout(function () { _crossfadeSwitchPending = false; }, 2000);
+    };
+    _audioEngine.onRequestTransitionPlan = function () {
+      _maybeComputePlan();
     };
     _audioEngine.onStreamEnded = function () {
 
       window.__electronAPI.sendAudioEnded();
     };
     _audioEngine.onGaplessSwitch = function (positionMs, durationMs) {
-
+      if (App.nowPlaying.beginMixHandoff) App.nowPlaying.beginMixHandoff();
       _skipNextTrackGlitch = true;
       _gaplessSwitchPending = true;
+      _promoteAutoMixLoudness(typeof _nextProfileId !== 'undefined' ? _nextProfileId : '');
       // 位置与时长都由引擎给出：无缝直切按规划的入轨偏移进场，不是从 0 开始
       window.__electronAPI.sendAudioGaplessSwitch(positionMs, durationMs);
 
@@ -2011,6 +2674,12 @@
             break;
           case 'set_vocal_volume':
             _audioEngine.setVocalVolume(cmd.level);
+            break;
+          case 'set_vocal_instrumental_volume':
+            _audioEngine.setVocalInstrumentalVolume(cmd.level);
+            break;
+          case 'set_vocal_quality':
+            _audioEngine.setVocalQuality(cmd.mode);
             break;
           case 'set_crossfade':
             _audioEngine.setCrossfadeEnabled(cmd.enabled);
@@ -2153,15 +2822,51 @@
     }).catch(function () {  });
   }
 
+  var _nextLoudnessInfo = null;
+  var _nextLoudnessFile = '';
+
   function _prefetchTrackLoudness(filePath, trackId) {
-    if (!_audioEngine || !_audioEngine._normEnabled || !filePath) return;
+    _nextLoudnessInfo = null;
+    _nextLoudnessFile = filePath || '';
+    if (!_audioEngine || !filePath) return;
     var ea = window.__electronAPI;
     if (!ea || !ea.invoke) return;
-    ea.invoke('get_track_loudness', trackId || '', filePath).catch(function () {});
+    ea.invoke('get_track_loudness', trackId || '', filePath).then(function (res) {
+      if (filePath !== _nextLoudnessFile || !res || res.pending || res.unsupported) return;
+      if (typeof res.integratedLufs !== 'number') return;
+      _nextLoudnessInfo = { integratedLufs: res.integratedLufs, peakDb: res.peakDb };
+    }).catch(function () {});
+  }
+
+  function _promoteAutoMixLoudness(trackIdHint) {
+    if (!_audioEngine) return;
+    var pathNow = _audioEngine._currentFilePath || _nextLoudnessFile || '';
+    if (!pathNow) return;
+    _loudnessToken++;
+    _currentPlaybackFile = pathNow;
+    _currentPlaybackTrackId = trackIdHint || (typeof _nextProfileId !== 'undefined' ? _nextProfileId : '') || '';
+    if (!_audioEngine._normEnabled) return;
+    if (_nextLoudnessInfo && _nextLoudnessFile === pathNow) {
+      // A 已淡出，B 单独接管后平滑过渡到下一首响度目标，避免整首沿用上一首响度
+      _audioEngine.setTrackLoudness(_nextLoudnessInfo, 2.0);
+      return;
+    }
+    var ea = window.__electronAPI;
+    if (!ea || !ea.invoke) return;
+    var token = _loudnessToken;
+    ea.invoke('get_track_loudness', _currentPlaybackTrackId, pathNow).then(function (res) {
+      if (token !== _loudnessToken || pathNow !== _currentPlaybackFile) return;
+      if (res && !res.pending && !res.unsupported && typeof res.integratedLufs === 'number') {
+        _audioEngine.setTrackLoudness(res, 1.6);
+      }
+    }).catch(function () {});
   }
 
   function _onLoudnessReady(payload) {
     if (!_audioEngine || !payload) return;
+    if (_nextLoudnessFile && payload.filePath === _nextLoudnessFile && typeof payload.integratedLufs === 'number') {
+      _nextLoudnessInfo = { integratedLufs: payload.integratedLufs, peakDb: payload.peakDb };
+    }
     if (!_currentPlaybackFile) return;
     if (payload.filePath !== _currentPlaybackFile) return;
     if (typeof payload.integratedLufs !== 'number') return;
@@ -2184,6 +2889,9 @@
   var _lastPlan = null;
   var _currentProfileToken = 0;
   var _nextProfileToken = 0;
+  var _planRequestToken = 0;
+  var _planSeq = 0;
+  var _pendingPlanKey = '';
   // 队列元数据：判断「同专辑、按原顺序」只靠档案里的音频特征不够，
   // 必须先知道这两首在专辑里的位置。
   var _currentTrackMeta = null;
@@ -2214,6 +2922,7 @@
       file_size: cmd.fileSize || 0,
       suffix: cmd.suffix || '',
       source: cmd.source || 'local',
+      external: !!cmd.external,
     };
   }
 
@@ -2223,7 +2932,26 @@
       albumArtist: String(track.albumArtist || '').trim(),
       trackNumber: Number(track.trackNumber) || 0,
       discNumber: Number(track.discNumber) || 0,
+      external: !!track.external,
+      durationMs: Number(track.durationMs || track.duration_ms) || 0,
     };
+  }
+
+  // 临时文件（打开方式/拖拽）与短音频一律不走 AutoMix 分析/过渡规划：
+  // 分析它们只会白烧 CPU，交叠淡化还可能把整段语音吞掉。
+  function _isShortOrExternalMeta(meta) {
+    if (!meta) return false;
+    if (meta.external) return true;
+    return !(Number(meta.durationMs) >= 3000);
+  }
+
+  function _clearAutoMixTransition() {
+    _currentProfile = null;
+    _nextProfile = null;
+    _lastPlan = null;
+    _cancelPlanRequest();
+    if (_audioEngine) _audioEngine.setTransitionPlan(null);
+    if (App.nowPlaying && App.nowPlaying.clearTransitionPoint) App.nowPlaying.clearTransitionPoint();
   }
 
   /** 队列里的 track（library.db 行，snake_case）→ profile 客户端期望的形状 */
@@ -2243,6 +2971,7 @@
       file_size: track.file_size || 0,
       suffix: track.suffix || '',
       source: track.source || 'local',
+      external: !!track.external,
     };
   }
 
@@ -2284,6 +3013,10 @@
     }
     _currentTrackMeta = _trackMetaOf(track);
     _currentProfileId = track.id;
+    if (_isShortOrExternalMeta(_currentTrackMeta)) {
+      _clearAutoMixTransition();
+      return;
+    }
     _ensureCurrentProfile(track);
   }
 
@@ -2302,6 +3035,17 @@
     if (!_planner || !_profileClient || !track) return;
     var t = _profileTrackFromQueue(track);
     if (!t.id) return;
+    if (_isShortOrExternalMeta(_trackMetaOf(t))) {
+      // 临时文件/短音频：丢弃上一首残留的档案与过渡计划，等自然结束切歌。
+      _nextProfile = null;
+      _nextProfileId = '';
+      _nextTrackMeta = null;
+      _nextProfileToken++;
+      _currentProfileId = t.id;
+      _currentTrackMeta = _trackMetaOf(t);
+      _clearAutoMixTransition();
+      return;
+    }
     if (t.id === _currentProfileId) {
       _currentTrackMeta = _trackMetaOf(t);
       return;
@@ -2311,6 +3055,7 @@
     _nextProfileId = '';
     _nextTrackMeta = null;
     _nextProfileToken++;              // 作废还没回来的 next 分析
+    _cancelPlanRequest();
     _currentProfileId = t.id;
     _currentTrackMeta = _trackMetaOf(t);
     if (promoted) {
@@ -2331,12 +3076,20 @@
     if (track.id !== _nextProfileId) {
       // 下一首换了：旧计划（尤其 gaplessFallback）必须立刻失效，
       // 不能等新档案回来才覆盖，否则新 buffer 会按旧计划切换。
+      _cancelPlanRequest();
       _audioEngine.setTransitionPlan(null);
       App.nowPlaying.clearTransitionPoint();
     }
     _nextProfileId = track.id;
     _nextTrackMeta = _trackMetaOf(track);
     _nextProfile = null;
+    if (_isShortOrExternalMeta(_nextTrackMeta)) {
+      _nextProfileToken++;
+      _cancelPlanRequest();
+      if (_audioEngine) _audioEngine.setTransitionPlan(null);
+      if (App.nowPlaying && App.nowPlaying.clearTransitionPoint) App.nowPlaying.clearTransitionPoint();
+      return;
+    }
     // 专辑连续曲只依赖元数据。不等分析（新专辑可能要好几百毫秒）就先把
     // seamless 计划交给引擎，否则自然结束时引擎手里还没有计划，会滑进
     // 交叉淡化分支——正好毁掉原过渡。
@@ -2356,39 +3109,109 @@
 
   /** 曲目切换时丢掉过期任务，避免为已经不会播放的歌烧 CPU */
   function _onTrackSwitchedCurrent(trackId) {
+    _cancelPlanRequest();
     if (_profileClient && typeof _profileClient.cancelPending === 'function') {
       _profileClient.cancelPending(trackId);
     }
   }
 
-  function _maybeComputePlan() {
-    if (!_audioEngine || !_audioEngine._crossfadeEnabled || !_planner) return;
+  function _cancelPlanRequest() {
+    _planRequestToken++;
+    var key = _pendingPlanKey;
+    _pendingPlanKey = '';
+    if (key && window.__electronAPI && window.__electronAPI.invoke) {
+      try {
+        var p = window.__electronAPI.invoke('cancel_automix_plan', key);
+        if (p && p.catch) p.catch(function () { });
+      } catch (_) { }
+    }
+    return _planRequestToken;
+  }
 
-    // 两侧都还没档案时也给一个可执行的回落方案，保证引擎行为确定。
-    var plan = _planner.plan(_currentProfile, _nextProfile, {
-      fallbackDurationMs: _audioEngine._crossfadeDurationMs,
-      radical: !!_audioEngine._radicalTransitions,
-      // 下一首是流式时没有 playbackRate/resample，只能规划 ratio=1。
-      nextStreaming: !!_audioEngine._nextIsStreaming,
-      // 同专辑按原顺序播放（专辑同名 + 碟/轨连号）＝作者设计好的连续曲，
-      // 直接让位给自然结束的无缝切换，不做任何重叠。不看边界留白。
-      albumSequence: _isAlbumSequence(_currentTrackMeta, _nextTrackMeta),
-    });
+  function _applyTransitionPlan(plan, retained) {
+    if (!plan || !_audioEngine) return;
     _lastPlan = plan;
     _audioEngine.setTransitionPlan(plan);
-    console.log('[app] AutoMix plan:', _planner.describe(plan),
+    console.log('[app] AutoMix plan ' + (retained ? 'retained: ' : 'selected: ') + _planner.describe(plan),
       'conf=' + plan.confidence, 'resolved=' + !!(_currentProfile && _nextProfile));
 
     var curDuration = _audioEngine._currentDurationMs ||
       (_currentProfile && _currentProfile.durationMs) || 0;
     if (plan.transitionStartMs >= 0 && curDuration > 0) {
-      App.nowPlaying.setTransitionPoint(plan.transitionStartMs, curDuration);
+      App.nowPlaying.setTransitionPoint(plan.transitionStartMs, curDuration, plan.crossfadeDurationMs || plan.durationMs);
     } else {
       App.nowPlaying.clearTransitionPoint();
     }
     if (window.__electronAPI && window.__electronAPI.invoke) {
       window.__electronAPI.invoke('set_transition_plan', plan).catch(function () {  });
     }
+  }
+
+  function _maybeComputePlan() {
+    if (!_audioEngine || !_audioEngine._crossfadeEnabled || !_planner) return;
+    // 任一侧是临时文件/短音频：不规划交叠过渡（见 _isShortOrExternalMeta）。
+    if (_isShortOrExternalMeta(_currentTrackMeta) || _isShortOrExternalMeta(_nextTrackMeta)) {
+      _clearAutoMixTransition();
+      return;
+    }
+    // 过渡已经排进音频时钟后绝不再换计划；分析回调只能影响下一对歌曲。
+    if (_lastPlan && (_audioEngine._crossfadeActive || _audioEngine._renderedTransition)) return;
+
+    var options = {
+      fallbackDurationMs: _audioEngine._crossfadeDurationMs,
+      radical: !!_audioEngine._radicalTransitions,
+      // 下一首是流式时没有 playbackRate/resample，只能规划 ratio=1。
+      nextStreaming: !!_audioEngine._nextIsStreaming,
+      // 新建计划时退出点必须位于当前播放位置之后的可达未来。
+      currentPositionMs: _audioEngine.getRenderPositionMs ? _audioEngine.getRenderPositionMs() : 0,
+      // 同专辑按原顺序播放（专辑同名 + 碟/轨连号）＝作者设计好的连续曲，
+      // 直接让位给自然结束的无缝切换，不做任何重叠。不看边界留白。
+      albumSequence: _isAlbumSequence(_currentTrackMeta, _nextTrackMeta),
+    };
+    var retained = !!(_lastPlan && _planner.canRetainPlan &&
+      _planner.canRetainPlan(_lastPlan, _currentProfile, _nextProfile, options));
+    // 引擎里仍是同一份计划时，连 IPC 和 UI 标记都不重复刷新。
+    if (retained && _audioEngine._transitionPlan === _lastPlan) return;
+    if (retained) {
+      _cancelPlanRequest();
+      _applyTransitionPlan(_lastPlan, true);
+      return;
+    }
+
+    var profileA = _currentProfile;
+    var profileB = _nextProfile;
+    var invoke = window.__electronAPI && window.__electronAPI.invoke;
+    // 只有两侧档案齐全的非专辑连续曲才需要重算；其余都是常量级廉价计划。
+    if (!invoke || !profileA || !profileB || options.albumSequence) {
+      _cancelPlanRequest();
+      _applyTransitionPlan(_planner.plan(profileA, profileB, options), false);
+      return;
+    }
+
+    var token = _cancelPlanRequest();
+    var key = 'amplan-' + (++_planSeq);
+    _pendingPlanKey = key;
+    Promise.resolve(invoke('plan_automix_transition', {
+      requestKey: key,
+      profileA: profileA,
+      profileB: profileB,
+      options: options,
+    })).then(function (plan) {
+      if (token !== _planRequestToken) return;
+      if (_pendingPlanKey === key) _pendingPlanKey = '';
+      if (_currentProfile !== profileA || _nextProfile !== profileB) return;
+      if (!_audioEngine || !_audioEngine._crossfadeEnabled) return;
+      if (_audioEngine._crossfadeActive || _audioEngine._renderedTransition) return;
+      _applyTransitionPlan(plan || _planner.plan(null, null, options), false);
+    }, function (err) {
+      if (token !== _planRequestToken) return;
+      if (_pendingPlanKey === key) _pendingPlanKey = '';
+      console.warn('[app] AutoMix plan failed:', (err && err.message) || err);
+      if (_currentProfile !== profileA || _nextProfile !== profileB) return;
+      if (!_audioEngine || !_audioEngine._crossfadeEnabled) return;
+      if (_audioEngine._crossfadeActive || _audioEngine._renderedTransition) return;
+      _applyTransitionPlan(_planner.plan(null, null, options), false);
+    });
   }
 
   /* 调试出口：设置页/控制台可以查看当前档案与最近一次规划的理由 */
@@ -2400,7 +3223,6 @@
   };
 
   function _promptImportSubsonicPlaylists() {
-    _closePlaylistsSubmenu();
     var servers = (App.state && App.state.allSubsonicServers) ? App.state.allSubsonicServers : [];
     if (servers.length === 0) {
       App.utils.toast(App.i18n.t('subsonic.noServerAdded'));
@@ -2453,7 +3275,7 @@
       var serverId = parseInt(serverSelect.value);
       playlistsContainer.innerHTML = ''
         + '<div style="display: flex; align-items: center; justify-content: center; padding: 40px; color: var(--md-on-surface-variant);">'
-        + '  <span class="material-symbols-rounded" style="margin-right: 8px; animation: spin 1s linear infinite;">sync</span>'
+        + '  <span class="material-symbols-rounded" style="margin-right: 8px; animation: spin 0.8s linear infinite;">sync</span>'
         + '  <span>' + App.i18n.t('playlist.fetchingPlaylists') + '</span>'
         + '</div>';
       App.utils.call('fetch_subsonic_playlists', serverId).then(function(res) {
@@ -2559,7 +3381,12 @@
     serverSelect.dispatchEvent(new Event('change'));
   }
 
-  var DROP_AUDIO_EXT = ['.mp3', '.flac', '.ogg', '.wav', '.m4a', '.aac', '.opus', '.wma'];
+  // 与主进程 audio_formats.js 的 OPENABLE_AUDIO_EXT 保持一致
+  var DROP_AUDIO_EXT = [
+    '.mp3', '.flac', '.ogg', '.wav', '.m4a', '.aac', '.opus', '.wma',
+    '.oga', '.weba', '.webm', '.amr', '.awb', '.aif', '.aiff',
+    '.m4b', '.m4r', '.mka', '.caf', '.mp2', '.ac3', '.eac3', '.au', '.snd',
+  ];
   var _dropHintEl = null;
   var _dropEnterCount = 0;
 
@@ -2806,6 +3633,9 @@
         _navSetWidth(appRoot, _navLastWideWidth);
       } else {
         appRoot.style.removeProperty('--nav-w');
+      }
+      if (App.playlists && App.playlists.setMode) {
+        App.playlists.setMode(settings.nav_playlists_mode === 'menu' ? 'menu' : 'inline');
       }
     },
     isWide: _navIsWide,

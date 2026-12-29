@@ -9,6 +9,151 @@
   let filterStr = '';
   let searchText = '';
 
+  // 媒体服务器类型目录：Subsonic 协议族 + Jellyfin / Emby 原生 API
+  const SERVER_KIND_OPTIONS = [
+    { value: 'subsonic', label: 'Subsonic 1.16' },
+    { value: 'opensubsonic', label: 'OpenSubsonic' },
+    { value: 'airsonic', label: 'Airsonic' },
+    { value: 'gonic', label: 'Gonic' },
+    { value: 'lms', label: 'LMS (Lightweight Music Server)' },
+    { value: 'jellyfin', label: 'Jellyfin' },
+    { value: 'emby', label: 'Emby' },
+  ];
+
+  /**
+   * 对话框内的下拉选择器：复用设置页那套 .md-dropdown 组件（触发器 + 固定定位菜单），
+   * 替代原生 <select>。菜单挂到对话框 overlay 内（叠在对话框之上，且不受 transform 影响）。
+   */
+  function _createMdSelect(host, options, value, onChange, opts) {
+    if (!host) return null;
+    opts = opts || {};
+    let current = options.some(function (o) { return o.value === value; }) ? value : options[0].value;
+    host.innerHTML = '';
+    const dropdown = document.createElement('div');
+    dropdown.className = 'md-dropdown';
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'md-dropdown-trigger';
+    trigger.setAttribute('aria-haspopup', 'true');
+    trigger.setAttribute('aria-expanded', 'false');
+    const valueEl = document.createElement('span');
+    valueEl.className = 'md-dropdown-value';
+    const arrow = document.createElement('span');
+    arrow.className = 'material-symbols-rounded md-dropdown-arrow';
+    arrow.textContent = 'arrow_drop_down';
+    trigger.appendChild(valueEl);
+    trigger.appendChild(arrow);
+    dropdown.appendChild(trigger);
+    if (opts.label) {
+      const labelEl = document.createElement('span');
+      labelEl.className = 'cmd-field-select__label';
+      labelEl.textContent = opts.label;
+      host.appendChild(labelEl);
+    }
+    host.appendChild(dropdown);
+
+    const menu = document.createElement('div');
+    menu.className = 'md-dropdown-menu mdx md-seglist';
+    menu.setAttribute('role', 'menu');
+    const overlayRoot = host.closest('.cmd-dialog-overlay') || document.body;
+    const itemEls = {};
+    options.forEach(function (o) {
+      const item = document.createElement('div');
+      item.className = 'md-dropdown-item';
+      item.setAttribute('role', 'menuitem');
+      item.dataset.value = o.value;
+      item.textContent = o.label;
+      item.title = o.label;
+      item.addEventListener('click', function (e) {
+        e.stopPropagation();
+        setValue(o.value);
+        close();
+        trigger.focus();
+      });
+      itemEls[o.value] = item;
+      menu.appendChild(item);
+    });
+
+    function findLabel(v) {
+      const match = options.find(function (o) { return o.value === v; });
+      return match ? match.label : options[0].label;
+    }
+    function refresh() {
+      valueEl.textContent = findLabel(current);
+      options.forEach(function (o) {
+        itemEls[o.value].classList.toggle('selected', o.value === current);
+      });
+    }
+    function isOpen() { return menu.classList.contains('open'); }
+    function open() {
+      document.querySelectorAll('.md-dropdown-menu.open').forEach(function (m) {
+        if (m === menu) return;
+        m.classList.remove('open');
+        const t = m.__carminiumTrigger;
+        if (t) t.setAttribute('aria-expanded', 'false');
+      });
+      if (!menu.isConnected) overlayRoot.appendChild(menu);
+      const rect = trigger.getBoundingClientRect();
+      menu.style.width = rect.width + 'px';
+      menu.style.maxWidth = 'none';
+      menu.style.right = (window.innerWidth - rect.right) + 'px';
+      menu.style.top = rect.bottom + 'px';
+      menu.classList.add('open');
+      trigger.setAttribute('aria-expanded', 'true');
+      // 下方空间不足时翻到触发器上方
+      const mh = menu.offsetHeight || 0;
+      if (mh && rect.bottom + mh > window.innerHeight - 8 && rect.top - mh > 8) {
+        menu.style.top = (rect.top - mh) + 'px';
+      }
+    }
+    function close() {
+      menu.classList.remove('open');
+      trigger.setAttribute('aria-expanded', 'false');
+    }
+    function setValue(v) {
+      if (!options.some(function (o) { return o.value === v; }) || v === current) return;
+      current = v;
+      refresh();
+      if (onChange) onChange(v);
+    }
+    menu.__carminiumTrigger = trigger;
+    trigger.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (isOpen()) close(); else open();
+    });
+    trigger.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && isOpen()) {
+        e.stopPropagation();
+        close();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!isOpen()) open();
+      }
+    });
+    function onDocClick(e) {
+      if (!dropdown.contains(e.target) && !menu.contains(e.target)) close();
+    }
+    function onViewportChange() { if (isOpen()) close(); }
+    document.addEventListener('click', onDocClick);
+    window.addEventListener('resize', onViewportChange);
+    document.addEventListener('scroll', onViewportChange, true);
+    refresh();
+    return {
+      el: dropdown,
+      getValue: function () { return current; },
+      setValue: setValue,
+      isOpen: isOpen,
+      open: open,
+      close: close,
+      destroy: function () {
+        document.removeEventListener('click', onDocClick);
+        window.removeEventListener('resize', onViewportChange);
+        document.removeEventListener('scroll', onViewportChange, true);
+        if (menu.parentNode) menu.parentNode.removeChild(menu);
+      },
+    };
+  }
+
 page.render = function (container) {
 container.innerHTML = `
       <div class="page-top">
@@ -71,7 +216,7 @@ container.innerHTML = `
       if (opts.onPicked) opts.onPicked();
       document.getElementById('folder-list').innerHTML = `
         <div class="empty-state">
-          <span class="material-symbols-rounded empty-icon" style="animation: pulse 2s infinite;">sync</span>
+          <span class="material-symbols-rounded empty-icon" style="animation: pulse 1.6s infinite;">sync</span>
           <h2 class="empty-title" data-i18n="folders.scanning">扫描中</h2>
           <p class="empty-sub">${App.i18n.t('folders.scanningPath')} ${App.utils.esc(path)}</p>
         </div>
@@ -218,7 +363,17 @@ container.innerHTML = `
       typeLabel = App.i18n.t('folders.smbServer');
       typeIcon = 'computer';
     } else {
-      typeLabel = srv.protocol_mode === 'opensubsonic' ? 'OpenSubsonic' : 'Subsonic';
+      const mode = srv.protocol_mode || 'subsonic';
+      const kindLabels = {
+        subsonic: 'Subsonic',
+        opensubsonic: 'OpenSubsonic',
+        airsonic: 'Airsonic',
+        gonic: 'Gonic',
+        lms: 'LMS',
+        jellyfin: 'Jellyfin',
+        emby: 'Emby',
+      };
+      typeLabel = kindLabels[mode] || 'Subsonic';
       typeIcon = 'api';
     }
 
@@ -239,7 +394,7 @@ container.innerHTML = `
       </div>
       <div class="folder-actions">
         <button class="icon-btn btn-subsonic-sync" data-server-id="${srv.id}" data-i18n-aria-label="folders.sync" data-i18n-title="folders.sync"${isSyncing ? ' disabled' : ''}>
-          <span class="material-symbols-rounded"${isSyncing ? ' style="animation:pulse 1s infinite"' : ''}>sync</span>
+          <span class="material-symbols-rounded"${isSyncing ? ' style="animation:pulse 0.8s infinite"' : ''}>sync</span>
         </button>
         <button class="icon-btn btn-subsonic-edit" data-server-id="${srv.id}" data-i18n-aria-label="folders.edit" data-i18n-title="folders.editServer">
           <span class="material-symbols-rounded">edit</span>
@@ -582,12 +737,12 @@ container.innerHTML = `
       <!-- 流媒体库面板 -->
       <div class="add-lib-panel" data-main-panel="streaming" style="display:none;">
         <div class="streaming-pivot np-pivot">
-          <button class="np-pivot-tab active" data-tab="subsonic">Subsonic</button>
+          <button class="np-pivot-tab active" data-tab="subsonic">${App.i18n.t('folders.tabMediaServer')}</button>
           <button class="np-pivot-tab" data-tab="webdav">WebDAV</button>
           <button class="np-pivot-tab" data-tab="smb">NAS / SMB</button>
         </div>
 
-      <!-- Subsonic 面板 -->
+      <!-- 媒体服务器面板：Subsonic 协议族 + Jellyfin / Emby -->
       <div class="cmd-dialog-body streaming-panel active" data-panel="subsonic">
         <div class="cmd-text-field" style="margin-bottom:12px;">
           <input type="text" id="ss-name" class="cmd-text-field__input" placeholder=" " autocomplete="off">
@@ -605,13 +760,7 @@ container.innerHTML = `
           <input type="password" id="ss-pass" class="cmd-text-field__input" placeholder=" " autocomplete="off">
           <label class="cmd-text-field__label">${App.i18n.t('folders.password')}</label>
         </div>
-        <div class="cmd-text-field">
-          <select id="ss-protocol" class="cmd-text-field__input">
-            <option value="subsonic">Subsonic 1.16</option>
-            <option value="opensubsonic">OpenSubsonic</option>
-          </select>
-          <label class="cmd-text-field__label">${App.i18n.t('folders.protocol')}</label>
-        </div>
+        <div class="cmd-field-select" id="ss-protocol-host"></div>
       </div>
 
       <!-- WebDAV 面板 -->
@@ -683,6 +832,10 @@ container.innerHTML = `
     const panels = dlg.querySelectorAll('.streaming-panel');
     const testBtn = dlg.querySelector('#stream-btn-test');
     const confirmBtn = dlg.querySelector('.cmd-dialog-btn--confirm');
+    const protocolSelect = _createMdSelect(
+      dlg.querySelector('#ss-protocol-host'), SERVER_KIND_OPTIONS, 'subsonic', null,
+      { label: App.i18n.t('folders.serverType') }
+    );
 
     function applyMainTab(tab) {
       mainTab = tab;
@@ -742,13 +895,18 @@ container.innerHTML = `
       if (done) return;
       done = true;
       document.removeEventListener('keydown', onDocKey, true);
+      if (protocolSelect) protocolSelect.destroy();
       overlay.classList.remove('open');
       setTimeout(() => { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); }, 180);
     }
 
-    /* 本地文件夹面板没有输入框，Esc 得靠 document 兜住 */
+    /* 本地文件夹面板没有输入框，Esc 得靠 document 兜住；下拉展开时先收下拉 */
     function onDocKey(e) {
-      if (e.key === 'Escape') { e.stopPropagation(); close(); }
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        if (protocolSelect && protocolSelect.isOpen()) { protocolSelect.close(); return; }
+        close();
+      }
     }
     document.addEventListener('keydown', onDocKey, true);
 
@@ -758,7 +916,7 @@ container.innerHTML = `
         url: (dlg.querySelector('#ss-url').value || '').trim(),
         user: (dlg.querySelector('#ss-user').value || '').trim(),
         pass: dlg.querySelector('#ss-pass').value || '',
-        protocol: dlg.querySelector('#ss-protocol').value || 'subsonic',
+        protocol: protocolSelect.getValue(),
       };
     }
     function validateSubsonic(d) {
@@ -959,13 +1117,7 @@ container.innerHTML = `
           <input type="password" id="ss-pass" class="cmd-text-field__input" placeholder=" " autocomplete="off">
           <label class="cmd-text-field__label">${App.i18n.t('folders.passwordOptional')}</label>
         </div>
-        <div class="cmd-text-field">
-          <select id="ss-protocol" class="cmd-text-field__input">
-            <option value="subsonic"${srv.protocol_mode !== 'opensubsonic' ? ' selected' : ''}>Subsonic 1.16</option>
-            <option value="opensubsonic"${srv.protocol_mode === 'opensubsonic' ? ' selected' : ''}>OpenSubsonic</option>
-          </select>
-          <label class="cmd-text-field__label">${App.i18n.t('folders.protocol')}</label>
-        </div>
+        <div class="cmd-field-select" id="ss-protocol-host"></div>
       </div>
       <div class="cmd-dialog-actions">
         <button class="cmd-dialog-btn cmd-dialog-btn--cancel">${App.i18n.t('common.cancel')}</button>
@@ -978,6 +1130,10 @@ container.innerHTML = `
     requestAnimationFrame(() => overlay.classList.add('open'));
 
     const nameInput = dlg.querySelector('#ss-name');
+    const protocolSelect = _createMdSelect(
+      dlg.querySelector('#ss-protocol-host'), SERVER_KIND_OPTIONS, srv.protocol_mode || 'subsonic', null,
+      { label: App.i18n.t('folders.serverType') }
+    );
     setTimeout(() => nameInput.focus(), 50);
 
     let done = false;
@@ -985,6 +1141,7 @@ container.innerHTML = `
     function close() {
       if (done) return;
       done = true;
+      if (protocolSelect) protocolSelect.destroy();
       overlay.classList.remove('open');
       setTimeout(() => {
         if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
@@ -996,7 +1153,7 @@ container.innerHTML = `
       const url = (dlg.querySelector('#ss-url').value || '').trim();
       const user = (dlg.querySelector('#ss-user').value || '').trim();
       const pass = dlg.querySelector('#ss-pass').value || '';
-      const protocol = dlg.querySelector('#ss-protocol').value || 'subsonic';
+      const protocol = protocolSelect.getValue();
       return { name: name, url: url, user: user, pass: pass, protocol: protocol };
     }
 

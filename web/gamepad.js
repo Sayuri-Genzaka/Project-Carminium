@@ -897,7 +897,10 @@
       var el = _focusElements[_focusIndex];
       if (el) {
         el.classList.add('gp-focused');
-        el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        el.scrollIntoView({
+          block: 'nearest',
+          behavior: (window.Motion && window.Motion.isReduced && window.Motion.isReduced()) ? 'auto' : 'smooth',
+        });
       }
     }
   }

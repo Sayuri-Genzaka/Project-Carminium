@@ -44,6 +44,7 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
     this._ended = false;
     this._flowPaused = false;
     this._paused = false;
+    this._resumeAtTime = 0;   // 音频时钟上的预定起播时刻（0 表示立即）
 
     this._consumedFrames = 0;
     this._baseline = 0;
@@ -99,12 +100,16 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
         this._dspOffset = 0;
         this._reportInterval = 0;
         this._paused = false;
+        this._resumeAtTime = 0;
         this._flowPaused = false;
         if (this._spatial) this._spatial.reset();
         if (this._dsp) {
           if (this._shouldDsp()) this._dsp.reset();
           else this._dsp = null;
         }
+        // clear 会把 _flowPaused 一并清掉：回执让引擎把 stream.flow 标志对齐，
+        // 否则 clear 之前发出的 flow_pause 晚到会把引擎侧的背压标志永久卡住。
+        this.port.postMessage({ type: 'cleared' });
         break;
       }
       case 'baseline': {
@@ -144,10 +149,23 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
       }
       case 'pause': {
         this._paused = true;
+        this._resumeAtTime = 0;
         break;
       }
       case 'resume': {
         this._paused = false;
+        this._resumeAtTime = 0;
+        break;
+      }
+      case 'resume_at': {
+        const t = Number(data.time);
+        if (isFinite(t) && t > 0) {
+          this._paused = false;
+          this._resumeAtTime = t;
+        } else {
+          this._resumeAtTime = 0;
+          this._paused = false;
+        }
         break;
       }
       case 'stats': {
@@ -294,10 +312,19 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
     const frames = L.length;
     const ch = this._channels;
 
-    if (this._paused) {
+    if (this._paused || this._resumeAtTime > currentTime) {
       for (let i = 0; i < frames; i++) { L[i] = 0; R[i] = 0; }
+      // 等待预定起播时刻期间仍维持水位流控，避免上游无限灌满环形缓冲
+      if (this._bufferedFrames() >= this._highWaterFrames && !this._flowPaused) {
+        this._flowPaused = true;
+        this.port.postMessage({ type: 'flow_pause', bufferedFrames: this._bufferedFrames() });
+      } else if (this._flowPaused && this._bufferedFrames() < this._lowWaterFrames) {
+        this._flowPaused = false;
+        this.port.postMessage({ type: 'flow_resume', bufferedFrames: this._bufferedFrames() });
+      }
       return true;
     }
+    if (this._resumeAtTime > 0) this._resumeAtTime = 0;
 
     if (this._dsp) {
       this._dsp.render(L, R, frames, this._pullFn, this._ended);
@@ -361,6 +388,7 @@ class StreamingPCMProcessor extends AudioWorkletProcessor {
         : this._consumedFrames;
       this.port.postMessage({
         type: 'position',
+        ctxTime: currentTime,
         consumedFrames: this._consumedFrames - this._baseline,
         sourceFrames: srcFrames + this._dspDropFrames - this._sourceBaseline,
         bufferedFrames: this._bufferedFrames(),

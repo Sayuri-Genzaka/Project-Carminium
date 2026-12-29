@@ -123,6 +123,12 @@ class SmtcController {
     const trackId = track.id || '';
     if (!trackId) return null;
 
+    const mediaBase = (this._player && typeof this._player.getMediaBaseUrl === 'function')
+      ? this._player.getMediaBaseUrl() : '';
+    if (mediaBase) {
+      return mediaBase + '/cover/' + encodeURIComponent(trackId) + '?size=512';
+    }
+
     if (track.source === 'subsonic') {
       try {
         const data = await this._library.getSubsonicCoverData(trackId);

@@ -63,6 +63,7 @@ const _DISABLE_FEATURES_NORMAL = [
   'ReaderMode',
   'MediaEngagementBypassAutoplayPolicies',
   'NoStatePrefetch',
+  'AudioServiceOutOfProcess',
   'LoadingPredictor',
   'TextFragmentAnchor',
   'PasswordManager',
@@ -117,7 +118,6 @@ const _DISABLE_FEATURES_AGGRESSIVE = [
 const _ENABLE_FEATURES_MEM = [
   'CalculateNativeWinOcclusion',
   'ReduceAcceptLanguage',
-  'BackForwardCache',
 ].join(',');
 
 app.commandLine.appendSwitch('disable-hang-monitor');
@@ -148,6 +148,12 @@ require('v8').setFlagsFromString(
 );
 
 app.commandLine.appendSwitch('js-flags', '--expose-gc');
+try {
+  const _v8 = require('v8');
+  const _vm = require('vm');
+  _v8.setFlagsFromString('--expose_gc');
+  global.gc = _vm.runInNewContext('gc');
+} catch {  }
 
 process.on('uncaughtException', (err) => {
   console.error('[main] uncaughtException:', err);
@@ -698,15 +704,67 @@ if (app && process.platform === 'win32') {
   }
 }
 
+const { parseOpenFileArgs } = require('./open_files');
+
+// 通过「打开方式」/文件关联传入的文件：启动参数、二次启动（已运行时双击文件）、
+// macOS open-file 都会先攒到这里，等渲染层就绪后再解析成临时曲目播放。
+let _pendingOpenPaths = [];
+let _rendererReady = false;
+let _didRestorePlayback = false;
+
+try {
+  const bootOpenPaths = parseOpenFileArgs(process.argv);
+  if (bootOpenPaths.length) _pendingOpenPaths.push(...bootOpenPaths);
+} catch (e) {
+  console.warn('[main] parse open file args failed:', e && e.message);
+}
+
+function _enqueueOpenPaths(paths) {
+  if (!Array.isArray(paths) || !paths.length) return;
+  for (const p of paths) {
+    if (typeof p === 'string' && p && !_pendingOpenPaths.includes(p)) _pendingOpenPaths.push(p);
+  }
+  _flushPendingOpenPaths();
+}
+
+function _flushPendingOpenPaths() {
+  if (!bridge || !player || !library || !_rendererReady || !_pendingOpenPaths.length) return;
+  const paths = _pendingOpenPaths.splice(0, _pendingOpenPaths.length);
+  _didRestorePlayback = true;
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
+  } catch {  }
+  bridge.playOpenedFiles(paths).catch((e) => {
+    console.warn('[main] playOpenedFiles failed:', (e && e.message) || e);
+    try {
+      bridge._emit('open_files_result', JSON.stringify({
+        ok: false, count: 0,
+        failed: paths.map((p) => ({ path: p, reason: 'unreadable' })),
+      }));
+    } catch {  }
+  });
+}
+
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
+    let files = [];
+    try { files = parseOpenFileArgs(argv); } catch {  }
     // 托盘常驻时主窗可能只是被隐藏：这里统一走「唤起」而不是新建
-    showMainWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
+    if (files.length) _enqueueOpenPaths(files);
   });
 }
+
+// macOS：双击关联文件（运行中或冷启动）走 open-file，而不是 argv。
+app.on('open-file', (event, filePath) => {
+  try { event.preventDefault(); } catch {  }
+  if (!filePath) return;
+  if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
+  _enqueueOpenPaths([filePath]);
+});
 
 let mainWindow = null;
 let settings = null;
@@ -958,7 +1016,10 @@ function createMainWindow() {
     },
   });
 
-  if (process.argv.includes('--dev')) {
+  // DevTools 是独立的 Chromium 渲染进程，默认常驻会额外占用 100–250MB，
+// 直接吃掉整组 500MB 的内存预算。需要调试时按 F12，或显式设置环境变量
+  // CARMINIUM_OPEN_DEVTOOLS=1 让开发启动自动展开面板。
+  if (process.argv.includes('--dev') && process.env.CARMINIUM_OPEN_DEVTOOLS === '1') {
     mainWindow.webContents.openDevTools({ mode: 'detach' });
   }
 
@@ -1286,14 +1347,22 @@ async function initializeApp() {
 
     bridge.startAutoRefresh();
 
-    bridge.once('renderer-ready', () => {
+    bridge.on('renderer-ready', () => {
       try {
         player.emit('audio_control', JSON.stringify({
           action: 'set_output_sink',
           nullSink: player.isExclusive,
         }));
       } catch {  }
-      restorePlaybackState();
+      _rendererReady = true;
+      if (_pendingOpenPaths.length) {
+        // 从文件关联启动：优先播放用户双击的文件，不恢复上次会话的进度。
+        _flushPendingOpenPaths();
+        _didRestorePlayback = true;
+      } else if (!_didRestorePlayback) {
+        _didRestorePlayback = true;
+        restorePlaybackState();
+      }
     });
   } catch (err) {
     console.error('[main] 初始化失败:', err);

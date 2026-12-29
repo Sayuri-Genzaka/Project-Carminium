@@ -130,6 +130,7 @@ class TrayController {
     if ('ui_font' in data || 'ui_jp_font' in data || 'lyrics_jp_font' in data ||
         'custom_font_enabled' in data) this._refresh(true);
     if ('wave_progress' in data) this._refresh(true);
+    if ('reduce_motion' in data) this._refresh(true);
     if ('desktop_lyrics' in data) this._refresh(true);
   }
 
@@ -501,6 +502,7 @@ class TrayController {
       progress: duration > 0 ? Math.max(0, Math.min(1, position / duration)) : 0,
       // 跟随「设置 → 波形进度条」：托盘里的进度条照正在播放页那条走，同一个开关
       wave: this._settings.get('wave_progress', true) !== false,
+      reduceMotion: this._settings.get('reduce_motion', false) === true,
       time: this._timeText(position, duration),
       track: track ? {
         title: track.title || '',

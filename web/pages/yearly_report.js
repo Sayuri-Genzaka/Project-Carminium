@@ -53,9 +53,11 @@
     _recapPromise = null;
     _replaySlides = null;
     if (_bgm) {
+      _bgmCancelPlan();
       _bgm.profiles = Object.create(null);
       _bgm.transitionPoints = Object.create(null);
       _bgm.pending = Object.create(null);
+      _bgm.planPairs = Object.create(null);
       _bgm = null;
     }
   }
@@ -737,7 +739,25 @@
       profiles: Object.create(null),
       transitionPoints: Object.create(null),
       pending: Object.create(null),
+      planPairs: Object.create(null),
+      planToken: 0,
+      planSeq: 0,
+      planPendingKey: '',
     };
+  }
+
+  function _bgmCancelPlan() {
+    if (!_bgm) return 0;
+    _bgm.planToken = (_bgm.planToken || 0) + 1;
+    var key = _bgm.planPendingKey || '';
+    _bgm.planPendingKey = '';
+    if (key && window.__electronAPI && window.__electronAPI.invoke) {
+      try {
+        var p = window.__electronAPI.invoke('cancel_automix_plan', key);
+        if (p && p.catch) p.catch(function () { });
+      } catch (_) { }
+    }
+    return _bgm.planToken;
   }
 
   /**
@@ -776,29 +796,68 @@
    */
   function _bgmComputePlans(slides) {
     const planner = window.AutoMixPlanner;
-    if (!planner || !planner.plan || !slides) return;
+    if (!planner || !planner.plan || !slides || !_bgm) return;
+    const items = [];
+    const meta = [];
+    const options = {
+      fallbackDurationMs: 5000,
+      radical: false,
+      nextStreaming: false,
+      albumSequence: false,
+      albumGapless: false,
+      tempoMatch: true,
+      autoTransition: true,
+    };
     for (let i = 0; i < slides.length - 1; i++) {
       const a = slides[i].bgm;
       const b = slides[i + 1].bgm;
       if (!a || !b || !a.id || !b.id || a.id === b.id) continue;
+      const pairKey = a.id + '|' + b.id;
+      if (_bgm.planPairs[pairKey]) continue;
       const profileA = _bgm.profiles[a.id];
       const profileB = _bgm.profiles[b.id];
       if (!profileA || !profileB) continue;
-      try {
-        const plan = planner.plan(profileA, profileB, {
-          fallbackDurationMs: 5000,
-          radical: false,
-          nextStreaming: false,
-          albumSequence: false,
-          albumGapless: false,
-          tempoMatch: true,
-          autoTransition: true,
-        });
-        if (plan && isFinite(plan.transitionStartMs) && plan.transitionStartMs >= 0) {
-          _bgm.transitionPoints[a.id] = plan.transitionStartMs;
-        }
-      } catch {  }
+      const pairOptions = Object.assign({}, options);
+      items.push({ profileA: profileA, profileB: profileB, options: pairOptions });
+      meta.push({ pairKey: pairKey, aId: a.id });
     }
+    if (!items.length) return;
+
+    const apply = function (plans) {
+      if (!_bgm || !plans) return;
+      for (let i = 0; i < meta.length; i++) {
+        const plan = plans[i];
+        if (!plan) continue;
+        _bgm.planPairs[meta[i].pairKey] = true;
+        if (isFinite(plan.transitionStartMs) && plan.transitionStartMs >= 0) {
+          _bgm.transitionPoints[meta[i].aId] = plan.transitionStartMs;
+        }
+      }
+    };
+
+    const invoke = window.__electronAPI && window.__electronAPI.invoke;
+    if (!invoke) {
+      apply(items.map(function (item) {
+        try { return planner.plan(item.profileA, item.profileB, item.options); } catch (_) { return null; }
+      }));
+      return;
+    }
+
+    const token = _bgmCancelPlan();
+    const key = 'bgmplan-' + (_bgm.planSeq = (_bgm.planSeq || 0) + 1);
+    _bgm.planPendingKey = key;
+    Promise.resolve(invoke('plan_automix_transitions', {
+      requestKey: key,
+      items: items,
+      options: {},
+    })).then(function (plans) {
+      if (!_bgm || token !== _bgm.planToken) return;
+      if (_bgm.planPendingKey === key) _bgm.planPendingKey = '';
+      apply(plans);
+    }, function () {
+      if (!_bgm || token !== _bgm.planToken) return;
+      if (_bgm.planPendingKey === key) _bgm.planPendingKey = '';
+    });
   }
 
   /** 取第一个 chorus/drop 段落作为过渡点；没有结构信息就取 28% 处。 */
@@ -896,7 +955,8 @@
           // 直接赋值，绕开 CSS 的 smooth，章节导航可以立即到位。
           scroll.scrollTop = top;
         } else {
-          scroll.scrollTo({ top, behavior: 'smooth' });
+          var smooth = !(window.Motion && window.Motion.isReduced && window.Motion.isReduced());
+          scroll.scrollTo({ top, behavior: smooth ? 'smooth' : 'auto' });
         }
       }
     }

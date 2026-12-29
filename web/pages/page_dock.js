@@ -37,12 +37,12 @@
   var BACK_GAP = 10;   /* 回滞：回到这个距离才还原，免得贴着阈值来回闪 */
   /* 进/退场：只做小幅位移 + 淡变，慢慢来。别做长距离飞行 —— 跨半屏冲下来
      会显得很生硬（限宽 720 与左右留白都在样式表里，这里不管）。 */
-  var IN_MS = 420;
-  var OUT_MS = 300;
+  var IN_MS = 220;     /* M3E 空间弹簧 fast：行程不变，节奏收紧 */
+  var OUT_MS = 140;
   var IN_SHIFT = 18;   /* 进场从下方 18px 浮上来 */
   var OUT_SHIFT = 10;  /* 退场往上飘 10px 再消失 */
-  var EASE_IN = 'cubic-bezier(0.22, 0.68, 0.24, 1)';
-  var EASE_OUT = 'cubic-bezier(0.4, 0, 0.5, 1)';
+  var EASE_IN = 'cubic-bezier(0.42, 1.67, 0.21, 0.90)';
+  var EASE_OUT = 'cubic-bezier(0.3, 0, 0.8, 0.15)';
 
   var dock = null;
   var state = null;
@@ -172,7 +172,7 @@
     function kill() { if (ghost.parentNode) ghost.parentNode.removeChild(ghost); }
     anim.onfinish = kill;
     anim.oncancel = kill;
-    setTimeout(kill, 700); /* 动画被打断时的兜底，别把影子留在页面上 */
+    setTimeout(kill, 420); /* 动画被打断时的兜底，别把影子留在页面上 */
   }
 
   function _undock(silent) {

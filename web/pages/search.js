@@ -27,6 +27,7 @@
   // 后来输入的内容冲掉，也不会漏掉再次从主页带同一个词进来。
   let _lastParams = null;
   let _debounceTimer = null;
+  let _searchGen = 0;
 
   function _esc(v) { return App.utils.esc(v == null ? '' : String(v)); }
 
@@ -170,15 +171,71 @@
     const body = document.getElementById('search-body');
     if (!body) return;
 
-    const q = query.trim().toLowerCase();
+    const rawQuery = query.trim();
+    const q = rawQuery.toLowerCase();
     const res = _search(q);
-    _updateSubtitle(res, q);
+    const gen = ++_searchGen;
 
     if (!q) {
+      _updateSubtitle(res, q);
       body.innerHTML = '';
       body.appendChild(_hint());
       return;
     }
+
+    const hasLyricSearch = !!(window.__electronAPI && App.utils && App.utils.call && rawQuery);
+    if (res.total === 0 && hasLyricSearch) {
+      body.innerHTML = '';
+      body.appendChild(_loading());
+    } else {
+      _renderResolved(res, q, gen);
+    }
+
+    if (!hasLyricSearch) {
+      _updateSubtitle(res, q);
+      return;
+    }
+    App.utils.call('search_tracks_by_lyrics', rawQuery).then(function (raw) {
+      if (gen !== _searchGen) return;
+      let lyricTracks = [];
+      try { lyricTracks = JSON.parse(raw); } catch (e) { lyricTracks = []; }
+      if (!Array.isArray(lyricTracks)) lyricTracks = [];
+      let added = false;
+      for (let i = 0; i < lyricTracks.length; i++) {
+        const lt = lyricTracks[i];
+        if (!lt || !lt.id) continue;
+        const existing = res.tracks.find(function (t) { return t.id === lt.id; });
+        if (existing) {
+          if (lt.lyric_match && !existing.lyric_match) {
+            existing.lyric_match = lt.lyric_match;
+            added = true;
+          }
+        } else {
+          res.tracks.push(lt);
+          added = true;
+        }
+      }
+      if (added || res.total === 0) {
+        res.total = res.tracks.length + res.albums.length + res.artists.length + res.playlists.length;
+        _renderResolved(res, q, gen);
+      }
+      _updateSubtitle(res, q);
+    }).catch(function () {
+      if (gen !== _searchGen) return;
+      if (res.total === 0) {
+        _updateSubtitle(res, q);
+        body.innerHTML = '';
+        body.appendChild(_noResults());
+      }
+    });
+  }
+
+  function _renderResolved(res, q, gen) {
+    if (gen !== _searchGen) return;
+    const body = document.getElementById('search-body');
+    if (!body) return;
+    _updateSubtitle(res, q);
+
     if (!res.total) {
       body.innerHTML = '';
       body.appendChild(_noResults());
@@ -196,7 +253,7 @@
       plan.forEach(function (p) {
         if (!p.list.length) return;
         const limit = PREVIEW[p.id];
-        const content = _contentFor(p.id, p.list, limit);
+        const content = _contentFor(p.id, p.list, limit, q);
         if (!content) return;
         body.appendChild(_section(p.titleKey, p.list.length > limit ? p.id : null, content));
       });
@@ -212,7 +269,7 @@
 
     body.innerHTML = '';
     if (scope === 'tracks') {
-      body.appendChild(_tracksScope(list));
+      body.appendChild(_tracksScope(list, q));
       if (list.length > TRACK_LIMIT) {
         const note = document.createElement('p');
         note.className = 'search-note';
@@ -222,12 +279,12 @@
       return;
     }
 
-    const content = _contentFor(scope, list, null);
+    const content = _contentFor(scope, list, null, q);
     if (content) body.appendChild(content);
   }
 
   // 单栏「音乐」：给个区块头 + 全部播放，否则满屏只有行、没有可操作的入口。
-  function _tracksScope(list) {
+  function _tracksScope(list, q) {
     const shown = list.slice(0, TRACK_LIMIT);
     const sec = document.createElement('section');
     sec.className = 'search-section';
@@ -253,13 +310,13 @@
 
     head.appendChild(right);
     sec.appendChild(head);
-    sec.appendChild(_trackList(shown));
+    sec.appendChild(_trackList(shown, null, q));
     return sec;
   }
 
-  function _contentFor(id, list, limit) {
+  function _contentFor(id, list, limit, q) {
     switch (id) {
-      case 'tracks':    return _trackList(list, limit);
+      case 'tracks':    return _trackList(list, limit, q);
       case 'albums':    return _albumGrid(list, limit);
       case 'artists':   return _artistList(list, limit);
       case 'playlists': return _playlistGrid(list, limit);
@@ -362,7 +419,7 @@
     return sec;
   }
 
-  function _trackList(list, limit) {
+  function _trackList(list, limit, q) {
     const ul = document.createElement('ul');
     ul.className = 'track-list search-track-list';
     const shown = limit ? list.slice(0, limit) : list;
@@ -373,9 +430,49 @@
           App.backend.play_from_list(JSON.stringify(shown), i);
         }
       }, true, i);
+      if (track.lyric_match) {
+        const body = li.querySelector('.track-body');
+        if (body) {
+          const box = document.createElement('div');
+          box.className = 'track-lyric-match';
+          const line = document.createElement('span');
+          line.className = 'track-lyric-match-line';
+          line.innerHTML = _highlightMatch(track.lyric_match.line, q);
+          box.appendChild(line);
+          if (track.lyric_match.translation) {
+            const trans = document.createElement('span');
+            trans.className = 'track-lyric-match-trans';
+            trans.innerHTML = _highlightMatch(track.lyric_match.translation, q);
+            box.appendChild(trans);
+          }
+          body.appendChild(box);
+        }
+      }
       ul.appendChild(li);
     });
     return ul;
+  }
+
+  function _highlightMatch(text, q) {
+    const s = String(text == null ? '' : text);
+    const needle = String(q == null ? '' : q).trim();
+    if (!needle) return _esc(s);
+    const lower = s.toLowerCase();
+    const nl = needle.toLowerCase();
+    if (!nl) return _esc(s);
+    let out = '';
+    let pos = 0;
+    while (pos < s.length) {
+      const idx = lower.indexOf(nl, pos);
+      if (idx < 0) {
+        out += _esc(s.slice(pos));
+        break;
+      }
+      if (idx > pos) out += _esc(s.slice(pos, idx));
+      out += '<mark class="search-match">' + _esc(s.slice(idx, idx + needle.length)) + '</mark>';
+      pos = idx + needle.length;
+    }
+    return out || _esc(s);
   }
 
   function _albumGrid(list, limit) {
@@ -506,6 +603,15 @@
       '<span class="material-symbols-rounded empty-icon">search</span>' +
       '<h2 class="empty-title">' + _esc(App.i18n.t('search.emptyTitle')) + '</h2>' +
       '<p class="empty-sub">' + _esc(App.i18n.t('search.emptyHint')) + '</p>';
+    return el;
+  }
+
+  function _loading() {
+    const el = document.createElement('div');
+    el.className = 'empty-state search-empty search-lyric-loading';
+    el.innerHTML =
+      '<span class="material-symbols-rounded empty-icon search-loading-icon">progress_activity</span>' +
+      '<p class="empty-sub">' + _esc(App.i18n.t('search.lyricLoading')) + '</p>';
     return el;
   }
 

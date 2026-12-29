@@ -31,11 +31,25 @@ var P = {
 
 var _libPromise = null;
 var _sep = null;
+var _sepModelKey = '';
 var _modelLoading = null;
+var _modelLoadKey = '';
 var _sepModelUrl = '';
 var _job = null;
 var _hann = null;
 var _ort = self.ort;
+
+// ONNX Runtime 的 wasm 胶水（ort-wasm-*.jsep.mjs）对整个 wasm 模块的异步调用做单飞保护：
+// 上一个调用还没返回时，第二个调用会直接抛 "Session already started"（不分 session）。
+// 切换模型/取消任务时旧 chunk 的 model.run 可能还在 wasm 里，所以这里把
+// create/run/release 这些异步 wasm 调用全局串行化。
+var _wasmTail = Promise.resolve();
+function _wasmExclusive(fn) {
+  var p = _wasmTail.then(function () { return fn(); });
+  _wasmTail = p.then(function () { }, function () { });
+  return p;
+}
+var _startSeq = 0;
 
 function _post(msg, transfer) {
   if (transfer && transfer.length) self.postMessage(msg, transfer);
@@ -65,22 +79,50 @@ function _syncParams(sep) {
   if (!_hann || _hann.length !== P.chunk) _hann = _makeHann(P.chunk);
 }
 
-function _ensureEngine(modelUrl) {
+function _applyQualityParams(quality) {
+  var overlap = 0.25;
+  if (quality === 'performance') overlap = 0.10;
+  else if (quality === 'quality') overlap = 0.35;
+  P.step = Math.max(1, Math.floor((1 - overlap) * P.chunk));
+}
+
+// 模型切换时旧 separator 可能还有一次 model.run 在途（worker 里无法中断已开始的推理）：
+// 等到 in-flight 归零再 dispose，否则 ORT 会报 "Session already started"，且旧任务
+// 继续跑还会用新模型的 P 参数做 inverse。
+function _retireSep(sep) {
+  if (!sep) return;
+  if (sep._inFlight > 0) { setTimeout(function () { _retireSep(sep); }, 60); return; }
+  try {
+    if (typeof sep.dispose === 'function') {
+      _wasmExclusive(function () { return sep.dispose(); }).catch(function () { });
+    }
+  } catch (_) { }
+}
+
+function _ensureEngine(modelName, modelUrl) {
   if (!_libPromise) _libPromise = import('../vendor/web-audio-separation.js');
-  if (_sep && !_modelLoading) {
+  var name = modelName || MODEL_NAME;
+  var url = modelUrl || undefined;
+  var key = name + '|' + (url || '');
+  if (_sep && !_modelLoading && _sepModelKey === key) {
     _syncParams(_sep);
     return Promise.resolve(_sep);
   }
-  if (_modelLoading) return _modelLoading;
+  if (_modelLoading && _modelLoadKey === key) return _modelLoading;
   return _libPromise.then(function (lib) {
-    if (_sep && !_modelLoading) {
+    if (_sep && !_modelLoading && _sepModelKey === key) {
       _syncParams(_sep);
       return _sep;
     }
-    if (_modelLoading) return _modelLoading;
-    var url = modelUrl || undefined;
+    if (_modelLoading && _modelLoadKey === key) return _modelLoading;
+    if (_sep && _sepModelKey !== key) {
+      var oldSep = _sep;
+      _sep = null;
+      _sepModelKey = '';
+      _retireSep(oldSep);
+    }
     _sepModelUrl = url || '';
-    var sep = lib.createSeparator(MODEL_NAME, {
+    var sep = lib.createSeparator(name, {
       common: {
         secondaryStemName: 'vocals',
         primaryStemName: 'instrumental',
@@ -94,18 +136,41 @@ function _ensureEngine(modelUrl) {
       },
     });
     _sep = sep;
-    _modelLoading = sep.loadModel().then(function () {
+    _sepModelKey = key;
+    _modelLoadKey = key;
+    // 切换质量时旧模型可能还在下载：旧 load 晚到时不能清掉新模型的
+    // _modelLoading / _modelLoadKey，也不能用旧模型参数覆盖 P。
+    var load = _wasmExclusive(function () { return sep.loadModel(); }).then(function () {
+      if (_sep !== sep) return sep;
       _modelLoading = null;
+      _modelLoadKey = '';
       _syncParams(sep);
       return sep;
     }, function (err) {
-      _modelLoading = null;
-      if (_sep === sep) _sep = null;
-      try { if (typeof sep.dispose === 'function') sep.dispose(); } catch (_) { }
+      if (_sep === sep) {
+        _modelLoading = null;
+        _modelLoadKey = '';
+        _sep = null;
+        _sepModelKey = '';
+      }
+      try {
+        _wasmExclusive(function () { return sep.dispose(); }).catch(function () { });
+      } catch (_) { }
       throw err;
     });
-    return _modelLoading;
+    _modelLoading = load;
+    return load;
   });
+}
+
+function _recalcJobChunks(job) {
+  if (!job) return;
+  var needPadEnd = P.trim + job.localTotal;
+  var lastK = Math.max(0, Math.ceil((needPadEnd - P.chunk) / P.step));
+  var chunkCount = lastK + 1;
+  if (chunkCount < job.chunkCount) job.chunkCount = chunkCount;
+  else job.chunkCount = chunkCount;
+  job.requestedEnd = -1;
 }
 
 function _newJob(msg) {
@@ -175,7 +240,8 @@ function _appendInput(job, msg) {
   if (n <= 0) return;
 
   // 追加前先确保容量：必要时丢掉已经不会再被读到的旧帧
-  var keep = Math.max(0, job.k * P.step - P.trim);
+  var Q = job.Q || P;
+  var keep = Math.max(0, job.k * Q.step - Q.trim);
   _dropBefore(job, Math.min(keep, dstLocal));
   var pos = dstLocal - job.inStart;
   if (pos + n > job.inL.length) {
@@ -226,10 +292,15 @@ function _requestInput(job, needEnd) {
 }
 
 async function _processChunk(job) {
+  // 每个 job 绑定启动时的模型与参数快照：切换模型后旧 job 的在途推理不能被新模型覆盖。
+  if (job !== _job || job.cancelled || job.error) return;
+  var Q = job.Q || P;
+  var sep = job.sep || _sep;
+  if (!sep || !sep.model || !sep.stft) throw new Error('vocal model not ready');
   var k = job.k;
-  var chunkStartPad = k * P.step;
-  var chunkSize = P.chunk;
-  var trim = P.trim;
+  var chunkStartPad = k * Q.step;
+  var chunkSize = Q.chunk;
+  var trim = Q.trim;
   var needStartLocal = chunkStartPad - trim;
 
   var planar = new Float32Array(chunkSize * 2);
@@ -248,12 +319,31 @@ async function _processChunk(job) {
   }
 
   var workStart = performance.now();
-  var spec = _sep.stft.forward(planar, 1, chunkSize);
-  var tensor = new _ort.Tensor('float32', spec, [1, 4, P.dimF, P.dimT]);
-  var res = await _sep.model.run({ input: tensor });
+  var spec = sep.stft.forward(planar, 1, chunkSize);
+  var tensor = new _ort.Tensor('float32', spec, [1, 4, Q.dimF, Q.dimT]);
+  var res;
+  sep._inFlight = (sep._inFlight || 0) + 1;
+  try {
+    res = await _wasmExclusive(function () {
+      // 排队期间任务可能已被取消/替换：轮到自己时别再启动这次推理
+      if (job !== _job || job.cancelled || job.error) return null;
+      return sep.model.run({ input: tensor });
+    });
+  } finally {
+    sep._inFlight = Math.max(0, (sep._inFlight || 1) - 1);
+  }
+  if (!res) {
+    try { if (tensor && typeof tensor.dispose === 'function') tensor.dispose(); } catch (_) { }
+    return;
+  }
+  // 推理期间 job 被取消/替换：别再碰 OLA 状态、别发 output（模型释放也要等这里退出）
+  if (job !== _job || job.cancelled || job.error) {
+    try { if (tensor && typeof tensor.dispose === 'function') tensor.dispose(); } catch (_) { }
+    return;
+  }
   var outTensor = res && res.output;
   var outSpec = outTensor.data;
-  var inv = _sep.stft.inverse(outSpec, 1);
+  var inv = sep.stft.inverse(outSpec, 1);
   try { if (outTensor && typeof outTensor.dispose === 'function') outTensor.dispose(); } catch (_) { }
   try { if (tensor && typeof tensor.dispose === 'function') tensor.dispose(); } catch (_) { }
 
@@ -285,14 +375,14 @@ async function _processChunk(job) {
   }
 
   var isLast = (k === job.chunkCount - 1);
-  var endPad = isLast ? (trim + job.localTotal) : Math.min((k + 1) * P.step, trim + job.localTotal);
+  var endPad = isLast ? (trim + job.localTotal) : Math.min((k + 1) * Q.step, trim + job.localTotal);
   var emitStart = Math.max(0, oldPadCursor - trim);
   var emitEnd = Math.min(job.localTotal, endPad - trim);
   if (emitEnd < emitStart) emitEnd = emitStart;
   var n = emitEnd - emitStart;
   var inst = new Float32Array(n * 2);
   var voc = new Float32Array(n * 2);
-  var comp = P.compensate;
+  var comp = Q.compensate;
   var inL = job.inL;
   var inR = job.inR;
   var inStart = job.inStart;
@@ -331,7 +421,7 @@ async function _processChunk(job) {
   job.requestedEnd = -1;
 
   // 输入不再需要的部分释放掉并回报给主线程
-  var nextKeep = isLast ? job.localTotal : Math.max(0, job.k * P.step - trim);
+  var nextKeep = isLast ? job.localTotal : Math.max(0, job.k * Q.step - trim);
   nextKeep = Math.min(nextKeep, job.localTotal);
   if (nextKeep > job.inStart) {
     _dropBefore(job, nextKeep);
@@ -366,14 +456,15 @@ async function _runJob(job) {
   job.busy = true;
   try {
     while (job === _job && !job.cancelled && !job.error && !job.done) {
-      if (_modelLoading || !_sep) break;
+      if (_modelLoading || !_sep || !job.sep) break;
       if (job.producedLocal >= job.localTotal) {
         job.done = true;
         _post({ type: 'done', jobId: job.id, producedEnd: job.startFrame + job.localTotal });
         break;
       }
       if ((job.startFrame + job.producedLocal) < job.untilFrame) {
-        var needEnd = Math.min(job.localTotal, job.k * P.step + P.chunk - P.trim);
+        var Q = job.Q || P;
+        var needEnd = Math.min(job.localTotal, job.k * Q.step + Q.chunk - Q.trim);
         if (_requestInput(job, needEnd)) break;
         await _processChunk(job);
       } else {
@@ -384,7 +475,7 @@ async function _runJob(job) {
   } catch (err) {
     if (job === _job) {
       job.error = true;
-      _post({ type: 'error', jobId: job.id, message: (err && err.message) || String(err) });
+      _post({ type: 'error', jobId: job.id, message: (err && err.message) || String(err), stack: (err && err.stack) || '' });
     }
   } finally {
     job.busy = false;
@@ -396,6 +487,7 @@ async function _runJob(job) {
 }
 
 function _cancelCurrent() {
+  _startSeq++;
   if (_job) {
     _job.cancelled = true;
     _job = null;
@@ -407,17 +499,37 @@ self.onmessage = function (e) {
   switch (msg.type) {
     case 'start': {
       _cancelCurrent();
-      var job = _newJob(msg);
-      _job = job;
-      var startedJob = job;
-      _ensureEngine(msg.modelUrl).then(function () {
+      var token = _startSeq;
+      var quality = (msg.quality === 'performance' || msg.quality === 'quality') ? msg.quality : 'balanced';
+      var startedJob = _newJob(msg);
+      startedJob.quality = quality;
+      _job = startedJob;
+      _ensureEngine(msg.modelName, msg.modelUrl).then(function () {
         if (_job !== startedJob || startedJob.cancelled) return;
+        // 始终用当前引擎：模型加载期间可能已被更晚的一次 start 换掉
+        var sep = _sep;
+        if (!sep || !sep.model) {
+          startedJob.error = true;
+          _post({ type: 'error', jobId: startedJob.id, message: 'vocal model unavailable' });
+          return;
+        }
+        _applyQualityParams(quality);
+        _recalcJobChunks(startedJob);
+        startedJob.sep = sep;
+        startedJob.Q = {
+          chunk: P.chunk,
+          trim: P.trim,
+          step: P.step,
+          dimF: P.dimF,
+          dimT: P.dimT,
+          compensate: P.compensate,
+        };
         _post({ type: 'ready', jobId: startedJob.id });
         _runJob(startedJob);
       }, function (err) {
-        if (_job !== startedJob) return;
+        if (_job !== startedJob || startedJob.cancelled) return;
         startedJob.error = true;
-        _post({ type: 'error', jobId: startedJob.id, message: (err && err.message) || String(err) });
+        _post({ type: 'error', jobId: startedJob.id, message: (err && err.message) || String(err), stack: (err && err.stack) || '' });
       });
       break;
     }
@@ -444,9 +556,11 @@ self.onmessage = function (e) {
       _cancelCurrent();
       var old = _sep;
       _sep = null;
+      _sepModelKey = '';
       _modelLoading = null;
+      _modelLoadKey = '';
       if (old && typeof old.dispose === 'function') {
-        try { old.dispose().catch(function () { }); } catch (_) { }
+        try { _wasmExclusive(function () { return old.dispose(); }).catch(function () { }); } catch (_) { }
       }
       break;
     }

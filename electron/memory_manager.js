@@ -2,9 +2,11 @@
 
 const { ipcMain } = require('electron');
 
-const RSS_SOFT_MB = process.platform === 'darwin' ? 400 : 160;
-const RSS_HARD_MB = process.platform === 'darwin' ? 600 : 220;
-const RSS_CRITICAL_MB = process.platform === 'darwin' ? 800 : 280;
+// Windows 的 RSS 含与 GPU/渲染进程共享的页面，不能拿它直接套私有内存阈值；
+// 主进程自身超过 360MB 才需要激进清理，480MB 才进入紧急模式。
+const RSS_SOFT_MB = process.platform === 'darwin' ? 400 : 240;
+const RSS_HARD_MB = process.platform === 'darwin' ? 600 : 360;
+const RSS_CRITICAL_MB = process.platform === 'darwin' ? 800 : 480;
 
 const MONITOR_NORMAL_MS = 20_000;
 const MONITOR_ELEVATED_MS = 10_000;
@@ -210,6 +212,12 @@ class MemoryManager {
       if (entry.weakRef.deref() === undefined) { this._disposables.delete(id); cleaned++; }
     }
     if (cleaned > 0) console.debug('[MemoryManager] Cleaned', cleaned, 'finalized entries');
+
+    // 大文件解码/封面读取后的外部内存不会自动立刻归还；周期性收回，
+    // 避免等到整组进程接近上限时才靠紧急模式清缓存。
+    if (this._gc) {
+      try { this._gc(); } catch {  }
+    }
   }
 
   _emergencyCleanup() {

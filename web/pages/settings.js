@@ -39,6 +39,45 @@
       '<span>' + label + '</span></span>';
   }
 
+  // 歌单展示方式的抽象示意图（viewBox 88×64）：左边＝侧栏，右边＝内容区。
+  // inline＝歌单形状直接竖排在侧栏里；menu＝侧栏「歌单」项高亮，旁边弹出列表面板。
+  function _sidebarModeThumbHtml(mode) {
+    var frame = '<rect class="sb-thumb-frame" x="2" y="3" width="28" height="58" rx="8"/>';
+    var contentGhost = '<rect class="sb-thumb-line" x="38" y="12" width="44" height="3" rx="1.5" opacity="0.28"/>' +
+      '<rect class="sb-thumb-line" x="38" y="23" width="32" height="2.6" rx="1.3" opacity="0.16"/>' +
+      '<rect class="sb-thumb-line" x="38" y="30" width="38" height="2.6" rx="1.3" opacity="0.16"/>' +
+      '<rect class="sb-thumb-line" x="38" y="37" width="26" height="2.6" rx="1.3" opacity="0.16"/>';
+    if (mode === 'menu') {
+      var navMenu = '<rect class="sb-thumb-line" x="9" y="10" width="14" height="2.6" rx="1.3" opacity="0.5"/>' +
+        '<rect class="sb-thumb-line" x="9" y="16.5" width="14" height="2.6" rx="1.3" opacity="0.5"/>' +
+        '<rect class="sb-thumb-highlight" x="6.5" y="22" width="19" height="6" rx="3"/>';
+      var panel = '<rect class="sb-thumb-panel" x="33" y="6" width="51" height="44" rx="9"/>' +
+        '<circle class="sb-thumb-shape" cx="41" cy="16" r="2.8"/>' +
+        '<rect class="sb-thumb-line" x="46.5" y="14.7" width="28" height="2.6" rx="1.3" opacity="0.8"/>' +
+        '<circle class="sb-thumb-shape" cx="41" cy="27" r="2.8"/>' +
+        '<rect class="sb-thumb-line" x="46.5" y="25.7" width="22" height="2.6" rx="1.3" opacity="0.8"/>' +
+        '<circle class="sb-thumb-shape" cx="41" cy="38" r="2.8"/>' +
+        '<rect class="sb-thumb-line" x="46.5" y="36.7" width="25" height="2.6" rx="1.3" opacity="0.8"/>';
+      return '<svg class="settings-sidebar-mode-thumb" viewBox="0 0 88 64" width="88" height="64" aria-hidden="true" focusable="false">' +
+        contentGhost + frame + navMenu + panel + '</svg>';
+    }
+    var navInline = '<rect class="sb-thumb-line" x="9" y="9.5" width="14" height="2.6" rx="1.3" opacity="0.5"/>' +
+      '<rect class="sb-thumb-line" x="9" y="15.5" width="14" height="2.6" rx="1.3" opacity="0.5"/>' +
+      '<rect class="sb-thumb-line" x="9" y="21.5" width="14" height="2.6" rx="1.3" opacity="0.5"/>' +
+      '<line class="sb-thumb-divider" x1="8" y1="27.5" x2="24" y2="27.5"/>' +
+      '<circle class="sb-thumb-ring" cx="11.5" cy="34" r="3.2"/>' +
+      '<circle class="sb-thumb-ring" cx="20.5" cy="34" r="3.2"/>' +
+      '<circle class="sb-thumb-shape" cx="15.5" cy="43.5" r="3.8"/>' +
+      '<circle class="sb-thumb-shape" cx="15.5" cy="51" r="3.8"/>' +
+      '<circle class="sb-thumb-shape" cx="15.5" cy="57.4" r="3.2"/>';
+    return '<svg class="settings-sidebar-mode-thumb" viewBox="0 0 88 64" width="88" height="64" aria-hidden="true" focusable="false">' +
+      contentGhost + frame + navInline + '</svg>';
+  }
+
+  function _sidebarModeOptionHtml(value, label) {
+    return _sidebarModeThumbHtml(value) + '<span>' + label + '</span>';
+  }
+
   function _buildSections() {
     var sections = [
     {
@@ -220,6 +259,40 @@
           ],
         },
         {
+          titleKey: 'settings.group.motion',
+          rows: [
+            {
+              type: 'toggle',
+              bind: 'reduce_motion',
+              label: _t('settings.reduceMotion.label'),
+              sub: _t('settings.reduceMotion.sub'),
+              onChange: function (checked) {
+                if (window.Motion) window.Motion.setSetting(checked);
+              },
+            },
+          ],
+        },
+        {
+          titleKey: 'settings.group.sidebar',
+          rows: [
+            {
+              type: 'buttongroup',
+              variant: 'cards',
+              bind: 'nav_playlists_mode',
+              defaultValue: 'inline',
+              label: _t('settings.sidebarPlaylists.label'),
+              sub: _t('settings.sidebarPlaylists.sub'),
+              options: [
+                { value: 'inline', html: _sidebarModeOptionHtml('inline', _t('settings.sidebarPlaylists.inline')) },
+                { value: 'menu', html: _sidebarModeOptionHtml('menu', _t('settings.sidebarPlaylists.menu')) },
+              ],
+              onChange: function (val) {
+                if (App.playlists && App.playlists.setMode) App.playlists.setMode(val);
+              },
+            },
+          ],
+        },
+        {
           titleKey: 'settings.group.nowPlaying',
           rows: [
             {
@@ -296,9 +369,24 @@
               options: [
                 { value: 'cover', label: _t('settings.npBackgroundMode.cover') },
                 { value: 'material', label: _t('settings.npBackgroundMode.material') },
+                { value: 'nomand', label: _t('settings.npBackgroundMode.nomand') },
                 { value: 'solid', label: _t('settings.npBackgroundMode.solid') },
               ],
               onApply: function (val) { _applyNpBackgroundMode(val); },
+            },
+            {
+              type: 'select',
+              bind: 'nomand_bg_effect',
+              label: _t('settings.nomandBgEffect.label'),
+              sub: _t('settings.nomandBgEffect.sub'),
+              options: [
+                { value: 'dithering', label: _t('settings.nomandBgEffect.dithering') },
+                { value: 'halftone-dots', label: _t('settings.nomandBgEffect.halftoneDots') },
+                { value: 'fluted-glass', label: _t('settings.nomandBgEffect.flutedGlass') },
+                { value: 'lens-distortion', label: _t('settings.nomandBgEffect.lensDistortion') },
+                { value: 'paper-texture', label: _t('settings.nomandBgEffect.paperTexture') },
+              ],
+              onApply: function (val) { _applyNomandBgEffect(val); },
             },
             {
               type: 'toggle',
@@ -306,6 +394,13 @@
               label: _t('settings.videoBackground.label'),
               sub: _t('settings.videoBackground.sub'),
               onChange: function (checked) { _applyVideoBackground(checked); },
+            },
+            {
+              type: 'toggle',
+              bind: 'dynamic_cover',
+              label: _t('settings.dynamicCover.label'),
+              sub: _t('settings.dynamicCover.sub'),
+              onChange: function (checked) { _applyDynamicCover(checked); },
             },
             {
               type: 'select',
@@ -505,6 +600,28 @@
               onChange: function (checked) {
                 var ae = window.__audioEngine;
                 if (ae) ae.setDynamicBass(checked);
+              },
+            },
+            {
+              type: 'toggle',
+              bind: 'vbe_enabled',
+              label: _t('settings.vbe.label'),
+              sub: _t('settings.vbe.sub'),
+              onChange: function (checked) {
+                var ae = window.__audioEngine;
+                if (ae) ae.setVirtualBass(checked);
+                _applyVbeDependents(checked);
+              },
+            },
+            {
+              type: 'slider',
+              bind: 'vbe_amount',
+              label: _t('settings.vbeAmount.label'),
+              sub: _t('settings.vbeAmount.sub'),
+              min: 0, max: 100, step: 5, unit: '%',
+              onChange: function (v) {
+                var ae = window.__audioEngine;
+                if (ae && ae.setVbeParam) ae.setVbeParam('amount', v / 100);
               },
             },
             {
@@ -792,15 +909,20 @@
       icon: 'sports_esports',
       groups: [
         {
-          titleKey: 'settings.group.shortcuts',
+          titleKey: '',
           rows: [
-            { type: 'shortcut', bind: 'shortcuts', action: 'play_pause', label: _t('shortcut.play_pause'), sub: _t('shortcut.play_pause.sub') },
-            { type: 'shortcut', bind: 'shortcuts', action: 'next_track', label: _t('shortcut.next_track'), sub: _t('shortcut.next_track.sub') },
-            { type: 'shortcut', bind: 'shortcuts', action: 'prev_track', label: _t('shortcut.prev_track'), sub: _t('shortcut.prev_track.sub') },
-            { type: 'shortcut', bind: 'shortcuts', action: 'volume_up', label: _t('shortcut.volume_up'), sub: _t('shortcut.volume_up.sub') },
-            { type: 'shortcut', bind: 'shortcuts', action: 'volume_down', label: _t('shortcut.volume_down'), sub: _t('shortcut.volume_down.sub') },
-            { type: 'shortcut', bind: 'shortcuts', action: 'toggle_like', label: _t('shortcut.toggle_like'), sub: _t('shortcut.toggle_like.sub') },
-            { type: 'shortcut', bind: 'shortcuts', action: 'toggle_mute', label: _t('shortcut.toggle_mute'), sub: _t('shortcut.toggle_mute.sub') },
+            {
+              type: 'toggle',
+              bind: 'shortcuts_global_enabled',
+              label: _t('shortcut.globalEnable.label'),
+              sub: _t('shortcut.globalEnable.sub'),
+            },
+          ],
+        },
+        {
+          titleKey: '',
+          rows: [
+            { type: 'shortcut_table', bind: 'shortcuts' },
           ],
         },
         {
@@ -1064,6 +1186,17 @@
       icon: 'memory',
       groups: [
         {
+          titleKey: 'settings.group.fileAssociation',
+          rows: [
+            {
+              type: 'file_assoc',
+              bind: '_file_assoc',
+              label: _t('settings.fileAssoc.label'),
+              sub: _t('settings.fileAssoc.sub'),
+            },
+          ],
+        },
+        {
           titleKey: 'settings.group.cache',
           rows: [
             {
@@ -1128,6 +1261,13 @@
           ],
         },
       ],
+    },
+    {
+
+      id: 'update',
+      titleKey: 'settings.section.update',
+      icon: 'new_releases',
+      isPage: true,
     },
     {
 
@@ -1318,6 +1458,15 @@
 
     _renderPageContent();
 
+    // 快捷键状态变化（保存成功、全局注册结果）时重画快捷键表格
+    if (!_shortcutSubscribed && App.shortcuts && App.shortcuts.subscribe) {
+      _shortcutSubscribed = true;
+      App.shortcuts.subscribe(function () {
+        if (_shortcutRecorder) return;
+        _refreshShortcutTable();
+      });
+    }
+
     App.utils.call('get_settings').then(function (res) {
       if (!page.container || !page.container.querySelector('#settings-nav')) return;
       _lastSettings = JSON.parse(res);
@@ -1327,11 +1476,24 @@
 
   function _renderPageContent() {
     if (!page.container) return;
+    _resetSearchState();
+
     page.container.innerHTML = '' +
       '<div class="settings-page">' +
         '<nav class="settings-nav" id="settings-nav">' +
           '<div class="settings-nav-header">' +
             '<span class="settings-nav-header-title" data-i18n="page.settings.title">' + _t('page.settings.title') + '</span>' +
+          '</div>' +
+          '<div class="settings-search" role="search">' +
+            '<span class="material-symbols-rounded settings-search-icon">search</span>' +
+            '<input class="settings-search-input" id="settings-search-input" type="text" autocomplete="off" spellcheck="false" ' +
+              'placeholder="' + _t('settings.search.placeholder') + '" data-i18n-placeholder="settings.search.placeholder" ' +
+              'aria-label="' + _t('settings.search.placeholder') + '" data-i18n-aria-label="settings.search.placeholder">' +
+            '<button class="settings-search-clear" id="settings-search-clear" type="button" style="display:none" ' +
+              'aria-label="' + _t('settings.search.clear') + '" data-i18n-aria-label="settings.search.clear" ' +
+              'title="' + _t('settings.search.clear') + '" data-i18n-title="settings.search.clear">' +
+              '<span class="material-symbols-rounded">close</span>' +
+            '</button>' +
           '</div>' +
           _renderNavItems() +
         '</nav>' +
@@ -1341,6 +1503,8 @@
     if (App.i18n && App.i18n.applyToDOM) App.i18n.applyToDOM(page.container);
 
     _bindNav();
+    _bindSearch();
+    _bindSearchShortcut();
     _activateSection(_activeSectionId);
   }
 
@@ -1360,9 +1524,389 @@
   function _bindNav() {
     page.container.querySelectorAll('.settings-nav-item').forEach(function (item) {
       item.addEventListener('click', function () {
+        _clearSearchState();
         _activateSection(this.dataset.section);
       });
     });
+  }
+
+  // ── 设置搜索 ────────────────────────────────────────────────────────────
+  var _searchQuery = '';
+  var _searchActive = false;
+  var _searchEntries = [];
+  var _searchActiveIndex = -1;
+  var _searchPrevScrollTop = 0;
+  var _searchShortcutBound = false;
+
+  // 纯展示/没有独立标题的行不对应可跳转的设置项，不进搜索结果。
+  var SEARCH_SKIP_TYPES = { font_credits: 1, notice: 1, eq: 1, shortcut_table: 1 };
+
+  function _stripHtml(s) {
+    return String(s == null ? '' : s).replace(/<[^>]*>/g, '');
+  }
+
+  function _searchTokens(q) {
+    return String(q || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  }
+
+  function _escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function _highlightSearch(text, tokens) {
+    var raw = String(text == null ? '' : text);
+    if (!tokens.length) return App.utils.esc(raw);
+    var re = new RegExp('(' + tokens.map(_escapeRegExp).join('|') + ')', 'gi');
+    return raw.split(re).map(function (part, i) {
+      return i % 2
+        ? '<mark class="settings-search-mark">' + App.utils.esc(part) + '</mark>'
+        : App.utils.esc(part);
+    }).join('');
+  }
+
+  // 键的编号规则（分类:组序号:行序号 / 分类:-:行序号）必须与 _renderRows 打标记时一致。
+  function _collectSearchEntries() {
+    var entries = [];
+    _buildSections().forEach(function (section) {
+      if (section.isPage) {
+        // 独立子页面（关于/更新）没有可高亮的设置行，整页作为一条结果方便跳过去。
+        var pageTitle = _stripHtml(_t(section.titleKey));
+        entries.push({
+          key: '',
+          sectionId: section.id,
+          sectionTitle: pageTitle,
+          groupTitle: '',
+          icon: section.icon || 'tune',
+          label: pageTitle,
+          sub: '',
+          isPage: true,
+          haystack: pageTitle.toLowerCase(),
+          labelLc: pageTitle.toLowerCase(),
+          subLc: '',
+        });
+        return;
+      }
+      var sectionTitle = _stripHtml(_t(section.titleKey));
+      function addRow(row, key, groupTitle) {
+        if (SEARCH_SKIP_TYPES[row.type]) return;
+        if (row.visible && !row.visible()) return;
+        var label = _stripHtml(row.label);
+        if (!label) return;
+        var sub = _stripHtml(row.sub);
+        var optionText = '';
+        (row.options || []).forEach(function (o) {
+          optionText += ' ' + _stripHtml(o.label || o.html || o.value || '');
+        });
+        var extra = _stripHtml([row.buttonText || '', row.placeholder || ''].join(' '));
+        entries.push({
+          key: key,
+          sectionId: section.id,
+          sectionTitle: sectionTitle,
+          groupTitle: groupTitle,
+          icon: section.icon || 'tune',
+          label: label,
+          sub: sub,
+          haystack: [label, sub, sectionTitle, groupTitle, optionText, extra].join('\n').toLowerCase(),
+          labelLc: label.toLowerCase(),
+          subLc: sub.toLowerCase(),
+        });
+      }
+      if (section.groups) {
+        section.groups.forEach(function (group, gi) {
+          var groupTitle = group.titleKey ? _stripHtml(_t(group.titleKey)) : '';
+          (group.rows || []).forEach(function (row, ri) {
+            addRow(row, section.id + ':' + gi + ':' + ri, groupTitle);
+          });
+        });
+      } else {
+        (section.rows || []).forEach(function (row, ri) {
+          addRow(row, section.id + ':-:' + ri, '');
+        });
+      }
+      // 快捷键表格里的每个动作也可以被设置搜索直接命中（跳到对应行）
+      if (section.id === 'shortcuts' && window.App && App.shortcuts && App.shortcuts.getState) {
+        var scState = App.shortcuts.getState();
+        scState.groups.forEach(function (group) {
+          var gTitle = _stripHtml(_t(group.titleKey));
+          group.actions.forEach(function (aid) {
+            var actionLabel = _stripHtml(App.i18n ? App.i18n.t('shortcut.' + aid) : aid);
+            entries.push({
+              key: 'shortcuts:table:' + aid,
+              sectionId: 'shortcuts',
+              sectionTitle: sectionTitle,
+              groupTitle: gTitle,
+              icon: section.icon || 'sports_esports',
+              label: actionLabel,
+              sub: '',
+              haystack: [actionLabel, gTitle, sectionTitle, 'shortcut', '快捷键'].join('\n').toLowerCase(),
+              labelLc: actionLabel.toLowerCase(),
+              subLc: '',
+            });
+          });
+        });
+      }
+    });
+    return entries;
+  }
+
+  function _runSearch(query) {
+    var tokens = _searchTokens(query);
+    if (!tokens.length) return [];
+    return _collectSearchEntries().filter(function (entry) {
+      return tokens.every(function (t) { return entry.haystack.indexOf(t) !== -1; });
+    }).map(function (entry, order) {
+      var own = entry.labelLc + ' ' + entry.subLc;
+      var score = 3;
+      if (tokens.every(function (t) { return entry.labelLc.indexOf(t) !== -1; })) score = 0;
+      else if (tokens.every(function (t) { return own.indexOf(t) !== -1; })) score = 1;
+      else if (tokens.some(function (t) { return own.indexOf(t) !== -1; })) score = 2;
+      return { entry: entry, score: score, order: order };
+    }).sort(function (a, b) {
+      return a.score - b.score || a.order - b.order;
+    }).map(function (x) { return x.entry; });
+  }
+
+  function _renderSearchResults() {
+    var contentEl = page.container && page.container.querySelector('#settings-content');
+    if (!contentEl) return;
+    var tokens = _searchTokens(_searchQuery);
+    var entries = _runSearch(_searchQuery);
+    _searchEntries = entries;
+    _searchActiveIndex = -1;
+
+    if (!entries.length) {
+      contentEl.innerHTML = '<div class="settings-search-view">' +
+        '<div class="settings-search-empty">' +
+          '<span class="material-symbols-rounded">search_off</span>' +
+          '<p class="settings-search-empty-title">' +
+            _t('settings.search.empty').split('{query}').join(App.utils.esc(_searchQuery.trim())) +
+          '</p>' +
+          '<p class="settings-search-empty-hint">' + _t('settings.search.emptyHint') + '</p>' +
+        '</div>' +
+      '</div>';
+      contentEl.scrollTop = 0;
+      return;
+    }
+
+    var html = '<div class="settings-search-view">' +
+      '<div class="settings-search-summary">' +
+        _t('settings.search.results').split('{count}').join(String(entries.length)) +
+      '</div>' +
+      '<div class="md-seglist settings-search-list">';
+    entries.forEach(function (entry, idx) {
+      var pathHtml = App.utils.esc(entry.sectionTitle) +
+        (entry.groupTitle
+          ? '<span class="material-symbols-rounded settings-search-path-sep">chevron_right</span>' + App.utils.esc(entry.groupTitle)
+          : '');
+      html += '<button class="settings-row settings-search-result" type="button" data-result-index="' + idx + '">' +
+        '<span class="material-symbols-rounded settings-row-icon">' + (entry.icon || 'tune') + '</span>' +
+        '<div class="settings-row-body">' +
+          '<p class="settings-row-label">' + _highlightSearch(entry.label, tokens) + '</p>' +
+          (entry.sub ? '<p class="settings-row-sub">' + _highlightSearch(entry.sub, tokens) + '</p>' : '') +
+        '</div>' +
+        '<div class="settings-row-trailing"><span class="settings-search-path">' + pathHtml + '</span></div>' +
+      '</button>';
+    });
+    html += '</div></div>';
+    contentEl.innerHTML = html;
+    contentEl.scrollTop = 0;
+
+    contentEl.querySelectorAll('.settings-search-result').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var idx = parseInt(this.getAttribute('data-result-index'), 10);
+        _openSearchEntry(_searchEntries[idx]);
+      });
+    });
+  }
+
+  function _setActiveSearchResult(index) {
+    var contentEl = page.container && page.container.querySelector('#settings-content');
+    if (!contentEl) return;
+    var btns = contentEl.querySelectorAll('.settings-search-result');
+    if (!btns.length) {
+      _searchActiveIndex = -1;
+      return;
+    }
+    if (index < 0) index = btns.length - 1;
+    if (index >= btns.length) index = 0;
+    _searchActiveIndex = index;
+    btns.forEach(function (btn, i) {
+      btn.classList.toggle('selected', i === index);
+      if (i === index) btn.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  // 依赖项（如空间化滑杆、歌词子选项）在主开关关闭时是 display:none；
+  // 跳转时退到列表中前一个可见设置行（通常就是它的主开关），避免跳了个空。
+  function _visibleSearchFallback(row) {
+    function isVisibleRow(el) {
+      if (!el || !el.classList) return false;
+      if (!el.classList.contains('settings-row') &&
+          !el.classList.contains('settings-row-full') &&
+          !el.classList.contains('settings-row-shortcut')) return false;
+      return el.getClientRects().length > 0;
+    }
+    var el = row.previousElementSibling;
+    while (el) {
+      if (isVisibleRow(el)) return el;
+      el = el.previousElementSibling;
+    }
+    var parent = row.parentElement;
+    while (parent && parent !== page.container) {
+      el = parent.previousElementSibling;
+      while (el) {
+        if (isVisibleRow(el)) return el;
+        el = el.previousElementSibling;
+      }
+      parent = parent.parentElement;
+    }
+    return null;
+  }
+
+  function _openSearchEntry(entry) {
+    if (!entry) return;
+    _clearSearchState();
+    _activateSection(entry.sectionId);
+    if (entry.isPage) return;
+    var row = page.container.querySelector('[data-search-key="' + entry.key + '"]');
+    if (row && !row.getClientRects().length) row = _visibleSearchFallback(row);
+    if (!row) return;
+    requestAnimationFrame(function () {
+      row.scrollIntoView({
+        block: 'center',
+        behavior: (window.Motion && window.Motion.isReduced && window.Motion.isReduced()) ? 'auto' : 'smooth',
+      });
+      row.classList.remove('settings-row-flash');
+      void row.offsetWidth;
+      row.classList.add('settings-row-flash');
+      setTimeout(function () { row.classList.remove('settings-row-flash'); }, 1400);
+    });
+  }
+
+  function _updateSearchClearButton() {
+    var input = page.container && page.container.querySelector('#settings-search-input');
+    var btn = page.container && page.container.querySelector('#settings-search-clear');
+    if (!input || !btn) return;
+    btn.style.display = input.value ? 'flex' : 'none';
+  }
+
+  function _clearSearchState() {
+    _searchQuery = '';
+    _searchActive = false;
+    _searchEntries = [];
+    _searchActiveIndex = -1;
+    var input = page.container && page.container.querySelector('#settings-search-input');
+    if (input) input.value = '';
+    _updateSearchClearButton();
+  }
+
+  function _resetSearchState() {
+    _searchQuery = '';
+    _searchActive = false;
+    _searchEntries = [];
+    _searchActiveIndex = -1;
+    _searchPrevScrollTop = 0;
+  }
+
+  // 退出搜索结果回到原分类；restoreScroll 为 true 时还原进入搜索前的滚动位置。
+  function _exitSearch(restoreScroll) {
+    var wasActive = _searchActive;
+    _clearSearchState();
+    if (!wasActive) return;
+    _activateSection(_activeSectionId);
+    var contentEl = page.container.querySelector('#settings-content');
+    if (contentEl && restoreScroll) contentEl.scrollTop = _searchPrevScrollTop;
+  }
+
+  function _onSearchInput() {
+    var input = page.container && page.container.querySelector('#settings-search-input');
+    if (!input) return;
+    var q = input.value.trim();
+    _updateSearchClearButton();
+    if (!q) {
+      if (_searchActive) _exitSearch(true);
+      return;
+    }
+    if (!_searchActive) {
+      _searchActive = true;
+      var contentEl = page.container.querySelector('#settings-content');
+      _searchPrevScrollTop = contentEl ? contentEl.scrollTop : 0;
+    }
+    _searchQuery = q;
+    page.container.querySelectorAll('.settings-nav-item').forEach(function (item) {
+      item.classList.remove('active');
+      item.setAttribute('aria-selected', 'false');
+    });
+    _renderSearchResults();
+  }
+
+  function _bindSearch() {
+    var input = page.container.querySelector('#settings-search-input');
+    var clearBtn = page.container.querySelector('#settings-search-clear');
+    if (!input) return;
+
+    input.addEventListener('input', function (e) {
+      // 中文/日文输入法组字期间不触发搜索，等 compositionend 再按最终文本查。
+      if (e.isComposing) return;
+      _onSearchInput();
+    });
+    input.addEventListener('compositionend', function () {
+      _onSearchInput();
+    });
+
+    input.addEventListener('keydown', function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        if (_searchActive) {
+          e.preventDefault();
+          _exitSearch(true);
+        }
+        return;
+      }
+      if (!_searchActive || !_searchEntries.length) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        var total = _searchEntries.length;
+        var next;
+        if (e.key === 'ArrowDown') {
+          next = _searchActiveIndex < 0 ? 0 : _searchActiveIndex + 1;
+          if (next >= total) next = 0;
+        } else {
+          next = _searchActiveIndex < 0 ? total - 1 : _searchActiveIndex - 1;
+          if (next < 0) next = total - 1;
+        }
+        _setActiveSearchResult(next);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        _openSearchEntry(_searchEntries[_searchActiveIndex >= 0 ? _searchActiveIndex : 0]);
+      }
+    });
+
+    if (clearBtn) {
+      clearBtn.addEventListener('click', function () {
+        _exitSearch(true);
+        if (input) input.focus();
+      });
+    }
+  }
+
+  // 设置页内 Ctrl+F / Cmd+F 聚焦搜索框；录制快捷键时让位给录制逻辑。
+  function _bindSearchShortcut() {
+    if (_searchShortcutBound) return;
+    _searchShortcutBound = true;
+    document.addEventListener('keydown', function (e) {
+      if (!page.container || !document.body.classList.contains('settings-active')) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if ((e.key || '').toLowerCase() !== 'f') return;
+      if (document.querySelector('.settings-shortcut-recording')) return;
+      // 对话框 / 右键菜单开着时别把焦点抢到搜索框
+      if (App.utils && App.utils.hasOpenModal && App.utils.hasOpenModal()) return;
+      var input = page.container.querySelector('#settings-search-input');
+      if (!input) return;
+      e.preventDefault();
+      input.focus();
+      input.select();
+    }, true);
   }
 
   function _findSection(id) {
@@ -1390,10 +1934,11 @@
 
     if (section.isPage) {
       contentEl.innerHTML = '';
-      if (App.pages.about && App.pages.about.renderInto) {
-        App.pages.about.renderInto(contentEl);
-      } else if (App.pages.about && App.pages.about.render) {
-        App.pages.about.render(contentEl);
+      var pageModule = App.pages[section.id];
+      if (pageModule && pageModule.renderInto) {
+        pageModule.renderInto(contentEl);
+      } else if (pageModule && pageModule.render) {
+        pageModule.render(contentEl);
       }
       return;
     }
@@ -1407,9 +1952,12 @@
   }
 
   function _renderSectionBody(section) {
-    return section.groups
-      ? section.groups.map(_renderGroup).join('')
-      : _renderRows(section.rows || []);
+    if (section.groups) {
+      return section.groups.map(function (group, gi) {
+        return _renderGroup(group, section.id + ':' + gi);
+      }).join('');
+    }
+    return _renderRows(section.rows || [], section.id + ':-');
   }
 
   function _bindActiveSection() {
@@ -1420,9 +1968,9 @@
     }
   }
 
-  var STANDALONE_ROW_TYPES = { eq: 1, np_secondary: 1 };
+  var STANDALONE_ROW_TYPES = { eq: 1, np_secondary: 1, shortcut_table: 1 };
 
-  function _renderRows(rows) {
+  function _renderRows(rows, keyPrefix) {
     var html = '';
     var run = [];
     function flush() {
@@ -1431,23 +1979,26 @@
       run = [];
     }
 
-    rows.forEach(function (row) {
+    rows.forEach(function (row, rowIndex) {
       if (row.visible && !row.visible()) return;
+      var searchKey = keyPrefix ? keyPrefix + ':' + rowIndex : '';
       if (STANDALONE_ROW_TYPES[row.type]) {
         flush();
-        html += _renderRow(row);
+        html += _renderRow(row, searchKey);
         return;
       }
-      run.push(_renderRow(row));
+      run.push(_renderRow(row, searchKey));
     });
     flush();
 
     return html;
   }
 
-  function _renderGroup(group) {
-    return '<div class="settings-group-header" data-i18n="' + group.titleKey + '">' + _t(group.titleKey) + '</div>' +
-      _renderRows(group.rows);
+  function _renderGroup(group, keyPrefix) {
+    var header = group.titleKey
+      ? '<div class="settings-group-header" data-i18n="' + group.titleKey + '">' + _t(group.titleKey) + '</div>'
+      : '';
+    return header + _renderRows(group.rows, keyPrefix);
   }
 
   var ROW_ICONS = {
@@ -1466,8 +2017,10 @@
     wave_progress: 'graphic_eq',
     mini_player_lyrics: 'lyrics',
     np_background_mode: 'wallpaper',
+    nomand_bg_effect: 'palette',
     show_quality: 'equalizer',
     video_background: 'movie',
+    dynamic_cover: 'motion_photos_on',
     np_default_view: 'view_agenda',
     np_fullscreen_layout: 'fullscreen',
 
@@ -1476,6 +2029,8 @@
     eq_enabled: 'graphic_eq',
     eq_bands: 'equalizer',
     dynamic_bass: 'piano',
+    vbe_enabled: 'auto_awesome',
+    vbe_amount: 'equalizer',
     compressor_enabled: 'compress',
 
     volume_normalization: 'graphic_eq',
@@ -1562,7 +2117,14 @@
     return '<div class="settings-row-body">' + _rowHeadingHtml(row) + inner + '</div>';
   }
 
-  function _renderRow(row) {
+  // 搜索跳转用 data-search-key 定位实际设置行，键的编号与 _collectSearchEntries 保持一致。
+  function _renderRow(row, searchKey) {
+    var html = _renderRowHtml(row);
+    if (!searchKey || !html) return html;
+    return html.replace(/^(\s*<div\s)/, '$1data-search-key="' + searchKey + '" ');
+  }
+
+  function _renderRowHtml(row) {
     if (row.type === 'font_credits') {
       var creditRows = EMBEDDED_FONTS.map(function (f) {
         return '<div class="settings-font-credits-name">' + f.name + '</div>' +
@@ -1621,6 +2183,15 @@
         return '<button class="md-segbar-btn" type="button" role="radio" aria-selected="false" ' +
           'data-value="' + o.value + '">' + (o.html || o.label) + '</button>';
       }).join('');
+      // 图卡式：整行卡片＝标题在上、两枚示意图卡在下（把高大按钮放到文字下方，避免行内上下留空）
+      if (row.variant === 'cards') {
+        return `
+          <div class="settings-row-full settings-sidebar-mode-row" data-bind="${row.bind}">
+            ${_rowBodyHtml(row)}
+            <div class="md-segbar settings-segbar settings-segbar--cards" role="radiogroup" data-bind="${row.bind}">${segs}</div>
+          </div>
+        `;
+      }
       return `
         <div class="settings-row" data-bind="${row.bind}">
           ${_rowIconHtml(row)}
@@ -1724,19 +2295,8 @@
         </div>
       `;
     }
-    if (row.type === 'shortcut') {
-      return `
-        <div class="settings-row settings-row-shortcut" data-bind="${row.bind}" data-action="${row.action}">
-          ${_rowIconHtml(row)}
-          ${_rowBodyHtml(row)}
-          <div class="settings-row-trailing">
-            <button class="settings-shortcut-value" type="button" data-action="${row.action}" data-default="${_t('shortcut.notSet')}">
-              <span class="settings-shortcut-keys">${_t('shortcut.notSet')}</span>
-              <span class="material-symbols-rounded settings-shortcut-edit">edit</span>
-            </button>
-          </div>
-        </div>
-      `;
+if (row.type === 'shortcut_table') {
+      return `<div class="settings-shortcut-table-host" id="settings-shortcut-table-host">${_renderShortcutTableHtml()}</div>`;
     }
     if (row.type === 'slider') {
       return `
@@ -1803,6 +2363,25 @@
         </div>
       `;
     }
+if (row.type === 'file_assoc') {
+      return `
+        <div class="settings-row-full settings-file-assoc" data-bind="${row.bind}">
+          <div class="settings-file-assoc-head">
+            <div class="settings-row-body">
+              <p class="settings-row-label">${row.label}</p>
+              <p class="settings-row-sub">${row.sub}</p>
+            </div>
+            <button class="btn-filled settings-file-assoc-btn" id="file-assoc-primary-btn" type="button" style="display:none">
+              <span class="material-symbols-rounded" id="file-assoc-primary-icon">play_circle</span>
+              <span id="file-assoc-primary-label">${_t('settings.fileAssoc.btnSetDefault')}</span>
+            </button>
+          </div>
+          <div class="settings-file-assoc-status" id="file-assoc-status">${_t('common.loading')}</div>
+          <div class="settings-file-assoc-exts" id="file-assoc-exts"></div>
+          <p class="settings-file-assoc-hint" id="file-assoc-hint"></p>
+        </div>
+      `;
+    }
     if (row.type === 'np_secondary') {
 
       return `
@@ -1842,7 +2421,9 @@
       } else if (row.type === 'buttongroup') {
         const group = document.querySelector(`.settings-segbar[data-bind="${row.bind}"]`);
         if (!group) return;
-        const current = settings[row.bind] == null ? '' : String(settings[row.bind]);
+        const current = settings[row.bind] == null
+          ? (row.defaultValue != null ? String(row.defaultValue) : '')
+          : String(settings[row.bind]);
         group.querySelectorAll('.md-segbar-btn').forEach(function (btn) {
           btn.setAttribute('aria-selected',
             btn.getAttribute('data-value') === current ? 'true' : 'false');
@@ -1918,8 +2499,8 @@
         _bindStreamCacheRow();
       } else if (row.type === 'device_select') {
         _bindDeviceSelectRow(row, settings[row.bind] || '');
-      } else if (row.type === 'shortcut') {
-        _bindShortcutRow(row, settings[row.bind] || {});
+      } else if (row.type === 'shortcut_table') {
+        _bindShortcutTable();
       } else if (row.type === 'slider') {
         _bindSliderRow(row, settings[row.bind]);
       } else if (row.type === 'eq') {
@@ -1935,6 +2516,8 @@
           btn._actionHandler = function () { row.onAction(); };
           btn.addEventListener('click', btn._actionHandler);
         }
+      } else if (row.type === 'file_assoc') {
+        _bindFileAssocRow();
       }
     });
 
@@ -1944,6 +2527,10 @@
 
     if (typeof settings.spatial_audio !== 'undefined') {
       _applySpatialDependents(!!settings.spatial_audio);
+    }
+
+    if (typeof settings.vbe_enabled !== 'undefined') {
+      _applyVbeDependents(!!settings.vbe_enabled);
     }
 
     if (typeof settings.custom_font_enabled !== 'undefined') {
@@ -1993,6 +2580,164 @@
     var clientId = (_lastSettings && _lastSettings.discord_rpc_client_id) || '';
     if (!String(clientId).trim()) {
       App.utils.toast(_t('settings.discordRpc.needClientId'));
+    }
+  }
+
+  // ── 文件关联 / 默认播放器 ──────────────────────────────────────────────
+  var _fileAssocBusy = false;
+
+  function _faT(key, params) {
+    return (App.i18n && App.i18n.t) ? App.i18n.t(key, params) : key;
+  }
+
+  function _renderFileAssocStatus(status) {
+    var statusEl = document.getElementById('file-assoc-status');
+    var extsEl = document.getElementById('file-assoc-exts');
+    var hintEl = document.getElementById('file-assoc-hint');
+    var btn = document.getElementById('file-assoc-primary-btn');
+    var labelEl = document.getElementById('file-assoc-primary-label');
+    var iconEl = document.getElementById('file-assoc-primary-icon');
+    if (!statusEl || !extsEl || !hintEl) return;
+
+    var platform = (status && status.platform) || ((window.__electronAPI && window.__electronAPI.platform) || '');
+    var supported = !!(status && status.supported);
+    var canRegister = !!(status && status.canRegister);
+    var registered = !!(status && status.registered);
+    var defaultCount = (status && Number(status.defaultCount)) || 0;
+    var total = (status && Number(status.total)) || 0;
+    var allDefault = total > 0 && defaultCount >= total;
+
+    var statusText;
+    if (!supported) statusText = _faT('settings.fileAssoc.statusUnsupported');
+    else if (allDefault) statusText = _faT('settings.fileAssoc.statusAllDefault');
+    else if (defaultCount > 0) statusText = _faT('settings.fileAssoc.statusPartial', { count: defaultCount, total: total });
+    else if (registered) statusText = _faT('settings.fileAssoc.statusRegistered');
+    else statusText = _faT('settings.fileAssoc.statusNone');
+    statusEl.textContent = statusText;
+    statusEl.setAttribute('data-state', allDefault ? 'default' : (registered ? 'registered' : 'none'));
+
+    extsEl.innerHTML = '';
+    ((status && status.extensions) || []).forEach(function (item) {
+      var chip = document.createElement('span');
+      chip.className = 'settings-file-assoc-ext' +
+        (item.isDefault ? ' is-default' : (item.registered ? ' is-registered' : ''));
+      chip.textContent = item.label || String(item.ext || '').replace(/^\./, '').toUpperCase();
+      chip.title = item.isDefault
+        ? _faT('settings.fileAssoc.extDefault')
+        : (item.registered ? _faT('settings.fileAssoc.extRegistered') : _faT('settings.fileAssoc.extNone'));
+      extsEl.appendChild(chip);
+    });
+
+    var hint = _faT((status && status.hintKey) || 'settings.fileAssoc.hint.win');
+    if (status && (status.portable || status.dev) && status.exePath) {
+      hint += '\n' + _faT('settings.fileAssoc.pathHint', { path: status.exePath });
+    }
+    hintEl.textContent = hint;
+
+    if (!btn || !labelEl || !iconEl) return;
+    if (!supported) { btn.style.display = 'none'; return; }
+    if (platform === 'win32') {
+      if (!canRegister) { btn.style.display = 'none'; return; }
+      btn.style.display = '';
+      labelEl.textContent = registered
+        ? _faT('settings.fileAssoc.btnOpenSettings')
+        : _faT('settings.fileAssoc.btnSetDefault');
+      iconEl.textContent = registered ? 'open_in_new' : 'play_circle';
+      btn.dataset.mode = registered ? 'open' : 'register';
+    } else if (platform === 'linux') {
+      btn.style.display = '';
+      labelEl.textContent = _faT('settings.fileAssoc.btnSetDefault');
+      iconEl.textContent = 'check_circle';
+      btn.dataset.mode = 'register';
+    } else if (platform === 'darwin') {
+      btn.style.display = '';
+      labelEl.textContent = _faT('settings.fileAssoc.btnOpenSettings');
+      iconEl.textContent = 'open_in_new';
+      btn.dataset.mode = 'open';
+    } else {
+      btn.style.display = 'none';
+    }
+  }
+
+  function _parseFileAssocJson(res) {
+    if (!res) return null;
+    if (typeof res === 'object') return res;
+    try { return JSON.parse(res); } catch (e) { return null; }
+  }
+
+  function _bindFileAssocRow() {
+    var btn = document.getElementById('file-assoc-primary-btn');
+    var refresh = function () {
+      return App.utils.call('file_assoc_status').then(function (res) {
+        var data = _parseFileAssocJson(res);
+        if (data) _renderFileAssocStatus(data);
+        return data;
+      }).catch(function () {  });
+    };
+
+    if (btn) {
+      btn.removeEventListener('click', btn._faHandler);
+      btn._faHandler = function () {
+        if (_fileAssocBusy) return;
+        _fileAssocBusy = true;
+        btn.disabled = true;
+        var mode = btn.dataset.mode || 'register';
+        var finish = function () {
+          _fileAssocBusy = false;
+          btn.disabled = false;
+          refresh();
+        };
+        if (mode === 'open') {
+          App.utils.call('file_assoc_open_settings').then(function (res) {
+            var r = _parseFileAssocJson(res);
+            if (!r || !r.ok) App.utils.toast(_faT('settings.fileAssoc.openFailed'));
+          }).catch(function () {
+            App.utils.toast(_faT('settings.fileAssoc.openFailed'));
+          }).then(finish);
+          return;
+        }
+        App.utils.call('file_assoc_register').then(function (res) {
+          var data = _parseFileAssocJson(res);
+          if (!data || !data.ok) {
+            var detail = data && (data.error || (data.errors && data.errors[0])) || '';
+            App.utils.toast(_faT('settings.fileAssoc.registerFailed', { error: detail }));
+            if (data && data.status) _renderFileAssocStatus(data.status);
+            finish();
+            return;
+          }
+          if (data.status) _renderFileAssocStatus(data.status);
+          var platform = (data.status && data.status.platform) || '';
+          if (platform === 'win32') {
+            App.utils.toast(_faT('settings.fileAssoc.registeredOpening'));
+            return App.utils.call('file_assoc_open_settings').then(function (openRes) {
+              var r = _parseFileAssocJson(openRes);
+              if (!r || !r.ok) App.utils.toast(_faT('settings.fileAssoc.openFailed'));
+            }).catch(function () {
+              App.utils.toast(_faT('settings.fileAssoc.openFailed'));
+            }).then(finish);
+          }
+          App.utils.toast(_faT('settings.fileAssoc.registered'));
+          finish();
+        }).catch(function (err) {
+          App.utils.toast(_faT('settings.fileAssoc.registerFailed', { error: String(err || '') }));
+          finish();
+        });
+      };
+      btn.addEventListener('click', btn._faHandler);
+    }
+    refresh();
+
+    // 从系统「默认应用」设置回来时刷新状态（窗口重新获得焦点）。
+    if (!window._fileAssocFocusBound) {
+      window._fileAssocFocusBound = true;
+      window.addEventListener('focus', function () {
+        if (_activeSectionId !== 'system') return;
+        if (!page.container || !page.container.querySelector('.settings-file-assoc')) return;
+        App.utils.call('file_assoc_status').then(function (res) {
+          var data = _parseFileAssocJson(res);
+          if (data) _renderFileAssocStatus(data);
+        }).catch(function () {  });
+      });
     }
   }
 
@@ -2058,12 +2803,13 @@
   }
 
   var NP_SECONDARY_MAX = 5;
-  var NP_SECONDARY_DEFAULT = ['shuffle', 'repeat', 'like', 'audio_mode'];
+  var NP_SECONDARY_DEFAULT = ['shuffle', 'repeat', 'like', 'audio_mode', 'cast'];
   var NP_SECONDARY_CANDIDATES = [
     { id: 'shuffle', icon: 'shuffle', labelKey: 'settings.npSecondary.shuffle' },
     { id: 'repeat', icon: 'repeat', labelKey: 'settings.npSecondary.repeat' },
     { id: 'like', icon: 'favorite', labelKey: 'settings.npSecondary.like' },
     { id: 'audio_mode', icon: 'speaker', labelKey: 'settings.npSecondary.audioMode' },
+    { id: 'cast', icon: 'cast', labelKey: 'settings.npSecondary.cast' },
     { id: 'seek_back_5', icon: 'replay', labelKey: 'settings.npSecondary.seekBack5', rotate: true },
     { id: 'seek_fwd_5', icon: 'forward', labelKey: 'settings.npSecondary.seekFwd5' },
     { id: 'seek_back_30', icon: 'replay', labelKey: 'settings.npSecondary.seekBack30', rotate: true },
@@ -2249,6 +2995,12 @@
     }
   };
 
+  // 虚拟低音强度滑杆只在开关打开时展开
+  function _applyVbeDependents(on) {
+    var row = document.querySelector('.settings-row[data-bind="vbe_amount"]');
+    if (row) row.style.display = on ? '' : 'none';
+  }
+
   // 空间化滑杆只在开关打开时展开：普通用户看不到 6 个滑杆
   function _applySpatialDependents(on) {
     var rows = document.querySelectorAll('.settings-row[data-bind^="spatial_"]');
@@ -2394,90 +3146,312 @@
     });
   }
 
-  function _displayShortcut(keysSpan, combo) {
-    keysSpan.textContent = combo || keysSpan.parentElement.dataset.default || _t('shortcut.notSet');
-    keysSpan.parentElement.classList.toggle('settings-shortcut-empty', !combo);
-  }
+// ── 快捷键配置表（应用内 / 全局双列） ────────────────────────────────────
+    var _shortcutSubscribed = false;
+  var _shortcutRecorder = null;
 
-  function _bindShortcutRow(row, shortcuts) {
-    const btn = document.querySelector(`.settings-shortcut-value[data-action="${row.action}"]`);
-    if (!btn) return;
-    const keysSpan = btn.querySelector('.settings-shortcut-keys');
-    const currentCombo = shortcuts[row.action] || '';
-    _displayShortcut(keysSpan, currentCombo);
-
-    btn.removeEventListener('click', btn._shortcutClickHandler);
-    btn._shortcutClickHandler = function () {
-      if (btn.classList.contains('settings-shortcut-recording')) return;
-      _startRecordingShortcut(btn, keysSpan, row);
-    };
-    btn.addEventListener('click', btn._shortcutClickHandler);
-  }
-
-  function _startRecordingShortcut(btn, keysSpan, row) {
-    const originalText = keysSpan.textContent;
-    btn.classList.add('settings-shortcut-recording');
-    keysSpan.textContent = _t('shortcut.pressKeys');
-
-    function onKeyDown(e) {
-      e.preventDefault();
-      e.stopPropagation();
-
-      if (e.key === 'Escape') {
-        finishRecording();
-        _displayShortcut(keysSpan, originalText === _t('shortcut.notSet') ? '' : originalText);
-        return;
-      }
-      if (e.key === 'Backspace' || e.key === 'Delete') {
-        finishRecording();
-        _saveShortcut(row.action, '');
-        _displayShortcut(keysSpan, '');
-        return;
-      }
-
-      const MOD_KEY_NAMES = ['Control', 'Alt', 'Shift', 'Meta'];
-      if (MOD_KEY_NAMES.includes(e.key)) {
-        const preview = App.shortcuts.formatKeyCombo(e);
-        keysSpan.textContent = preview ? preview + '…' : _t('shortcut.pressKeys');
-        return;
-      }
-
-      const combo = App.shortcuts.formatKeyCombo(e);
-      if (!combo) return;
-
-      finishRecording();
-      _saveShortcut(row.action, combo);
-      _displayShortcut(keysSpan, combo);
-    }
-
-    function onBlur() {
-      finishRecording();
-      _displayShortcut(keysSpan, originalText === _t('shortcut.notSet') ? '' : originalText);
-    }
-
-    function finishRecording() {
-      document.removeEventListener('keydown', onKeyDown, true);
-      btn.removeEventListener('blur', onBlur);
-      btn.classList.remove('settings-shortcut-recording');
-    }
-
-    document.addEventListener('keydown', onKeyDown, true);
-    btn.addEventListener('blur', onBlur, { once: true });
-    setTimeout(() => btn.focus(), 0);
-  }
-
-  function _saveShortcut(action, combo) {
-    App.utils.call('get_settings').then(function (res) {
-      const settings = JSON.parse(res);
-      const shortcuts = Object.assign({}, settings.shortcuts || {});
-      if (combo) {
-        shortcuts[action] = combo;
-      } else {
-        delete shortcuts[action];
-      }
-      App.utils.call('save_settings', JSON.stringify({ shortcuts: shortcuts })).then(function () {
-        if (App.shortcuts && App.shortcuts.reload) App.shortcuts.reload();
+  function _renderShortcutTableHtml() {
+    if (!window.App || !App.shortcuts || !App.shortcuts.getState) return '';
+    var st = App.shortcuts.getState();
+    var html = '';
+    st.groups.forEach(function (group) {
+      html += '<div class="ssc-group" data-group="' + group.id + '">';
+      html += '<div class="ssc-head">' +
+        '<span class="ssc-head-title">' + App.utils.esc(_t(group.titleKey)) + '</span>' +
+        '<span class="ssc-head-col">' + App.utils.esc(_t('shortcut.col.inApp')) + '</span>' +
+        '<span class="ssc-head-col">' + App.utils.esc(_t('shortcut.col.global')) + '</span>' +
+        '<span class="ssc-head-reset"></span>' +
+      '</div>';
+      group.actions.forEach(function (aid) {
+        html += _renderShortcutActionRowHtml(st, aid);
       });
+      html += '</div>';
+    });
+    html += '<div class="ssc-footer">' +
+      '<span class="ssc-status" id="settings-shortcut-status" role="status" aria-live="polite"></span>' +
+      '<button class="ssc-reset-all" id="settings-shortcut-reset-all" type="button">' +
+        App.utils.esc(_t('shortcut.resetAll')) +
+      '</button>' +
+    '</div>';
+    return '<div class="settings-shortcut-card" id="settings-shortcut-card">' + html + '</div>';
+  }
+
+  function _renderShortcutActionRowHtml(st, aid) {
+    var label = st.actionLabel(aid);
+    var inApp = st.bindings.inApp[aid] || '';
+    var glob = st.bindings.global[aid] || '';
+    var inDefault = App.shortcuts.normalizeCombo(st.defaults.inApp[aid] || '');
+    var globDefault = App.shortcuts.normalizeCombo(st.defaults.global[aid] || '');
+    var isDefault = App.shortcuts.normalizeCombo(inApp) === inDefault &&
+      App.shortcuts.normalizeCombo(glob) === globDefault;
+
+    var regFailed = !!(glob && st.enabled && st.status[aid] && st.status[aid].ok === false);
+    var editTip = _t('shortcut.editTip');
+    var globalTip = regFailed ? _t('shortcut.global.failedTip')
+      : (!st.enabled ? _t('shortcut.global.disabledTip') : editTip);
+
+    var inAppClass = 'settings-shortcut-value ssc-bind' + (inApp ? '' : ' settings-shortcut-empty');
+    var globalClass = 'settings-shortcut-value ssc-bind' + (glob ? '' : ' settings-shortcut-empty') +
+      (regFailed ? ' is-error' : '') + (st.enabled ? '' : ' is-disabled');
+
+    return '<div class="ssc-row" data-action="' + aid + '" data-search-key="shortcuts:table:' + aid + '">' +
+      '<span class="ssc-label">' + App.utils.esc(label) + '</span>' +
+      '<button type="button" class="' + inAppClass + '" data-scope="inapp" data-action="' + aid + '" title="' + App.utils.esc(editTip) + '">' +
+        '<span class="settings-shortcut-keys">' +
+          App.utils.esc(inApp ? App.shortcuts.formatDisplay(inApp) : _t('shortcut.unbound')) +
+        '</span>' +
+      '</button>' +
+      '<button type="button" class="' + globalClass + '" data-scope="global" data-action="' + aid + '" title="' + App.utils.esc(globalTip) + '">' +
+        '<span class="settings-shortcut-keys">' +
+          App.utils.esc(glob ? App.shortcuts.formatDisplay(glob) : _t('shortcut.unbound')) +
+        '</span>' +
+        (regFailed ? '<span class="material-symbols-rounded ssc-warn">error</span>' : '') +
+      '</button>' +
+      '<button type="button" class="ssc-reset" data-action="' + aid + '"' + (isDefault ? ' disabled' : '') +
+        ' title="' + App.utils.esc(_t('shortcut.reset')) + '" aria-label="' + App.utils.esc(_t('shortcut.reset')) + '">' +
+        '<span class="material-symbols-rounded">replay</span>' +
+      '</button>' +
+    '</div>';
+  }
+
+  function _refreshShortcutTable() {
+    if (_shortcutRecorder) return;
+    if (!page.container) return;
+    var host = page.container.querySelector('#settings-shortcut-table-host');
+    if (!host) return;
+    host.innerHTML = _renderShortcutTableHtml();
+    _bindShortcutTable();
+  }
+
+  function _bindShortcutTable() {
+    var host = page.container && page.container.querySelector('#settings-shortcut-table-host');
+    if (!host) return;
+    if (host._shortcutClickHandler) return;
+    host._shortcutClickHandler = function (e) {
+      var t = e.target;
+      if (!t || !t.closest) return;
+      if (t.closest('#settings-shortcut-reset-all')) {
+        _resetAllShortcuts();
+        return;
+      }
+      var resetBtn = t.closest('.ssc-reset');
+      if (resetBtn) {
+        if (resetBtn.disabled) return;
+        _resetShortcutAction(resetBtn.dataset.action);
+        return;
+      }
+      var cell = t.closest('.ssc-bind');
+      if (!cell) return;
+      if (cell.classList.contains('settings-shortcut-recording')) return;
+      _startShortcutRecording(cell.dataset.scope, cell.dataset.action, cell);
+    };
+    host.addEventListener('click', host._shortcutClickHandler);
+  }
+
+  function _shortcutStatusText(msg, isError) {
+    if (!page.container) return;
+    var el = page.container.querySelector('#settings-shortcut-status');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.classList.toggle('is-error', !!isError);
+  }
+
+  function _stopShortcutRecording() {
+    var rec = _shortcutRecorder;
+    if (!rec) return null;
+    rec.active = false;
+    window.removeEventListener('keydown', rec.onKeyDown, true);
+    rec.cell.removeEventListener('blur', rec.onBlur);
+    rec.cell.classList.remove('settings-shortcut-recording', 'is-conflict');
+    rec.keysSpan.textContent = rec.prevLabel;
+    _shortcutRecorder = null;
+    if (window.App && App.shortcuts && App.shortcuts.setRecording) App.shortcuts.setRecording(false);
+    _shortcutStatusText('', false);
+    return rec;
+  }
+
+  function _startShortcutRecording(scope, actionId, cell) {
+    if (!window.App || !App.shortcuts || !App.shortcuts.getState) return;
+    var st = App.shortcuts.getState();
+    if (!st.actions[actionId]) return;
+    if (scope === 'global' && !st.enabled) {
+      _shortcutStatusText(_t('shortcut.global.disabledTip'), true);
+      return;
+    }
+    if (_shortcutRecorder) _stopShortcutRecording();
+
+    var keysSpan = cell.querySelector('.settings-shortcut-keys');
+    var prevCombo = (scope === 'global' ? st.bindings.global[actionId] : st.bindings.inApp[actionId]) || '';
+    var rec = {
+      scope: scope,
+      actionId: actionId,
+      cell: cell,
+      keysSpan: keysSpan,
+      prevCombo: prevCombo,
+      prevLabel: keysSpan.textContent,
+      active: true,
+      onKeyDown: null,
+      onBlur: null,
+    };
+    rec.onKeyDown = function (e) {
+      if (!rec.active) return;
+      _handleShortcutRecorderKey(rec, e);
+    };
+    rec.onBlur = function () {
+      if (!rec.active) return;
+      _stopShortcutRecording();
+    };
+
+    _shortcutRecorder = rec;
+    App.shortcuts.setRecording(true);
+    cell.classList.add('settings-shortcut-recording');
+    cell.classList.remove('is-conflict', 'is-error');
+    keysSpan.textContent = _t('shortcut.pressKeys');
+    _shortcutStatusText('', false);
+    window.addEventListener('keydown', rec.onKeyDown, true);
+    cell.addEventListener('blur', rec.onBlur, { once: true });
+    try { cell.focus({ preventScroll: true }); } catch (e) { try { cell.focus(); } catch (e2) {  } }
+  }
+
+  function _finishRecorderWithoutRestore(rec) {
+    rec.active = false;
+    window.removeEventListener('keydown', rec.onKeyDown, true);
+    rec.cell.removeEventListener('blur', rec.onBlur);
+    rec.cell.classList.remove('settings-shortcut-recording', 'is-conflict');
+    _shortcutRecorder = null;
+    if (window.App && App.shortcuts && App.shortcuts.setRecording) App.shortcuts.setRecording(false);
+  }
+
+  function _shortcutRecorderHint(rec, reason, check) {
+    rec.cell.classList.add('is-conflict');
+    if (reason === 'conflict') {
+      var otherLabel = check.action && App.shortcuts.getState().actionLabel(check.action);
+      _shortcutStatusText(_t('shortcut.conflict').split('{action}').join(otherLabel || check.action || ''), true);
+    } else if (reason === 'needsModifier') {
+      _shortcutStatusText(_t('shortcut.needsModifier'), true);
+    } else if (reason === 'unsupportedKey') {
+      _shortcutStatusText(_t('shortcut.global.unsupported'), true);
+    } else if (reason === 'reserved') {
+      _shortcutStatusText(_t('shortcut.reserved'), true);
+    } else {
+      _shortcutStatusText(_t('shortcut.invalid'), true);
+    }
+  }
+
+  function _handleShortcutRecorderKey(rec, e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    if (e.isComposing || e.keyCode === 229) return;
+
+    var key = e.key || '';
+    if (key === 'Escape') {
+      _stopShortcutRecording();
+      return;
+    }
+    if ((key === 'Backspace' || key === 'Delete') && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      _finishRecorderWithoutRestore(rec);
+      rec.keysSpan.textContent = _t('shortcut.unbound');
+      rec.cell.classList.add('settings-shortcut-empty');
+      _shortcutStatusText('', false);
+      _saveShortcutBinding(rec.scope, rec.actionId, '');
+      return;
+    }
+
+    var isModifier = key === 'Control' || key === 'Alt' || key === 'Shift' || key === 'Meta' || key === 'OS';
+    if (isModifier) {
+      var preview = App.shortcuts.formatKeyCombo(e);
+      rec.keysSpan.textContent = preview
+        ? App.shortcuts.formatDisplay(preview) + ' …'
+        : _t('shortcut.pressKeys');
+      return;
+    }
+
+    var combo = App.shortcuts.formatKeyCombo(e);
+    if (!combo) return;
+    var check = App.shortcuts.validateBinding(rec.scope, rec.actionId, combo);
+    if (!check.ok) {
+      rec.keysSpan.textContent = App.shortcuts.formatDisplay(combo) + ' …';
+      _shortcutRecorderHint(rec, check.reason, check);
+      return;
+    }
+
+    _finishRecorderWithoutRestore(rec);
+    rec.keysSpan.textContent = App.shortcuts.formatDisplay(check.combo);
+    rec.cell.classList.toggle('settings-shortcut-empty', !check.combo);
+    _shortcutStatusText('', false);
+    _saveShortcutBinding(rec.scope, rec.actionId, check.combo);
+  }
+
+  function _saveShortcutBinding(scope, actionId, combo) {
+    if (!window.App || !App.shortcuts) return Promise.resolve();
+    return App.utils.call('get_settings').then(function (res) {
+      var settings = {};
+      try { settings = JSON.parse(res) || {}; } catch (e) { settings = {}; }
+      var key = scope === 'global' ? 'shortcuts_global' : 'shortcuts';
+      var map = Object.assign({}, settings[key] || {});
+      var defaults = scope === 'global' ? App.shortcuts.defaults.global : App.shortcuts.defaults.inApp;
+      var norm = App.shortcuts.normalizeCombo(combo || '');
+      var def = App.shortcuts.normalizeCombo(defaults[actionId] || '');
+      if (norm === def) delete map[actionId];
+      else map[actionId] = norm;
+
+      var patch = {};
+      patch[key] = map;
+      if (_lastSettings) _lastSettings[key] = map;
+      return App.utils.call('save_settings', JSON.stringify(patch)).then(function () {
+        return App.shortcuts.reload();
+      });
+    }).then(function () {
+      _refreshShortcutTable();
+    }).catch(function (e) {
+      console.error('[shortcuts] save failed:', e);
+      _shortcutStatusText(_t('shortcut.saveFailed'), true);
+    });
+  }
+
+  function _resetShortcutAction(actionId) {
+    if (!actionId || !window.App || !App.shortcuts) return;
+    if (_shortcutRecorder) _stopShortcutRecording();
+    App.utils.call('get_settings').then(function (res) {
+      var settings = {};
+      try { settings = JSON.parse(res) || {}; } catch (e) { settings = {}; }
+      var shortcutMap = Object.assign({}, settings.shortcuts || {});
+      var globalMap = Object.assign({}, settings.shortcuts_global || {});
+      delete shortcutMap[actionId];
+      delete globalMap[actionId];
+      if (_lastSettings) {
+        _lastSettings.shortcuts = shortcutMap;
+        _lastSettings.shortcuts_global = globalMap;
+      }
+      return App.utils.call('save_settings', JSON.stringify({
+        shortcuts: shortcutMap,
+        shortcuts_global: globalMap,
+      })).then(function () {
+        return App.shortcuts.reload();
+      });
+    }).then(function () {
+      _refreshShortcutTable();
+      _shortcutStatusText('', false);
+    }).catch(function (e) {
+      console.error('[shortcuts] reset failed:', e);
+    });
+  }
+
+  function _resetAllShortcuts() {
+    if (!window.App || !App.shortcuts) return;
+    if (_shortcutRecorder) _stopShortcutRecording();
+    if (_lastSettings) {
+      _lastSettings.shortcuts = {};
+      _lastSettings.shortcuts_global = {};
+    }
+    App.utils.call('save_settings', JSON.stringify({ shortcuts: {}, shortcuts_global: {} })).then(function () {
+      return App.shortcuts.reload();
+    }).then(function () {
+      _refreshShortcutTable();
+      _shortcutStatusText('', false);
+    }).catch(function (e) {
+      console.error('[shortcuts] reset all failed:', e);
     });
   }
 
@@ -2909,6 +3883,12 @@
     }
   }
 
+  function _applyDynamicCover(enabled) {
+    if (window.App && App.nowPlaying && App.nowPlaying.refreshDynamicCover) {
+      App.nowPlaying.refreshDynamicCover(enabled);
+    }
+  }
+
   function _applyWaveProgress(enabled) {
     if (window.App && App.nowPlaying && App.nowPlaying.refreshWaveProgress) {
       App.nowPlaying.refreshWaveProgress(enabled);
@@ -2924,6 +3904,12 @@
   function _applyNpBackgroundMode(val) {
     if (window.App && App.nowPlaying && App.nowPlaying.refreshBackgroundMode) {
       App.nowPlaying.refreshBackgroundMode(val);
+    }
+  }
+
+  function _applyNomandBgEffect(val) {
+    if (window.App && App.nowPlaying && App.nowPlaying.refreshNomandBgEffect) {
+      App.nowPlaying.refreshNomandBgEffect(val);
     }
   }
 

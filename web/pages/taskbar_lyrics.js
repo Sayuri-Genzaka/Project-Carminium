@@ -71,6 +71,10 @@
     return clock.position + (clock.playing ? performance.now() - clock.at : 0);
   }
 
+  function motionReduced() {
+    return !!(window.Motion && window.Motion.isReduced && window.Motion.isReduced());
+  }
+
   function effectiveTheme() {
     var mode = config.colorMode;
     if (mode === 'light') return 'light';
@@ -304,7 +308,7 @@
   // 每个词的长度不同，线性滚动会和实际唱到的位置脱节。
   function lineScrollOffset(line, item, ms, scroll, content) {
     var overflow = scroll.__overflow || 0;
-    if (overflow <= 1) return 0;
+    if (overflow <= 1 || motionReduced()) return 0;
 
     var words = line.__words && line.__words.words;
     if (words && words.length) {
@@ -334,8 +338,10 @@
     var lines = lyricColumn.children;
     for (var i = 0; i < lines.length; i++) {
       if (lines[i].__words) return true;
-      var scroll = lines[i].firstChild;
-      if (scroll && (scroll.__overflow || 0) > 1) return true;
+      if (!motionReduced()) {
+        var scroll = lines[i].firstChild;
+        if (scroll && (scroll.__overflow || 0) > 1) return true;
+      }
     }
     return false;
   }
@@ -485,6 +491,9 @@
       layout.isLight = !!msg.layout.isLight;
     }
     if (msg.config) {
+      if (msg.config.reduceMotion !== undefined && window.Motion) {
+        window.Motion.setSetting(!!msg.config.reduceMotion);
+      }
       if (msg.config.colorMode) config.colorMode = msg.config.colorMode;
       if (msg.config.showBackground !== undefined) config.showBackground = !!msg.config.showBackground;
       if (msg.config.doubleLine !== undefined) config.doubleLine = !!msg.config.doubleLine;
@@ -578,6 +587,22 @@
     document.fonts.ready.then(function () {
       updateOverflow();
       scheduleContentWidthReport();
+    });
+  }
+
+  if (window.Motion && typeof window.Motion.onChange === 'function') {
+    window.Motion.onChange(function () {
+      if (motionReduced()) {
+        var lines = lyricColumn.children;
+        for (var n = 0; n < lines.length; n++) {
+          var scroll = lines[n].firstChild;
+          var content = scroll && scroll.firstChild;
+          if (!content) continue;
+          content.__offset = 0;
+          content.style.transform = '';
+        }
+      }
+      scheduleTick();
     });
   }
 

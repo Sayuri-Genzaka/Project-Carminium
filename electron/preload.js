@@ -22,8 +22,20 @@ const BUSY_IPC_MS = 400;
 const BUSY_IPC_IGNORE = new Set([
   'open_folder_dialog', 'pick_cache_folder', 'pick_artist_image', 'pick_tag_editor_path',
   'renderer_ready',
+  'get_dynamic_cover',
   // 后台过渡预渲染（worker_thread 约 0.3–6s）：纯预热，不能弹全局忙态遮罩
   'render_automix_transition',
+  'cancel_automix_transition',
+  // 后台 AutoMix 规划（worker_thread）：纯预热，不打扰界面
+  'plan_automix_transition',
+  'plan_automix_transitions',
+  'cancel_automix_plan',
+  'compute_color_theme',
+  'cancel_color_theme',
+  // 投屏：设备搜索要等 SSDP 响应窗口，连接要等远端 SOAP，均由对话框内部显示进度
+  'cast_discover',
+  'cast_connect',
+  'cast_disconnect',
 ]);
 
 function _busyIpc(method, on, pending) {

@@ -22,6 +22,7 @@
     btnMoreDropdown: document.getElementById('btn-more-dropdown'),
     dropdownMenu: document.getElementById('split-dropdown-menu'),
     btnTheater: document.getElementById('btn-theater'),
+    btnCast: document.getElementById('btn-cast'),
     btnCollapse: document.getElementById('btn-collapse'),
     btnMute: document.getElementById('btn-mute'),
     iconVol: document.getElementById('vol-icon'),
@@ -80,11 +81,15 @@
     lyricsSearchBtn: document.getElementById('np-lyrics-search-btn'),
     lyricsTransBtn: document.getElementById('np-lyrics-trans-btn'),
     lyricsRomajiBtn: document.getElementById('np-lyrics-romaji-btn'),
+    lyricsFuriganaBtn: document.getElementById('np-lyrics-furigana-btn'),
     lyricsSettingsBtn: document.getElementById('np-lyrics-settings-btn'),
     lyricsSettingsPopup: document.getElementById('np-lyrics-settings-popup'),
     bgModeBtn: document.getElementById('np-bg-mode-btn'),
     bgModeMenu: document.getElementById('np-bg-mode-menu'),
     bgModeOptions: document.querySelectorAll('.np-bg-mode-option'),
+    bgModeSubmenu: document.getElementById('np-bg-mode-submenu'),
+    bgModeSubmenuClose: document.getElementById('np-bg-mode-submenu-close'),
+    bgModeEffectOptions: document.querySelectorAll('.np-bg-mode-sub-option'),
     lyricsOffsetDec: document.getElementById('np-lyrics-offset-dec'),
     lyricsOffsetInc: document.getElementById('np-lyrics-offset-inc'),
     lyricsOffsetValue: document.getElementById('np-lyrics-offset-value'),
@@ -138,7 +143,7 @@
   };
 
   const NP_SECONDARY_MAX = 5;
-  const NP_SECONDARY_DEFAULT = ['shuffle', 'repeat', 'like', 'audio_mode'];
+  const NP_SECONDARY_DEFAULT = ['shuffle', 'repeat', 'like', 'audio_mode', 'cast'];
 
   const NP_SECONDARY_ACTIONS = {
     shuffle: {
@@ -209,16 +214,22 @@
       id: 'fullscreen', icon: 'fullscreen', titleKey: 'np.fullView', ariaKey: 'np.fullView',
       onClick: function () { _toggleFullscreen(); },
     },
+    cast: {
+      id: 'cast', icon: 'cast', titleKey: 'np.cast', ariaKey: 'np.cast',
+      onClick: function () {
+        if (App.cast && App.cast.openDialog) App.cast.openDialog();
+      },
+      isActive: function () { return !!(App.cast && App.cast.isConnected && App.cast.isConnected()); },
+    },
   };
 
 let duration = 0;
 let isSeeking = false;
 let lyricsData = [];
 let lastLyricsIdx = -1;
-// 同唱分组：时间区间重叠的行（主唱+和声/对唱叠唱）归入同组，同时点亮
-let lineGroups = [];
-let groupOfLine = [];
-// 滚动以组为单位：组内行推进不滚动，整组亮完滚到下一组锚点
+// 是否逐词歌词：按 AMLL 判定，任何一行多于一个词才算动态歌词（整首都是单词行时走整行高亮）
+let _lyricsHasWordSync = false;
+// 滚动锚点：当前高亮行集合里最早的那一行（对齐 AMLL 的 scrollToIndex）
 let lastGroupIdx = -1;
 let _lyricsTrackId = null;
 let _lastKnownPositionMs = 0;
@@ -264,8 +275,10 @@ let _lyricsCascadePlaying = false;
   let waveProgress = true;
   let lyricsCreditFilters = '';
   // 正在播放页背景模式：'cover' = 专辑图混色模糊，'material' = 「材料美学」，
-  // 'solid' = 纯色（与其他页面一致）
+  // 'nomand' = 「漫游」（封面图像效果），'solid' = 纯色（与其他页面一致）
   let npBackgroundMode = 'cover';
+  // 「漫游」背景效果：'dithering' | 'halftone-dots' | 'fluted-glass' | 'lens-distortion' | 'paper-texture'
+  let _nomandBgEffect = 'dithering';
   // 亚克力窗口背景：开启时正在播放面板无论如何都不显示流体/封面背景组，
   // 背景交给「桌面模糊 + 取色 Tinted」（html.acrylic-window）
   let acrylicBackground = false;
@@ -285,6 +298,15 @@ let _lyricsCascadePlaying = false;
 
   let lyricsShowTranslation = true;
   let lyricsShowRomaji = true;
+  let lyricsShowFurigana = true;
+  let _pitchFollowSpeed = false;
+  let _dynamicCoverEnabled = true;
+  let _dynamicCoverToken = 0;
+  let _dynamicCoverActive = false;
+  let _dynamicCoverTrackId = '';
+  let _dynamicCoverVideo = null;
+  let _dynamicCoverSource = '';
+  let _dynamicCoverOnReady = null;
   let lyricsSearchGen = 0;
   let lyricsSearchDebounce = null;
   let _autoSearchGen = 0;
@@ -300,7 +322,7 @@ let _lyricsCascadePlaying = false;
   let _bgGen = 0;
 
   let _trackInfoHidden = false;
-  let _glitchDuration = 700;
+  let _glitchDuration = 450; // 淡入淡出也收紧：700 → 450ms
   let _glitchCleanupTimer = null;
   let _needsGlitchRestore = false;
   let _preserveHiddenState = false;
@@ -311,6 +333,7 @@ let _lyricsCascadePlaying = false;
 
   var _beatRafId = 0;
   var _beatPulse = 0;
+  var _beatLevel = 0;        // 当前帧混合能量（0..1），Logo 彩蛋的 amplitude container 用
   var _beatSpecBass = 0;
   var _beatLocalBaseTime = 0;
   var _beatLocalBasePos = 0;
@@ -436,6 +459,7 @@ let _lyricsCascadePlaying = false;
   function _startBeatLoop() {
     if (_beatRafId) return;
     _beatPulse = 0;
+    _beatLevel = 0;
     _beatPulseRaw = 0;
     _beatPulseHist = [];
     _beatSpecBass = 0;
@@ -461,6 +485,7 @@ let _lyricsCascadePlaying = false;
     _beatCompMs = 0;
     _beatCompReq = -1;
     _beatPulse = 0;
+    _beatLevel = 0;
     _beatPulseRaw = 0;
     _beatPulseHist = [];
     _beatSpecBass = 0;
@@ -470,7 +495,8 @@ let _lyricsCascadePlaying = false;
     _beatRafId = 0;
 
     var pane = document.getElementById('now-playing-pane');
-    if (!pane || (!pane.classList.contains('fullscreen') && !_meshBgShouldRun())) {
+    var nomandStatic = pane && pane.classList.contains('np-bg-nomand') && !_eggActive;
+    if (!pane || (!pane.classList.contains('fullscreen') && !_meshBgShouldRun()) || nomandStatic) {
       _stopBeatLoop();
       return;
     }
@@ -479,11 +505,8 @@ let _lyricsCascadePlaying = false;
     _syncMeshBg();
     _syncMaterialBg();
 
-    // 窗口被隐藏时不做包络与频谱计算，回到前台再继续
-    if (document.hidden) {
-      _beatRafId = requestAnimationFrame(_beatLoopTick);
-      return;
-    }
+    // 窗口在后台时不做包络与频谱计算，回到前台再继续
+    if (_isBackground()) _stopBeatLoop();
 
     if (pane.classList.contains('video-active') && !_eggActive) {
       _beatRafId = requestAnimationFrame(_beatLoopTick);
@@ -509,6 +532,7 @@ let _lyricsCascadePlaying = false;
     var playing = (st === 'playing' || st === 'loading');
     var beat = (engine && playing) ? engine.getBeatData() : null;
     var hasData = !!(beat && beat.level > 0.004);
+    _beatLevel = (playing && beat) ? (beat.level || 0) : 0;
     _beatIdleMs = hasData ? 0 : (_beatIdleMs + dt);
 
     var tBass;
@@ -610,6 +634,9 @@ let _lyricsCascadePlaying = false;
         waveProgress = s.wave_progress !== false;
         lyricsCreditFilters = s.lyrics_credit_filters || '';
         _npDefaultView = s.np_default_view || 'side';
+        _pitchFollowSpeed = !!s.pitch_follow_speed;
+        _dynamicCoverEnabled = s.dynamic_cover !== false;
+        if (!_dynamicCoverEnabled) _clearDynamicCover();
         if (s.np_content_mode) setContentMode(s.np_content_mode, false);
         _npFullscreenLayout = s.np_fullscreen_layout === 'fill' ? 'fill' : 'compact';
         _applyFullscreenLayoutClass();
@@ -617,6 +644,7 @@ let _lyricsCascadePlaying = false;
         if (_videoBg) _videoBg.setEnabled(_videoBgEnabled);
         _miniLyricsEnabled = s.mini_player_lyrics !== false;
         npBackgroundMode = _normalizeBackgroundMode(s.np_background_mode);
+        _nomandBgEffect = _normalizeNomandEffect(s.nomand_bg_effect);
         _applyBackgroundModeClass();
         acrylicBackground = !!s.acrylic_background;
         _applyAcrylicBackgroundClass();
@@ -644,8 +672,24 @@ let _lyricsCascadePlaying = false;
   var _meshBg = null;
   var _meshBgFailed = false;
   var _meshBgRunning = false;
+  var _meshBgScale = 0;
   var _meshBgAlbumUrl = null;
   var _meshBgAppliedUrl = undefined;   // undefined = 还没交给渲染器
+
+  // 应用级前后台状态（主进程在 blur/focus/minimize/restore/hide/show 时通过
+  // app:visibility 下发）。Electron 下 document.hidden 不一定随窗口隐藏变化，
+  // 只靠 visibilitychange 会让流体背景错过「回前台」的恢复时机。
+  var _appInBackground = false;
+
+  function _isBackground() {
+    return _appInBackground || document.hidden;
+  }
+
+  function _motionReduced() {
+    return !!(window.Motion && typeof window.Motion.isReduced === 'function' && window.Motion.isReduced());
+  }
+
+  var _motionReducedBound = false;
 
   function _ensureMeshBg() {
     if (_meshBg || _meshBgFailed) return _meshBg;
@@ -653,7 +697,8 @@ let _lyricsCascadePlaying = false;
     if (!canvas || !window.MeshBackground) { _meshBgFailed = true; return null; }
     try {
       _meshBg = new window.MeshBackground(canvas);
-      _meshBgRunning = true;   // 构造函数里已经排了第一帧
+      _meshBgRunning = false;
+      _meshBgScale = 0;
     } catch (e) {
       // 拿不到 WebGL 上下文（驱动被禁用等）：背景退回纯色底
       _meshBgFailed = true;
@@ -663,10 +708,14 @@ let _lyricsCascadePlaying = false;
   }
 
   function _meshBgShouldRun() {
+    if (_isBackground()) return false;
     var pane = document.getElementById('now-playing-pane');
     if (!pane || pane.classList.contains('collapsed')) return false;
     if (pane.classList.contains('np-acrylic') || pane.classList.contains('np-osu') ||
-        pane.classList.contains('np-bg-solid')) return false;
+        pane.classList.contains('np-bg-solid') || pane.classList.contains('np-bg-nomand')) return false;
+    // 没有封面时网格本身透明，不创建 WebGL 现场；
+    // 只保留 CSS 纯色背景，等第一张封面到达再启动渲染器。
+    if (!_meshBgAlbumUrl) return false;
     var host = pane.querySelector('.np-bg');
     // 视频背景只跟全窗口视图走；侧边视图里即使视频已加载也继续显示流体背景
     if (pane.classList.contains('fullscreen') && host && host.classList.contains('video-active')) return false;
@@ -683,21 +732,55 @@ let _lyricsCascadePlaying = false;
     } catch (e) { }
   }
 
-  // 按当前可见性启停渲染循环；不可见时暂停，省下 WebGL 重绘。
-  // 视频背景 / 亚克力 / 纯色 / Logo 彩蛋都是随时可能切换的，所以每帧也来对一次。
+  // 按当前可见性启停并实际释放/重建 WebGL 资源：
+  // 视频、亚克力、纯色、折叠、后台隐藏时不只是停 RAF，还要放掉 FBO、网格与纹理。
   function _syncMeshBg() {
+    var want = _meshBgShouldRun();
+    if (want && !_meshBg && _ensureMeshBg()) want = _meshBgShouldRun();
     var bg = _meshBg;
-    if (!bg) return;
-    var run = _meshBgShouldRun();
-    if (run !== _meshBgRunning) {
-      _meshBgRunning = run;
-      if (run) bg.resume(); else bg.pause();
+    if (!bg) {
+      _meshBgRunning = false;
+      return;
     }
-    if (run) _applyMeshBgAlbum();
+    if (!want) {
+      if (bg._released !== true && typeof bg.releaseResources === 'function') {
+        try { bg.releaseResources(); } catch (e) {  }
+      } else if (bg._released !== true) {
+        bg.pause();
+      }
+      if (_meshBgRunning || _meshBgAppliedUrl !== undefined) {
+        _meshBgAppliedUrl = undefined;
+        _meshBgRunning = false;
+      }
+      return;
+    }
+    var pane = document.getElementById('now-playing-pane');
+    var full = !!(pane && pane.classList.contains('fullscreen'));
+    // 减弱动画：流体背景只保留一张静止帧（换封面时仍会重绘一次），不再持续流动。
+    if (typeof bg.setStaticMode === 'function') bg.setStaticMode(_motionReduced());
+    // 侧边视图只是 15% 透明度的氛围层，用半分辨率和 24fps 足够；
+    // 全窗口才用原始 0.75 缩放与 60fps。
+    var scale = full ? 0.75 : 0.36;
+    if (_meshBgScale !== scale) {
+      _meshBgScale = scale;
+      bg.setRenderScale(scale);
+      bg.setFPS(full ? 60 : 24);
+    }
+    if (bg._released === true && typeof bg.resume === 'function') {
+      _meshBgAppliedUrl = undefined;
+      bg.resume();
+    }
+    if (!_meshBgRunning) {
+      _meshBgRunning = true;
+      if (typeof bg.resume === 'function') bg.resume();
+      else bg.requestTick();
+    }
+    _applyMeshBgAlbum();
   }
 
   function _startMeshBg() {
-    if (_ensureMeshBg()) _syncMeshBg();
+    if (_meshBgShouldRun()) _ensureMeshBg();
+    _syncMeshBg();
     _syncMaterialBg();
   }
 
@@ -724,6 +807,7 @@ let _lyricsCascadePlaying = false;
   function _materialBgShouldRun() {
     var pane = document.getElementById('now-playing-pane');
     if (!pane) return false;
+    if (_isBackground()) return false;
     if (npBackgroundMode !== 'material') return false;
     if (!pane.classList.contains('fullscreen')) return false;
     if (pane.classList.contains('collapsed') || pane.classList.contains('np-acrylic') ||
@@ -738,6 +822,7 @@ let _lyricsCascadePlaying = false;
     if (run && !_materialBg) _ensureMaterialBg();
     var bg = _materialBg;
     if (!bg) return;
+    if (typeof bg.setReduced === 'function') bg.setReduced(_motionReduced());
     if (run !== _materialBgRunning) {
       _materialBgRunning = run;
       if (run) {
@@ -753,23 +838,85 @@ let _lyricsCascadePlaying = false;
     }
   }
 
+  // ── 「漫游」背景：以专辑封面为输入的图像效果（像素抖动 / 半调网点 / 纹理玻璃 / 镜头畸变 / 纸张纹理）
+  // 渲染器在 nomand_background.js（Paper Shaders），效果与参数参考 Folia 的 Nomand 背景。
+  // 静态着色器，不跑动画循环；不可见或没选它时停掉并释放 WebGL 现场。
+  var _nomandBg = null;
+  var _nomandBgFailed = false;
+  var _nomandBgRunning = false;
+
+  function _ensureNomandBg() {
+    if (_nomandBg || _nomandBgFailed) return _nomandBg;
+    var host = document.getElementById('np-bg-nomand');
+    if (!host || !window.NomandBackground) { _nomandBgFailed = true; return null; }
+    try {
+      _nomandBg = new window.NomandBackground(host);
+    } catch (e) {
+      _nomandBgFailed = true;
+      _nomandBg = null;
+    }
+    return _nomandBg;
+  }
+
+  function _nomandBgShouldRun() {
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return false;
+    if (npBackgroundMode !== 'nomand') return false;
+    if (_isBackground()) return false;
+    if (pane.classList.contains('collapsed') || pane.classList.contains('np-acrylic') ||
+        pane.classList.contains('np-bg-solid') || pane.classList.contains('np-osu')) return false;
+    var host = pane.querySelector('.np-bg');
+    if (pane.classList.contains('fullscreen') && host && host.classList.contains('video-active')) return false;
+    return true;
+  }
+
+  function _syncNomandBg() {
+    var run = _nomandBgShouldRun();
+    if (run && !_nomandBg) _ensureNomandBg();
+    var bg = _nomandBg;
+    if (!bg) { _nomandBgRunning = false; return; }
+    if (run !== _nomandBgRunning) {
+      _nomandBgRunning = run;
+      if (run) {
+        bg.setEffect(_nomandBgEffect);
+        bg.setAlbum(_meshBgAlbumUrl);
+        bg.start();
+      } else {
+        bg.stop();
+      }
+    } else if (run) {
+      bg.setEffect(_nomandBgEffect);
+      bg.setAlbum(_meshBgAlbumUrl);
+    }
+  }
+
   // 按当前形态（全窗口 / 侧边视图 / 收起 / 背景模式 / 亚克力）统一启停流体背景与律动循环
   function _syncBgActivity() {
     var pane = document.getElementById('now-playing-pane');
     if (!pane) return;
     _startMeshBg();
-    var wantsLoop = pane.classList.contains('fullscreen')
-      ? !pane.classList.contains('np-acrylic')
-      : _meshBgShouldRun();
-    if (wantsLoop) _startBeatLoop();
+    _syncNomandBg();
+    var nomandStatic = pane.classList.contains('np-bg-nomand') && !pane.classList.contains('np-osu');
+    var wantsLoop = !_isBackground() && (pane.classList.contains('fullscreen')
+      ? (!pane.classList.contains('np-acrylic') && !nomandStatic)
+      : _meshBgShouldRun());
+    if (wantsLoop && !_motionReduced()) _startBeatLoop();
     else _stopBeatLoop();
   }
 
   // 换曲 / 清空背景：只记下想要的封面，渲染器在跑才立刻换；不可见时等面板重新显示再补
   function _setBgCover(url) {
     _meshBgAlbumUrl = url || null;
-    if (_meshBgRunning) _applyMeshBgAlbum();
+    if (!_meshBgAlbumUrl) {
+      _syncBgActivity();
+    } else if (_meshBgRunning) {
+      _applyMeshBgAlbum();
+    } else {
+      // 第一张封面到达时才开始 WebGL，并同时拉起律动循环。
+      _syncBgActivity();
+    }
     if (_materialBg) _materialBg.setAlbum(_meshBgAlbumUrl);
+    if (_nomandBg) _nomandBg.setAlbum(_meshBgAlbumUrl);
   }
 
   var _coverRate = 1.0;
@@ -816,6 +963,10 @@ let _lyricsCascadePlaying = false;
       else engine.setUserRate(next);
     }
     App.backend.set_tempo(next);
+    if (_pitchFollowSpeed) {
+      var followSt = Math.max(-12, Math.min(12, Math.round(12 * Math.log2(next))));
+      _applyPitchSemitones(followSt, { ratio: next, follow: true });
+    }
     if (changed) _showRateBadge(next);
     return next;
   }
@@ -826,12 +977,26 @@ let _lyricsCascadePlaying = false;
     st = Math.max(-12, Math.min(12, st));
     var changed = st !== _pitchSemitones;
     _pitchSemitones = st;
-    var ratio = Math.pow(2, st / 12);
+    var ratio = (opts && typeof opts.ratio === 'number')
+      ? opts.ratio
+      : Math.pow(2, st / 12);
     var engine = App.audioEngine;
     if (engine && engine.setPitch) engine.setPitch(ratio);
     App.backend.set_pitch(ratio);
-    if (changed || (opts && opts.show)) _showRateBadge(_coverRate);
+    if (changed || (opts && opts.show) || (opts && opts.follow)) _showRateBadge(_coverRate);
     return st;
+  }
+
+  function _setPitchFollowSpeed(enabled, persist) {
+    _pitchFollowSpeed = !!enabled;
+    if (persist && App.utils && App.utils.call) {
+      App.utils.call('save_settings', JSON.stringify({ pitch_follow_speed: _pitchFollowSpeed }));
+    }
+    if (_pitchFollowSpeed) {
+      var next = _coverRate;
+      var st = Math.max(-12, Math.min(12, Math.round(12 * Math.log2(next))));
+      _applyPitchSemitones(st, { ratio: next, follow: true });
+    }
   }
 
   function _adjustPitch(delta) {
@@ -847,11 +1012,16 @@ let _lyricsCascadePlaying = false;
   np.setPlaybackRate = function (rate) { return _applyPlaybackRate(rate); };
   np.getPitchSemitones = function () { return _pitchSemitones; };
   np.setPitchSemitones = function (st) { return _applyPitchSemitones(st, { show: true }); };
+  np.getPitchFollowSpeed = function () { return _pitchFollowSpeed; };
+  np.setPitchFollowSpeed = function (enabled) { _setPitchFollowSpeed(enabled, true); };
+  np.refreshPitchFollowSpeed = function (enabled) { _setPitchFollowSpeed(enabled, false); };
   // 全窗口律动循环算出的鼓点包络（0..1，已按输出延迟对齐），Logo 彩蛋直接消费
   np.getBeatPulse = function () { return _beatPulse; };
   // 鼓点检测包络（0..1，鼓点在渲染时刻的读数，未按输出延迟推迟）：
   // 排声音要用它——现在排的音会和鼓点走同一段输出延迟
   np.getBeatPulseRaw = function () { return _beatPulseRaw; };
+  // 当前帧混合能量（0..1）：Logo 彩蛋的 amplitude container 缩放用
+  np.getBeatLevel = function () { return _beatLevel; };
   np.isLiked = function () { return !!_isLiked; };
 
   function _initCoverRateControl() {
@@ -906,6 +1076,7 @@ let _lyricsCascadePlaying = false;
   function _openLyricsSettings() {
     if (!els.lyricsSettingsPopup) return;
     if (els.bgModeMenu && els.bgModeMenu.style.display !== 'none') _closeBgModeMenu();
+    _closeSourceDropdown();
     els.lyricsSettingsPopup.classList.remove('closing');
     els.lyricsSettingsPopup.style.display = '';
     if (els.lyricsFontSizeSlider) els.lyricsFontSizeSlider.value = lyricsFontSize;
@@ -931,14 +1102,64 @@ let _lyricsCascadePlaying = false;
     if (els.lyricsToolbar) els.lyricsToolbar.classList.remove('always-visible');
   }
 
+  var _bgModeNomandExpanded = false;
+
+  function _positionBgModeSubmenu() {
+    var menu = els.bgModeMenu;
+    var sub = els.bgModeSubmenu;
+    if (!menu || !sub) return;
+    var r = menu.getBoundingClientRect();
+    var w = sub.offsetWidth || 240;
+    var h = sub.offsetHeight || 300;
+    var gap = 8;
+    var sideRight = false;
+    var x = r.left - w - gap;
+    if (x < 8) {
+      x = r.right + gap;
+      sideRight = true;
+    }
+    if (x + w > window.innerWidth - 8) x = Math.max(8, window.innerWidth - w - 8);
+    var y = r.bottom - h;
+    if (y < 8) y = 8;
+    if (y + h > window.innerHeight - 8) y = window.innerHeight - h - 8;
+    sub.style.left = Math.round(x) + 'px';
+    sub.style.top = Math.round(y) + 'px';
+    sub.style.transformOrigin = sideRight ? '0 100%' : '100% 100%';
+  }
+
   function _syncBgModeMenu() {
     if (!els.bgModeOptions) return;
+    var expanded = !!(_bgModeNomandExpanded && npBackgroundMode === 'nomand');
     for (var i = 0; i < els.bgModeOptions.length; i++) {
       var opt = els.bgModeOptions[i];
       var active = opt.getAttribute('data-mode') === npBackgroundMode;
       opt.classList.toggle('active', active);
       opt.setAttribute('aria-checked', active ? 'true' : 'false');
+      if (opt.getAttribute('data-mode') === 'nomand') {
+        opt.classList.toggle('expanded', expanded);
+        opt.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      }
     }
+    if (els.bgModeEffectOptions) {
+      for (var j = 0; j < els.bgModeEffectOptions.length; j++) {
+        var eff = els.bgModeEffectOptions[j];
+        var activeEff = eff.getAttribute('data-effect') === _nomandBgEffect;
+        eff.classList.toggle('active', activeEff);
+        eff.setAttribute('aria-checked', activeEff ? 'true' : 'false');
+      }
+    }
+    if (els.bgModeSubmenu) {
+      var canShow = !!(expanded && els.bgModeMenu && els.bgModeMenu.style.display !== 'none');
+      els.bgModeSubmenu.classList.toggle('open', canShow);
+      els.bgModeSubmenu.setAttribute('aria-hidden', canShow ? 'false' : 'true');
+      if (canShow) _positionBgModeSubmenu();
+    }
+  }
+
+  function _closeBgModeSubmenu() {
+    if (!_bgModeNomandExpanded) return;
+    _bgModeNomandExpanded = false;
+    _syncBgModeMenu();
   }
 
   function _openBgModeMenu() {
@@ -947,6 +1168,8 @@ let _lyricsCascadePlaying = false;
     if (els.lyricsSettingsPopup && els.lyricsSettingsPopup.style.display !== 'none') {
       _closeLyricsSettings();
     }
+    _closeSourceDropdown();
+    _bgModeNomandExpanded = false;
     _syncBgModeMenu();
     menu.classList.remove('closing');
     menu.style.display = '';
@@ -957,6 +1180,8 @@ let _lyricsCascadePlaying = false;
   function _closeBgModeMenu() {
     var menu = els.bgModeMenu;
     if (!menu || menu.style.display === 'none') return;
+    _bgModeNomandExpanded = false;
+    _syncBgModeMenu();
     if (els.bgModeBtn) els.bgModeBtn.setAttribute('aria-expanded', 'false');
     if (els.lyricsToolbar) els.lyricsToolbar.classList.remove('always-visible');
     menu.classList.add('closing');
@@ -970,12 +1195,58 @@ let _lyricsCascadePlaying = false;
 
   function _selectBgMode(mode) {
     var next = _normalizeBackgroundMode(mode);
+    if (next === 'nomand') {
+      if (next !== npBackgroundMode) {
+        npBackgroundMode = next;
+        _applyBackgroundModeClass();
+        App.utils.call('save_settings', JSON.stringify({ np_background_mode: next }));
+      }
+      _bgModeNomandExpanded = true;
+      _syncBgModeMenu();
+      return;
+    }
+    _bgModeNomandExpanded = false;
     _closeBgModeMenu();
     if (next === npBackgroundMode) return;
     npBackgroundMode = next;
     _applyBackgroundModeClass();
     App.utils.call('save_settings', JSON.stringify({ np_background_mode: next }));
   }
+
+  function _selectNomandEffect(effect) {
+    var next = _normalizeNomandEffect(effect);
+    if (next === _nomandBgEffect) {
+      _syncBgModeMenu();
+      return;
+    }
+    _nomandBgEffect = next;
+    if (_nomandBg) _nomandBg.setEffect(next);
+    App.utils.call('save_settings', JSON.stringify({ nomand_bg_effect: next }));
+    _syncBgModeMenu();
+  }
+
+  // 进入/退出后台时统一同步流体背景、律动循环与动态封面。
+  // 既能由主进程的 app:visibility 驱动，也兼容页面 visibilitychange。
+  function _onBackgroundTransition(hidden) {
+    if (hidden) {
+      _clearDynamicCover();
+      _syncBgActivity();
+      _stopBeatLoop();
+    } else {
+      _syncBgActivity();
+      if (_videoBg) _videoBg.onFullscreenChange();
+      _loadDynamicCover(App.state && App.state.currentTrack);
+    }
+    _syncDynamicCoverPlayback(App.state && App.state.playbackState === 'playing');
+  }
+
+  // 主进程 app:visibility 事件入口：后台释放 WebGL / 律动，回前台重建并重载封面。
+  np.setAppBackground = function (background) {
+    var next = !!background;
+    if (next === _appInBackground) return;
+    _appInBackground = next;
+    _onBackgroundTransition(next);
+  };
 
   np.init = function () {
     _loadLyricFontSettings();
@@ -994,10 +1265,28 @@ let _lyricsCascadePlaying = false;
 
     var bgEl = document.querySelector('.np-bg');
     if (bgEl && window.VideoBackground) {
-      _videoBg = new window.VideoBackground(bgEl);
+      _videoBg = new window.VideoBackground(bgEl, {
+        onActiveChange: function (active) {
+          if (active) {
+            // 全窗口 MV 背景已经接管画面，动态封面解码器立即卸载。
+            _clearDynamicCover();
+          } else if (!_isBackground()) {
+            var cur = App.state && App.state.currentTrack;
+            if (cur && cur.id) _loadDynamicCover(cur);
+          }
+        },
+      });
       _videoBg.setEnabled(_videoBgEnabled);
     }
+    _ensureDynamicVideo();
     _syncBgActivity();
+    if (window.Motion && !_motionReducedBound) {
+      _motionReducedBound = true;
+      window.Motion.onChange(function () { _syncBgActivity(); });
+    }
+    document.addEventListener('visibilitychange', function () {
+      _onBackgroundTransition(document.hidden);
+    });
     _initCoverRateControl();
     els.btnPlay.addEventListener('click', function () {
       if (App.state.playbackState === 'playing') {
@@ -1113,23 +1402,45 @@ let _lyricsCascadePlaying = false;
       _toggleTheater();
     });
 
+    if (els.btnCast) {
+      els.btnCast.addEventListener('click', function () {
+        _closeDropdown();
+        if (App.cast && App.cast.openDialog) App.cast.openDialog();
+      });
+    }
+
     els.btnCollapse.addEventListener('click', function () {
       _closeDropdown();
       _toggleCollapse();
     });
 
+    // ESC 是分层收起：上层（对话框/菜单/弹层）没关掉之前，不去动剧场/全窗口；
+    // 捕获阶段拦截，避免同一次按键顺手把底下的界面也收起来。
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') {
-        if (els.bgModeMenu && els.bgModeMenu.style.display !== 'none') {
-          _closeBgModeMenu();
-          return;
-        }
+      if (e.key !== 'Escape') return;
+      if (App.utils && App.utils.hasOpenModal && App.utils.hasOpenModal()) return;
+      var handled = false;
+      if (els.bgModeMenu && els.bgModeMenu.style.display !== 'none') {
+        _closeBgModeMenu();
+        handled = true;
+      } else if (els.lyricsSource && els.lyricsSource.classList.contains('dropdown-open')) {
+        _closeSourceDropdown();
+        handled = true;
+      } else if (els.lyricsSettingsPopup && els.lyricsSettingsPopup.style.display !== 'none') {
+        _closeLyricsSettings();
+        handled = true;
+      } else {
         var pane = document.getElementById('now-playing-pane');
         if (pane && pane.classList.contains('theater')) {
           _exitTheater();
+          handled = true;
         }
       }
-    });
+      if (handled) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }, true);
 
     els.miniBtnPlay.addEventListener('click', function () {
       if (App.state.playbackState === 'playing') {
@@ -1210,6 +1521,13 @@ let _lyricsCascadePlaying = false;
         els.lyricsWrap.classList.toggle('hide-romaji', !lyricsShowRomaji);
       });
     }
+    if (els.lyricsFuriganaBtn) {
+      els.lyricsFuriganaBtn.addEventListener('click', function () {
+        lyricsShowFurigana = !lyricsShowFurigana;
+        els.lyricsFuriganaBtn.classList.toggle('active', lyricsShowFurigana);
+        els.lyricsWrap.classList.toggle('hide-furigana', !lyricsShowFurigana);
+      });
+    }
     if (els.lyricsWrap) {
       els.lyricsWrap.addEventListener('mousedown', _onLyricsPress);
       els.lyricsWrap.addEventListener('touchstart', _onLyricsPress, { passive: true });
@@ -1242,9 +1560,29 @@ let _lyricsCascadePlaying = false;
         });
       });
     }
+    if (els.bgModeEffectOptions) {
+      els.bgModeEffectOptions.forEach(function (opt) {
+        opt.addEventListener('click', function (e) {
+          e.stopPropagation();
+          _selectNomandEffect(opt.getAttribute('data-effect'));
+        });
+      });
+    }
+    if (els.bgModeSubmenuClose) {
+      els.bgModeSubmenuClose.addEventListener('click', function (e) {
+        e.stopPropagation();
+        _closeBgModeSubmenu();
+      });
+    }
+    window.addEventListener('resize', function () {
+      if (els.bgModeSubmenu && els.bgModeSubmenu.classList.contains('open')) {
+        _positionBgModeSubmenu();
+      }
+    });
     document.addEventListener('click', function (e) {
       if (els.bgModeMenu && els.bgModeMenu.style.display !== 'none') {
-        if (!e.target.closest('.np-bg-mode-menu') && !e.target.closest('#np-bg-mode-btn')) {
+        if (!e.target.closest('.np-bg-mode-menu') && !e.target.closest('.np-bg-mode-submenu') &&
+            !e.target.closest('#np-bg-mode-btn')) {
           _closeBgModeMenu();
         }
       }
@@ -1301,6 +1639,11 @@ let _lyricsCascadePlaying = false;
       els.lyricsSource.addEventListener('click', function (e) {
         if (e.target.closest('.np-lyrics-source-option')) return;
         e.stopPropagation();
+        var willOpen = !els.lyricsSource.classList.contains('dropdown-open');
+        if (willOpen) {
+          if (els.lyricsSettingsPopup && els.lyricsSettingsPopup.style.display !== 'none') _closeLyricsSettings();
+          if (els.bgModeMenu && els.bgModeMenu.style.display !== 'none') _closeBgModeMenu();
+        }
         _toggleSourceDropdown();
       });
     }
@@ -1310,6 +1653,14 @@ let _lyricsCascadePlaying = false;
           _closeSourceDropdown();
         }
       }
+    });
+    // 歌词设置弹层：点别处也收起（以前只能再点一次工具条按钮），
+    // 与音源下拉、背景菜单保持同一套「打开一个就收起另一个」。
+    document.addEventListener('click', function (e) {
+      if (!els.lyricsSettingsPopup || els.lyricsSettingsPopup.style.display === 'none' ||
+          els.lyricsSettingsPopup.classList.contains('closing')) return;
+      if (e.target.closest('#np-lyrics-settings-popup') || e.target.closest('#np-lyrics-settings-btn')) return;
+      _closeLyricsSettings();
     });
     if (els.lyricsSourceOptions) {
       els.lyricsSourceOptions.forEach(function (opt) {
@@ -1348,7 +1699,7 @@ let _lyricsCascadePlaying = false;
   var _flyPendingTrack = null;
   var _flyOutAnims = [];
   var _FLY_OUT_EASE = 'cubic-bezier(0.3, 0, 0.8, 0.15)';
-  var _FLY_IN_EASE = 'cubic-bezier(0.3, 1.25, 0.44, 1)';
+  var _FLY_IN_EASE = 'cubic-bezier(0.38, 1.21, 0.22, 1)'; // M3E spatial spring default
 
   function _cancelFlyOutAnims(list) {
     var target = list || _flyOutAnims;
@@ -1384,7 +1735,7 @@ let _lyricsCascadePlaying = false;
       return it.el.animate([
         { transform: 'translateY(0)', opacity: 1 },
         { transform: 'translateY(-32%)', opacity: 0 }
-      ], { duration: 170, delay: Math.round(it.delay * 0.4), easing: _FLY_OUT_EASE, fill: 'forwards' });
+      ], { duration: 100, delay: Math.round(it.delay * 0.2), easing: _FLY_OUT_EASE, fill: 'forwards' });
     });
     _flyOutAnims = outAnims;
 
@@ -1403,25 +1754,197 @@ let _lyricsCascadePlaying = false;
         it.el.animate([
           { transform: 'translateY(46%)', opacity: 0 },
           { transform: 'translateY(0)', opacity: 1 }
-        ], { duration: 430, delay: it.delay, easing: _FLY_IN_EASE, fill: 'backwards' });
+        ], { duration: 280, delay: Math.round(it.delay * 0.5), easing: _FLY_IN_EASE, fill: 'backwards' });
       });
     });
   }
 
-  np.updateTrack = function (track) {
+  np.updateTrack = function (track, opts) {
     var prevId = np._lastTrackId;
     var isNewTrack = !!track && prevId != null && track.id !== prevId;
     var mystery = _preserveHiddenState || _trackInfoHidden;
     var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     // 页面不可见时没有帧，Web Animations 的 finished 不会 resolve，
     // 曲目信息就会一直停在旧的那首。后台直接落内容，不做飞入动画。
-    var canAnimate = !document.hidden;
-    if (isNewTrack && !mystery && !reduced && canAnimate) {
+    var canAnimate = !_isBackground();
+    if (opts && opts.mixHandoff) {
+      // AutoMix 交接：不经过模糊隐藏/恢复，也不播旧曲蒙层；直接落新内容再做揭示动画
+      _clearTrackInfoHideTimer();
+      _trackInfoHidden = false;
+      _preserveHiddenState = false;
+      _needsGlitchRestore = false;
+      _clearMysteryInlineStyles();
+      if (!reduced && canAnimate) _startMixOutgoingLayers();
+      _applyTrack(track);
+      if (!reduced && canAnimate) _playMixHandoffAnimation();
+    } else if (isNewTrack && !mystery && !reduced && canAnimate) {
       _playTrackFly(track);
     } else {
       _applyTrack(track);
     }
   };
+
+  var _mixHandoffAnims = [];
+  var MIX_EASE_SPATIAL = 'cubic-bezier(0.38, 1.21, 0.22, 1)';
+  var MIX_EASE_FAST = 'cubic-bezier(0.42, 1.67, 0.21, 0.90)';
+  var MIX_EASE_ACCEL_OUT = 'cubic-bezier(0.3, 0, 0.8, 0.15)';
+  function _playMixHandoffAnimation() {
+    for (var i = 0; i < _mixHandoffAnims.length; i++) {
+      try { _mixHandoffAnims[i].cancel(); } catch (_) {}
+    }
+    _mixHandoffAnims = [];
+    function run(el, frames, opt) {
+      if (!el || typeof el.animate !== 'function') return;
+      try {
+        var a = el.animate(frames, opt);
+        _mixHandoffAnims.push(a);
+      } catch (_) {}
+    }
+    // 文字：M3E 强调弹簧的空间交错进入，内容已在新曲，不做空白淡出往返
+    var textItems = [
+      { el: els.title, dy: 16, delay: 0 },
+      { el: els.artist, dy: 12, delay: 20 },
+      { el: els.album, dy: 10, delay: 40 },
+    ];
+    textItems.forEach(function (it) {
+      run(it.el, [
+        { opacity: 0, transform: 'translate3d(0, ' + it.dy + 'px, 0)' },
+        { opacity: 1, transform: 'translate3d(0, -1px, 0)', offset: 0.64 },
+        { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+      ], { duration: 320, delay: it.delay, easing: MIX_EASE_FAST, fill: 'backwards' });
+    });
+
+    // 封面：M3E 容器揭示 + 角落形状 morph，保留色调背景和完整封面，不用任何 blur
+    var endRadius = '16px';
+    if (window.getComputedStyle && els.cover) {
+      var r = getComputedStyle(els.cover).borderRadius;
+      if (r && r !== '0px') endRadius = r;
+    }
+    var startRadius = endRadius.indexOf('%') >= 0 ? endRadius : '32px';
+    run(els.cover, [
+      { clipPath: 'inset(0 100% 0 0 round ' + startRadius + ')' },
+      { clipPath: 'inset(0 0% 0 0 round ' + endRadius + ')' },
+    ], { duration: 380, easing: MIX_EASE_SPATIAL });
+    run(els.coverImg, [{ transform: 'scale(1.035)' }, { transform: 'scale(1)' }],
+      { duration: 400, easing: MIX_EASE_FAST });
+
+    // 歌词：小尺度上浮落定，直接呈现新内容
+    run(els.lyricsWrap, [
+      { opacity: 0.45, transform: 'translate3d(0, 14px, 0) rotate(.25deg)' },
+      { opacity: 1, transform: 'translate3d(0, -1px, 0)', offset: 0.75 },
+      { opacity: 1, transform: 'translate3d(0, 0, 0) rotate(0deg)' },
+    ], { duration: 280, delay: 20, easing: MIX_EASE_FAST });
+  }
+
+  function _clearMysteryInlineStyles() {
+    [els.coverImg, els.lyricsWrap].forEach(function (el) {
+      if (el) { el.style.transition = ''; el.style.filter = ''; el.style.opacity = ''; }
+    });
+    [els.title, els.artist, els.album, els.miniTitle, els.miniArtist].forEach(function (el) {
+      if (el) { el.style.transition = ''; el.style.opacity = ''; el.style.transform = ''; }
+    });
+  }
+
+  // 交接的另一半：保留旧内容的临时离席层。新内容已在下方呈现时，
+  // 旧封面向左侧短推并用角落 morph 离场，旧标题与旧歌词错峰上浮，
+  // 与新内容的容器揭示/弹簧入场发生有方向的碰撞，而不是空缺或模糊。
+  var _mixOutgoingLayers = [];
+  function _cancelMixOutgoingLayers() {
+    _mixOutgoingLayers.forEach(function (item) {
+      try { item.anim.cancel(); } catch (_) {}
+      if (item.node.parentNode) item.node.parentNode.removeChild(item.node);
+    });
+    _mixOutgoingLayers = [];
+  }
+
+  function _outgoingLayer(source, opts) {
+    if (!source || !document.body || !source.getBoundingClientRect) return null;
+    var rect = source.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+    var cs = getComputedStyle(source);
+    var clone = source.cloneNode(true);
+    clone.setAttribute('aria-hidden', 'true');
+    if (clone.removeAttribute) clone.removeAttribute('id');
+    if (clone.querySelectorAll) {
+      clone.querySelectorAll('[id]').forEach(function (n) { n.removeAttribute('id'); });
+    }
+    var st = clone.style;
+    st.position = 'fixed';
+    st.left = rect.left + 'px';
+    st.top = rect.top + 'px';
+    st.width = rect.width + 'px';
+    st.height = rect.height + 'px';
+    st.margin = '0';
+    st.padding = cs.padding;
+    st.maxWidth = rect.width + 'px';
+    st.font = cs.font;
+    st.fontFamily = cs.fontFamily;
+    st.fontSize = cs.fontSize;
+    st.fontWeight = cs.fontWeight;
+    st.fontStyle = cs.fontStyle;
+    st.letterSpacing = cs.letterSpacing;
+    st.lineHeight = cs.lineHeight;
+    st.color = cs.color;
+    st.textAlign = cs.textAlign;
+    st.whiteSpace = cs.whiteSpace || 'normal';
+    st.overflow = 'hidden';
+    st.borderRadius = opts && opts.radius ? opts.radius : cs.borderRadius;
+    st.background = opts && opts.noBackground ? 'transparent' : cs.backgroundColor;
+    st.clipPath = 'inset(0 round ' + ((opts && opts.radius) || cs.borderRadius) + ')';
+    st.transition = 'none';
+    st.transformOrigin = 'center center';
+    st.pointerEvents = 'none';
+    st.userSelect = 'none';
+    st.zIndex = 60;
+    document.body.appendChild(clone);
+    return clone;
+  }
+
+  function _startMixOutgoingLayers() {
+    if (_isBackground()) return;
+    _cancelMixOutgoingLayers();
+    var layers = [];
+    var titleSource = [els.title, els.artist, els.album].filter(function (el) { return !!el; });
+    titleSource.forEach(function (el, i) { layers.push({ el: el, kind: 'text', index: i }); });
+    if (els.cover) layers.push({ el: els.cover, kind: 'cover', index: 0 });
+    if (els.lyricsWrap) layers.push({ el: els.lyricsWrap, kind: 'lyrics', index: 0 });
+
+    layers.forEach(function (it) {
+      var clone = _outgoingLayer(it.el, { radius: it.kind === 'cover' ? getComputedStyle(it.el).borderRadius : null });
+      if (!clone) return;
+      var item = { node: clone, anim: null, kind: it.kind, index: it.index };
+      var frames, opt;
+      if (it.kind === 'cover') {
+        var finalRadius = getComputedStyle(it.el).borderRadius || '16px';
+        var nextRadius = (parseFloat(finalRadius) || 16) + 16 + 'px';
+        frames = [
+          { transform: 'translate3d(0, 0, 0)', opacity: 1, clipPath: 'inset(0 0% 0 0 round ' + finalRadius + ')' },
+          { transform: 'translate3d(-8%, 6%, 0) scale(.94)', opacity: 0,
+            clipPath: 'inset(0 0 0 78% round ' + nextRadius + ')' },
+        ];
+        opt = { duration: 300, easing: MIX_EASE_SPATIAL, fill: 'forwards' };
+      } else {
+        var sign = it.kind === 'lyrics' ? -14 : (it.index === 1 ? 10 : 14);
+        frames = [
+          { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+          { transform: 'translate3d(' + (it.kind === 'lyrics' ? -8 : (8 + it.index * 4)) + 'px, -' + Math.abs(sign) + 'px, 0) scale(.95)', opacity: 0.1 },
+          { transform: 'translate3d(' + (it.kind === 'lyrics' ? -14 : (12 + it.index * 5)) + 'px, -' + (Math.abs(sign) + 6) + 'px, 0) scale(.92)', opacity: 0 },
+        ];
+        opt = { duration: 240, delay: it.kind === 'lyrics' ? 20 : it.index * 16, easing: MIX_EASE_ACCEL_OUT, fill: 'backwards' };
+      }
+      item.anim = clone.animate(frames, opt);
+      item.anim.finished.then(function () {
+        if (clone.parentNode) clone.parentNode.removeChild(clone);
+        var idx = _mixOutgoingLayers.indexOf(item);
+        if (idx >= 0) _mixOutgoingLayers.splice(idx, 1);
+      }).catch(function () {
+        if (clone.parentNode) clone.parentNode.removeChild(clone);
+        var i2 = _mixOutgoingLayers.indexOf(item);
+        if (i2 >= 0) _mixOutgoingLayers.splice(i2, 1);
+      });
+      _mixOutgoingLayers.push(item);
+    });
+  }
 
   // 正在做飞入动画、但还没落到 DOM 上的曲目：回前台对齐时用它避免重复重绘。
   np.pendingTrackId = function () {
@@ -1466,6 +1989,108 @@ let _lyricsCascadePlaying = false;
     App.utils.loadCover(els.coverImg, track.id, 800, { preserveAspect: true });
   }
 
+  function _ensureDynamicVideo() {
+    if (_dynamicCoverVideo) return _dynamicCoverVideo;
+    if (!els.cover) return null;
+    var v = document.createElement('video');
+    v.className = 'np-cover-video';
+    v.muted = true;
+    v.loop = true;
+    v.playsInline = true;
+    v.preload = 'metadata';
+    v.crossOrigin = 'anonymous';
+    v.setAttribute('aria-hidden', 'true');
+    els.cover.appendChild(v);
+    _dynamicCoverVideo = v;
+    return v;
+  }
+
+  function _syncDynamicCoverPlayback(playing) {
+    if (!_dynamicCoverActive || !_dynamicCoverVideo) return;
+    var blockedByVideo = !!(_videoBg && _videoBg.isForeground && _videoBg.isForeground());
+    if (playing && !_isBackground() && !blockedByVideo) {
+      var p = _dynamicCoverVideo.play();
+      if (p && typeof p.then === 'function') p.catch(function () { });
+    } else {
+      try { _dynamicCoverVideo.pause(); } catch (_) { }
+    }
+  }
+
+  function _teardownDynamicCover() {
+    _dynamicCoverActive = false;
+    _dynamicCoverTrackId = '';
+    _dynamicCoverSource = '';
+    if (_dynamicCoverVideo) {
+      if (_dynamicCoverOnReady) {
+        try { _dynamicCoverVideo.removeEventListener('loadeddata', _dynamicCoverOnReady); } catch (_) { }
+        _dynamicCoverOnReady = null;
+      }
+      try { _dynamicCoverVideo.pause(); } catch (_) { }
+      try { _dynamicCoverVideo.removeAttribute('src'); _dynamicCoverVideo.load(); } catch (_) { }
+      _dynamicCoverVideo.style.opacity = '0';
+    }
+    if (els.cover) els.cover.classList.remove('np-cover--dynamic');
+  }
+
+  function _clearDynamicCover() {
+    _dynamicCoverToken++;
+    _teardownDynamicCover();
+  }
+
+  function _activateDynamicCover(track, url, source) {
+    if (!_dynamicCoverEnabled || !url || _isBackground()) return;
+    if (_videoBg && _videoBg.isForeground && _videoBg.isForeground()) return;
+    var v = _ensureDynamicVideo();
+    if (!v) return;
+    _dynamicCoverActive = true;
+    _dynamicCoverTrackId = track.id;
+    _dynamicCoverSource = source || '';
+    v.onerror = function () {
+      if (_dynamicCoverVideo === v) _teardownDynamicCover();
+    };
+    v.src = url;
+    try { v.load(); } catch (_) { }
+    var onReady = function () {
+      if (!_dynamicCoverActive || _dynamicCoverTrackId !== track.id) return;
+      _dynamicCoverOnReady = null;
+      if (els.cover) els.cover.classList.add('np-cover--dynamic');
+      v.style.opacity = '1';
+      _syncDynamicCoverPlayback(App.state && App.state.playbackState === 'playing');
+    };
+    if (_dynamicCoverOnReady) v.removeEventListener('loadeddata', _dynamicCoverOnReady);
+    _dynamicCoverOnReady = onReady;
+    if (v.readyState >= 2) onReady();
+    else v.addEventListener('loadeddata', onReady, { once: true });
+  }
+
+  function _loadDynamicCover(track) {
+    if (!_dynamicCoverEnabled || _isBackground() || !track || !track.id) return;
+    if (_videoBg && _videoBg.isForeground && _videoBg.isForeground()) return;
+    if (_dynamicCoverActive && _dynamicCoverTrackId === track.id && _dynamicCoverEnabled) return;
+    var token = ++_dynamicCoverToken;
+    _teardownDynamicCover();
+    if (!window.__electronAPI || typeof window.__electronAPI.invoke !== 'function') return;
+    window.__electronAPI.invoke('get_dynamic_cover', track.id).then(function (res) {
+      if (token !== _dynamicCoverToken) return;
+      var cur = App.state && App.state.currentTrack;
+      if (!cur || cur.id !== track.id) return;
+      var data = null;
+      try { data = typeof res === 'string' ? JSON.parse(res) : res; } catch (_) { data = null; }
+      if (!data || !data.available || !data.url) return;
+      _activateDynamicCover(track, data.url, data.source || '');
+    }).catch(function () { });
+  }
+
+  np.refreshDynamicCover = function (enabled) {
+    _dynamicCoverEnabled = !!enabled;
+    if (!_dynamicCoverEnabled) {
+      _clearDynamicCover();
+      return;
+    }
+    var track = App.state && App.state.currentTrack;
+    if (track && track.id) _loadDynamicCover(track);
+  };
+
   // 回前台对齐用：曲目没变但封面还没真正落到元素上（例如后台期间加载被打断）时补载一次。
   np.ensureCover = function (track) {
     if (!track || !track.has_cover) return;
@@ -1479,6 +2104,7 @@ let _lyricsCascadePlaying = false;
     els.coverImg.style.display = '';
     els.coverIcon.style.display = 'none';
     _setBgCover(window.coverUrl ? window.coverUrl(track.id, 384) : null);
+    if (!_dynamicCoverActive) _loadDynamicCover(track);
   };
 
   function _applyTrack(track) {
@@ -1509,6 +2135,7 @@ let _lyricsCascadePlaying = false;
       _setMiniTime('0:00', '0:00');
       _setBgCover(null);
       if (_videoBg) _videoBg.clear();
+      _clearDynamicCover();
       if (window.CoverCache && np._lastTrackId) {
         window.CoverCache.unpin(np._lastTrackId);
       }
@@ -1571,6 +2198,7 @@ let _lyricsCascadePlaying = false;
       App.state.currentDominantRgb = null;
       _setBgCover(null);
     }
+    _loadDynamicCover(track);
     _isLiked = false;
     _syncSecondaryActions();
 
@@ -1668,6 +2296,10 @@ let _lyricsCascadePlaying = false;
   function _buildInterludeEl(start, end, lineIdx, nextStart) {
     var el = document.createElement('div');
     el.className = 'np-lyrics-interlude';
+    // 内层包裹：grid-template-rows 0fr↔1fr 展开/收起要靠子项 overflow:hidden + min-height:0，
+    // 否则圆点的上下 padding 会把 0fr 的行高撑住（隐藏时仍空出一条）
+    var inner = document.createElement('div');
+    inner.className = 'np-il-inner';
     var dotsWrap = document.createElement('div');
     dotsWrap.className = 'np-il-dots';
     var dots = [];
@@ -1677,7 +2309,8 @@ let _lyricsCascadePlaying = false;
       dotsWrap.appendChild(dot);
       dots.push(dot);
     }
-    el.appendChild(dotsWrap);
+    inner.appendChild(dotsWrap);
+    el.appendChild(inner);
     if (isFinite(nextStart)) el.dataset.nextTime = String(nextStart);
     return { start: start, end: end, nextStart: nextStart, lineIdx: lineIdx, el: el, wrap: dotsWrap, dots: dots };
   }
@@ -1748,8 +2381,7 @@ let _lyricsCascadePlaying = false;
     _stopInterludeRaf();
     _clearWordAnim();
     _lyricsIsDuet = false;
-    lineGroups = [];
-    groupOfLine = [];
+    _lyricsHasWordSync = false;
     _applyLyricsLayout();
 
     if (!els.lyrics) return;
@@ -1791,7 +2423,7 @@ let _lyricsCascadePlaying = false;
     var creditGroups = result.creditGroups;
 
     if (App.utils.isLRC(track.lyrics)) {
-      lyricsData = App.utils.parseLRC(processedLyrics);
+      lyricsData = App.utils.parseLRC(processedLyrics, track.lyrics);
       if (lyricsData.length === 0) {
         els.lyrics.innerHTML = _lyricsPlaceholderHTML(
           'lyrics', App.i18n.t('np.noLyrics')
@@ -1806,9 +2438,10 @@ let _lyricsCascadePlaying = false;
         var e = rawEntries[p];
         if (e.text !== '') {
           displayLines.push(e);
-          if (e.words && e.words.length) hasWordSync = true;
+          if (e.words && e.words.length > 1) hasWordSync = true;
         }
       }
+      _lyricsHasWordSync = hasWordSync;
       if (displayLines.length === 0) {
         els.lyrics.innerHTML = _lyricsPlaceholderHTML(
           'lyrics', App.i18n.t('np.noLyrics')
@@ -1817,6 +2450,25 @@ let _lyricsCascadePlaying = false;
         return;
       }
       var trackDurMs = track.duration_ms || 0;
+      lyricsData = displayLines;
+
+      // 每行的实际结束时间（多行高亮时间线 & 间奏判定共用）：优先用行/末词时间，缺了按下一行开始兜底
+      for (var ei = 0; ei < lyricsData.length; ei++) {
+        var eline = lyricsData[ei];
+        var eEnd = (typeof eline.end === 'number' && eline.end > eline.time) ? eline.end : 0;
+        if (!(eEnd > eline.time) && eline.words && eline.words.length) {
+          var lw = eline.words[eline.words.length - 1];
+          if (lw && lw.end > eline.time) eEnd = lw.end;
+        }
+        if (!(eEnd > eline.time)) {
+          var nextStartT = null;
+          for (var nj = ei + 1; nj < lyricsData.length; nj++) {
+            if (lyricsData[nj].time > eline.time) { nextStartT = lyricsData[nj].time; break; }
+          }
+          eEnd = nextStartT !== null ? nextStartT : (trackDurMs > eline.time ? trackDurMs : eline.time + 6000);
+        }
+        eline._end = eEnd;
+      }
 
       var introEnd = Math.max(0, displayLines[0].time - INTERLUDE_END_LEAD);
       if (introEnd >= INTERLUDE_MIN_GAP) {
@@ -1838,7 +2490,8 @@ let _lyricsCascadePlaying = false;
         }
         dispIdx++;
         if (hasWordSync && re.words && re.words.length) {
-          var lineEnd = re.words[re.words.length - 1].end;
+          var lineEnd = (typeof re._end === 'number' && re._end > re.time)
+            ? re._end : re.words[re.words.length - 1].end;
           var nextC = null;
           for (var m = j + 1; m < rawEntries.length; m++) {
             if (rawEntries[m].text !== '') { nextC = rawEntries[m]; break; }
@@ -1855,7 +2508,6 @@ let _lyricsCascadePlaying = false;
       }
 
       interludes.sort(function (a, b) { return a.start - b.start; });
-      lyricsData = displayLines;
 
       // 对唱：按 agent 顺序分侧（v1 主声部在左、v2 副声部在右），
       // 没有顺序信息时退回歌手首次出现顺序，v1/v2 兜底名按编号排
@@ -1888,28 +2540,8 @@ let _lyricsCascadePlaying = false;
         });
       }
       if (singerOrder.length >= 2) _lyricsIsDuet = true;
-
-      // 同唱分组：下一行开始时间早于当前行结束时间（末词 end）→ 重叠，归入同组
-      lineGroups = [];
-      var groupEnd = -1;
-      for (var li = 0; li < lyricsData.length; li++) {
-        var ld = lyricsData[li];
-        var ldEnd = (ld.words && ld.words.length)
-          ? ld.words[ld.words.length - 1].end
-          : ((li + 1 < lyricsData.length) ? lyricsData[li + 1].time : (trackDurMs || ld.time));
-        if (li > 0 && ld.time < groupEnd) {
-          lineGroups[lineGroups.length - 1].push(li);
-        } else {
-          lineGroups.push([li]);
-          groupEnd = -1;
-        }
-        if (ldEnd > groupEnd) groupEnd = ldEnd;
-      }
-      groupOfLine = new Array(lyricsData.length);
-      for (var lg = 0; lg < lineGroups.length; lg++) {
-        for (var lgj = 0; lgj < lineGroups[lg].length; lgj++) {
-          groupOfLine[lineGroups[lg][lgj]] = lg;
-        }
+      for (var du = 0; du < lyricsData.length; du++) {
+        if (lyricsData[du].duet === true) { _lyricsIsDuet = true; break; }
       }
 
       var frag = document.createDocumentFragment();
@@ -1931,19 +2563,15 @@ let _lyricsCascadePlaying = false;
         div.dataset.time = String(line.time);
         div.dataset.timeLabel = _formatSeekTarget(line.time);
         _applyLineFont(div, lineHasJp && useJpDistinct, baseFont, jpFont);
-        // v1/v2 等 agent id 兜底名不显示（仅用于分侧），有真实歌手名才渲染标签
-        if (line.singer && !/^v\d+$/i.test(line.singer)) {
-          var singerEl = document.createElement('span');
-          singerEl.className = 'np-lyrics-singer';
-          singerEl.textContent = line.singer;
-          div.appendChild(singerEl);
-          if (_lyricsIsDuet && singerOrder.indexOf(line.singer) % 2 === 1) {
-            div.classList.add('np-lyrics-align-right');
-          }
-        } else if (line.singer && _lyricsIsDuet &&
-                   singerOrder.indexOf(line.singer) % 2 === 1) {
-          div.classList.add('np-lyrics-align-right');
+        // 对唱分侧：TTML/AMLL 结构化行自带 duet（右对齐）；旧 LRC 的 [s:] 标签按歌手顺序奇偶兜底
+        // 不在歌词里渲染歌手名（AMLL 也不显示，只靠左右分侧表达对唱）
+        var lineAlignRight = false;
+        if (typeof line.duet === 'boolean') {
+          lineAlignRight = line.duet;
+        } else if (line.singer && _lyricsIsDuet && singerOrder.indexOf(line.singer) % 2 === 1) {
+          lineAlignRight = true;
         }
+        if (lineAlignRight) div.classList.add('np-lyrics-align-right');
         _appendLineBody(div, line, lyricMaxEm, baseFont, jpFont);
         frag.appendChild(div);
       }
@@ -2053,16 +2681,62 @@ let _lyricsCascadePlaying = false;
       span.dataset.time = String(words[i].start);
       span.dataset.end = String(words[i].end);
       var clusters = _segmentGraphemes(core);
-      for (var c = 0; c < clusters.length; c++) {
-        var g = clusters[c];
-        if (/^\s+$/.test(g) && span.lastChild) {
-          span.lastChild.textContent += g;
-          continue;
+      var rubyUnits = (words[i].ruby && words[i].ruby.length) ? words[i].ruby.slice() : null;
+      if (rubyUnits) {
+        rubyUnits.sort(function (a, b) { return (a.charIndex || 0) - (b.charIndex || 0); });
+      }
+      var rubyIdx = 0;
+      var rawPos = lead.length;
+      function appendChar(host, g) {
+        if (/^\s+$/.test(g) && host.lastChild && host.lastChild.nodeType === 1) {
+          host.lastChild.textContent += g;
+          return;
         }
         var cs = document.createElement('span');
         cs.className = 'np-lyrics-char';
         cs.textContent = g;
-        span.appendChild(cs);
+        host.appendChild(cs);
+      }
+      var ci = 0;
+      while (ci < clusters.length) {
+        var g = clusters[ci];
+        var rawStart = rawPos;
+        var rawEnd = rawPos + g.length;
+        var unit = null;
+        while (rubyUnits && rubyIdx < rubyUnits.length) {
+          var u = rubyUnits[rubyIdx];
+          var uStart = u.charIndex || 0;
+          var uEnd = uStart + Math.max(1, u.charLength || 1);
+          if (uEnd <= rawStart) {
+            rubyIdx++;
+            continue;
+          }
+          if (uStart < rawEnd && uEnd > rawStart) unit = u;
+          break;
+        }
+        if (unit) {
+          var uStart2 = unit.charIndex || 0;
+          var uEnd2 = uStart2 + Math.max(1, unit.charLength || 1);
+          var rubyEl = document.createElement('ruby');
+          rubyEl.className = 'np-lyrics-ruby';
+          while (ci < clusters.length) {
+            var g2 = clusters[ci];
+            var s2 = rawPos;
+            if (s2 >= uEnd2) break;
+            appendChar(rubyEl, g2);
+            ci++;
+            rawPos += g2.length;
+          }
+          var rt = document.createElement('rt');
+          rt.textContent = unit.text || '';
+          rubyEl.appendChild(rt);
+          span.appendChild(rubyEl);
+          rubyIdx++;
+          continue;
+        }
+        appendChar(span, g);
+        ci++;
+        rawPos += g.length;
       }
       container.appendChild(span);
       if (trail) container.appendChild(document.createTextNode(trail));
@@ -2223,10 +2897,35 @@ let _lyricsCascadePlaying = false;
     for (var i = from; i < to; i++) {
       var w = words[i];
       var text = w.text || '';
-      if (i === from) text = text.replace(/^\s+/, '');
+      var droppedLead = 0;
+      if (i === from) {
+        var stripped = text.replace(/^\s+/, '');
+        droppedLead = text.length - stripped.length;
+        text = stripped;
+      }
       if (i === to - 1) text = text.replace(/\s+$/, '');
       if (!text) continue;
-      out.push({ start: w.start, end: w.end, text: text });
+      // 复制词对象时保留 ruby（振假名）等附加字段；开头空白被裁掉时把注音区间左移
+      var copy = { start: w.start, end: w.end, text: text };
+      for (var k in w) {
+        if (!Object.prototype.hasOwnProperty.call(w, k)) continue;
+        if (k === 'start' || k === 'end' || k === 'text') continue;
+        if (k === 'ruby') {
+          copy.ruby = w.ruby.map(function (u) {
+            var nu = {};
+            for (var uk in u) {
+              if (Object.prototype.hasOwnProperty.call(u, uk)) nu[uk] = u[uk];
+            }
+            if (typeof nu.charIndex === 'number') {
+              nu.charIndex = Math.max(0, nu.charIndex - droppedLead);
+            }
+            return nu;
+          });
+        } else {
+          copy[k] = w[k];
+        }
+      }
+      out.push(copy);
     }
     if (!out.length) {
       for (var j = from; j < to; j++) out.push(words[j]);
@@ -2328,6 +3027,7 @@ let _lyricsCascadePlaying = false;
   // 一行歌词的正文：按需把一句拆成多个 .np-lyrics-phrase 块（原文一组、
   // 音译一组、翻译一组，各自按自己的空格换行）。
   function _appendLineBody(div, line, maxEm, baseFont, jpFont) {
+    var bodyStartIdx = div.childNodes.length;
     var words = (line.words && line.words.length) ? line.words : null;
     var runs = null;
     var phrases = null;
@@ -2410,22 +3110,35 @@ let _lyricsCascadePlaying = false;
     }
 
     if (line.bgLines && line.bgLines.length) {
+      var bgEls = [];
+      var bgFirst = false;
+      var mainFirstStart = (words && words.length) ? words[0].start : line.time;
       for (var bgi = 0; bgi < line.bgLines.length; bgi++) {
         var bgLine = line.bgLines[bgi];
+        if (bgLine.words && bgLine.words.length && bgLine.words[0].start < mainFirstStart) bgFirst = true;
         var bgEl = document.createElement('span');
         bgEl.className = 'np-lyrics-bg';
-        if (bgLine.singer && !/^v\d+$/i.test(bgLine.singer)) {
-          var bgSingerEl = document.createElement('span');
-          bgSingerEl.className = 'np-lyrics-singer';
-          bgSingerEl.textContent = bgLine.singer;
-          bgEl.appendChild(bgSingerEl);
-        }
+        // 内层包裹是为了用 grid-template-rows 0fr↔1fr 做“展开/收起”：
+        // 和声隐藏时不占行高（不空出空白），激活时展开把后面的行推开
+        var bgInner = document.createElement('span');
+        bgInner.className = 'np-lyrics-bg-inner';
         if (bgLine.words && bgLine.words.length) {
-          _appendWords(bgEl, bgLine.words);
+          _appendWords(bgInner, bgLine.words);
         } else {
-          bgEl.textContent = bgLine.text;
+          bgInner.textContent = bgLine.text;
         }
-        div.appendChild(bgEl);
+        _appendAuxSpan(bgInner, 'np-lyrics-romaji', bgLine.romaji, bgLine.romajiWords, baseFont, jpFont);
+        _appendAuxSpan(bgInner, 'np-lyrics-trans', bgLine.translation, bgLine.translationWords, baseFont, jpFont);
+        bgEl.appendChild(bgInner);
+        bgEls.push(bgEl);
+      }
+      // 和声比主词先开口（AMLL 的 isBgFirst）→ 显示在主行上方，否则作为小字缀在主行下方
+      if (bgFirst) {
+        var anchorNode = div.childNodes[bodyStartIdx] || null;
+        for (var bi2 = bgEls.length - 1; bi2 >= 0; bi2--) div.insertBefore(bgEls[bi2], anchorNode);
+        div.classList.add('np-lyrics-bg-first');
+      } else {
+        for (var bi3 = 0; bi3 < bgEls.length; bi3++) div.appendChild(bgEls[bi3]);
       }
     }
   }
@@ -2592,6 +3305,9 @@ let _lyricsCascadePlaying = false;
           }
         }
 
+        // 减弱动画效果：逐字歌词只保留字色进度（--fo / --fe 的淡变），
+        // 不再做上浮、缩放、发光这类逐帧空间动画。
+        if (_motionReduced()) { lift = 0; tx = 0; ty = 0; scale = 1; glow = 0; }
         var t = 'translate3d(' + tx.toFixed(2) + 'px,' + (lift + ty).toFixed(2) + 'px,0)';
         if (scale > 1.0001) t += ' scale(' + scale.toFixed(4) + ')';
         if (t !== ch._t) { ch.el.style.transform = t; ch._t = t; }
@@ -2650,7 +3366,7 @@ let _lyricsCascadePlaying = false;
     if (_wordRafId) { cancelAnimationFrame(_wordRafId); _wordRafId = 0; }
   }
 
-  var MINI_LRC_OUT_MS = 200;
+  var MINI_LRC_OUT_MS = 100;
   var _miniLrcIdx = -2;
   var _miniLrcSwap = null;
   var _miniLrcWordLine = null;
@@ -3082,6 +3798,15 @@ let _lyricsCascadePlaying = false;
     _applyBackgroundModeClass();
   };
 
+  // 「漫游」背景的效果选项（设置页改效果时立刻生效）
+  np.refreshNomandBgEffect = function (effect) {
+    var next = _normalizeNomandEffect(effect);
+    if (next === _nomandBgEffect) return;
+    _nomandBgEffect = next;
+    if (_nomandBg) _nomandBg.setEffect(next);
+    _syncBgModeMenu();
+  };
+
   np.refreshFullscreenLayout = function (value) {
     var next = value === 'fill' ? 'fill' : 'compact';
     if (next === _npFullscreenLayout) return;
@@ -3098,7 +3823,13 @@ let _lyricsCascadePlaying = false;
   function _normalizeBackgroundMode(value) {
     if (value === 'solid') return 'solid';
     if (value === 'material') return 'material';
+    if (value === 'nomand') return 'nomand';
     return 'cover';
+  }
+
+  function _normalizeNomandEffect(value) {
+    var effects = (window.NomandBackground && window.NomandBackground.EFFECTS) || [];
+    return effects.indexOf(value) >= 0 ? value : 'dithering';
   }
 
   function _applyBackgroundModeClass() {
@@ -3106,6 +3837,7 @@ let _lyricsCascadePlaying = false;
     if (!pane) return;
     pane.classList.toggle('np-bg-solid', npBackgroundMode === 'solid');
     pane.classList.toggle('np-bg-material', npBackgroundMode === 'material');
+    pane.classList.toggle('np-bg-nomand', npBackgroundMode === 'nomand');
     _syncBgModeMenu();
     _syncBgActivity();
   }
@@ -3247,7 +3979,7 @@ let _lyricsCascadePlaying = false;
     scale = Math.max(0, scale) * 0.82;
     var dotsDur = Math.max(1, dur - IL_EXIT);
 
-    il.wrap.style.transform = 'scale(' + scale.toFixed(4) + ')';
+    il.wrap.style.transform = _motionReduced() ? '' : ('scale(' + scale.toFixed(4) + ')');
     for (var d = 0; d < 3; d++) {
       var dotOpacity = Math.max(0.25, Math.min(1, ((t - (dotsDur / 3 * d)) * 3 / dotsDur) * 0.75));
       il.dots[d].style.opacity = Math.max(0, Math.min(1, globalOpacity * dotOpacity)).toFixed(3);
@@ -3282,6 +4014,7 @@ let _lyricsCascadePlaying = false;
   // 行演出（逐差 / 微缩放 / 弹力）的统一入口：焦点元素 + 滚动容器 + 是否在播
   function _cascadeLyricLines(focusEl) {
     _lyricsCascadePlaying = App.state.playbackState === 'playing';
+    if (els.lyrics) els.lyrics.classList.toggle('np-lyrics-playing', _lyricsCascadePlaying);
     App.utils.cascadeLyricLines(_getLyricScrollEls(), focusEl, {
       wrap: els.lyricsWrap,
       playing: _lyricsCascadePlaying
@@ -3398,44 +4131,54 @@ let _lyricsCascadePlaying = false;
       if (adjustedPos >= interludes[k2].end && adjustedPos < interludes[k2].nextStart) return;
     }
 
-    var groupIdx = (groupOfLine && groupOfLine[idx] !== undefined) ? groupOfLine[idx] : idx;
-    var activeGroup = lineGroups[groupIdx] || [idx];
-    var groupAnchor = activeGroup[0];
-    var groupChanged = groupIdx !== lastGroupIdx;
-    var prevGroupIdx = lastGroupIdx;
+    // ─── 多行高亮时间线（语义对齐 AMLL TimelineController）──────────────
+    // · 每行在自己的 [start, end) 内是“播放行”，按各自开始时间点亮；
+    // · 唱完的行不立刻熄灭：保持高亮直到有新的行开始（重叠的对唱/叠唱行陪着后面的行一起亮）；
+    // · 滚动锚点 = 当前高亮集合中最早的一行（AMLL scrollToIndex），锚点变了才滚。
+    var idxLine = lyricsData[idx];
+    if (!idxLine) return;
+    var idxStart = idxLine.time;
+    var highlight = [];
+    for (var hi = idx; hi >= 0; hi--) {
+      var hl = lyricsData[hi];
+      if (!hl) continue;
+      var hlEnd = (typeof hl._end === 'number') ? hl._end : Infinity;
+      if (hi === idx || hlEnd > idxStart) highlight.push(hi);
+    }
+    highlight.reverse();
+    var anchorIdx = highlight.length ? highlight[0] : idx;
 
-    if (idx !== lastLyricsIdx || groupChanged) {
+    var idxChanged = idx !== lastLyricsIdx;
+    var anchorChanged = anchorIdx !== lastGroupIdx;
+    var prevAnchorIdx = lastGroupIdx;
+
+    if (idxChanged || anchorChanged) {
       lastLyricsIdx = idx;
+      lastGroupIdx = anchorIdx;
       for (var j = 0; j < lines.length; j++) {
-        var jg = (groupOfLine && groupOfLine[j] !== undefined) ? groupOfLine[j] : j;
         lines[j].classList.remove('active', 'past');
-        if (jg < groupIdx) lines[j].classList.add('past');
-        else if (jg === groupIdx) lines[j].classList.add('active');
+        if (j < anchorIdx) lines[j].classList.add('past');
+        else if (highlight.indexOf(j) >= 0) lines[j].classList.add('active');
         lines[j].classList.toggle('np-near', j >= idx - 4 && j <= idx + 4);
       }
-
       _applyProgressiveBlurToLines(idx);
     }
 
-    if (groupChanged) {
-      // 滚动以组为单位：高亮在组内推进时不滚动，整组结束后一次性滚到下一组锚点（组首行）
-      lastGroupIdx = groupIdx;
-      _cascadeLyricLines(anchorLine);
-      var anchorLine = lines[groupAnchor];
+    if (anchorChanged) {
+      var anchorLine = lines[anchorIdx];
       if (anchorLine) {
-        var prevAnchor = (prevGroupIdx >= 0 && lineGroups[prevGroupIdx])
-          ? lineGroups[prevGroupIdx][0] : -1;
+        _cascadeLyricLines(anchorLine);
         if (_interludeExiting) {
-          _schedulePostCollapseScroll(anchorLine, groupAnchor, prevAnchor);
+          _schedulePostCollapseScroll(anchorLine, anchorIdx, prevAnchorIdx);
         } else {
-          _doActivationScroll(anchorLine, groupAnchor, prevAnchor);
+          _doActivationScroll(anchorLine, anchorIdx, prevAnchorIdx);
         }
       }
     }
 
-    // 同唱组内所有行一起点亮：词级 active/past 高亮
-    for (var agi = 0; agi < activeGroup.length; agi++) {
-      var agLine = lines[activeGroup[agi]];
+    // 高亮集合内所有行一起点亮：词级 active/past 高亮
+    for (var agi = 0; agi < highlight.length; agi++) {
+      var agLine = lines[highlight[agi]];
       if (!agLine) continue;
       var agWords = _lineWordEls(agLine);
       for (var aw = 0; aw < agWords.length; aw++) {
@@ -3449,11 +4192,13 @@ let _lyricsCascadePlaying = false;
       }
     }
 
-    // 同唱组内所有含词行同时做逐词渐进动画
+    // 高亮集合内含词的行同时做逐词渐进动画；整首都是单词行时不启用（走整行高亮）
     var wantLines = [];
-    for (var wgi = 0; wgi < activeGroup.length; wgi++) {
-      var wgLine = lines[activeGroup[wgi]];
-      if (wgLine && _lineWordEls(wgLine).length) wantLines.push(wgLine);
+    if (_lyricsHasWordSync) {
+      for (var wgi = 0; wgi < highlight.length; wgi++) {
+        var wgLine = lines[highlight[wgi]];
+        if (wgLine && _lineWordEls(wgLine).length) wantLines.push(wgLine);
+      }
     }
     for (var oi = _wordAnimLines.length - 1; oi >= 0; oi--) {
       if (wantLines.indexOf(_wordAnimLines[oi]) < 0) {
@@ -3513,6 +4258,7 @@ let _lyricsCascadePlaying = false;
       els.miniBtnPlay.classList.remove('playing');
     }
     if (_videoBg) _videoBg.setPlaying(state === 'playing');
+    _syncDynamicCoverPlayback(state === 'playing');
     // 暂停时所有行回到 100%，恢复播放后非当前行再缩回去。
     // 只在"是否在播"真的翻转时重算，状态事件再密也不会每次都去读一遍布局。
     if (els.lyricsWrap && lyricsData.length && (state === 'playing') !== _lyricsCascadePlaying) {
@@ -3530,7 +4276,7 @@ np.updatePosition = function (ms) {
 _beatUpdatePosition(ms);
 _lastKnownPositionMs = ms;
 // 隐藏窗口没有可见进度/歌词；保留最新位置，回前台由状态对齐或下一帧补齐。
-if (document.hidden || isSeeking || !duration) return;
+if (_isBackground() || isSeeking || !duration) return;
 var clampedMs = Math.max(0, Math.min(ms, duration));
 const pct = Math.max(0, Math.min(1, clampedMs / duration));
 els.barFill.style.width = (pct * 100) + '%';
@@ -3549,6 +4295,7 @@ if (_lyricsTrackId && App.state.currentTrack && _lyricsTrackId === App.state.cur
 _updateLyrics(clampedMs);
 }
 if (_videoBg) _videoBg.updatePosition(clampedMs);
+  _updateMixProgress(clampedMs);
 };
 
 
@@ -3599,7 +4346,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
   function _animateGlitch(toHidden) {
     var dur = _glitchDuration;
-    var ease = 'cubic-bezier(0.4, 0, 0.2, 1)';
+    var ease = 'cubic-bezier(0.34, 0.80, 0.34, 1.00)'; // M3E effects spring default
 
     var targets = [
       els.title, els.artist, els.album,
@@ -3654,32 +4401,93 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   }
 
   var _transitionPointMs = -1;
+  var _mixBandEl = null;
+  var _mixTransitionActive = false;
+  var _transitionMixDurationMs = 0;
+  var _lastMixProgress = 0;
 
-  np.setTransitionPoint = function (transitionStartMs, dur) {
-    if (!els.transitionMarker) return;
-    if (transitionStartMs < 0 || !dur || dur <= 0) {
+  function _updateMixProgress(positionMs) {
+    if (!_mixBandEl || _transitionPointMs < 0 || !(_transitionMixDurationMs > 0)) return;
+    var p = Math.max(0, Math.min(1, (positionMs - _transitionPointMs) / _transitionMixDurationMs));
+    if (!_mixTransitionActive && p > 0) return;
+    if (Math.abs(p - _lastMixProgress) > 0.004 || (p === 1 && _lastMixProgress !== 1)) {
+      _lastMixProgress = p;
+      _mixBandEl.style.setProperty('--mix-progress', p.toFixed(3));
+    }
+  }
+
+  function _ensureMixBand() {
+    if (_mixBandEl && _mixBandEl.parentNode) return _mixBandEl;
+    var trackEl = els.barWrap && els.barWrap.querySelector('.np-progress-track');
+    if (!trackEl || !document || !document.createElement) return null;
+    var band = document.createElement('div');
+    band.className = 'np-mix-band';
+    band.setAttribute('aria-hidden', 'true');
+    trackEl.insertBefore(band, trackEl.firstChild);
+    _mixBandEl = band;
+    return band;
+  }
+
+  np.setTransitionPoint = function (transitionStartMs, dur, crossfadeMs) {
+    if (transitionStartMs == null || transitionStartMs < 0 || !dur || dur <= 0) {
       np.clearTransitionPoint();
       return;
     }
     _transitionPointMs = transitionStartMs;
+    _transitionMixDurationMs = (crossfadeMs > 0) ? crossfadeMs : 0;
+    _lastMixProgress = 0;
+    var band = _ensureMixBand();
+    if (band && crossfadeMs > 0) {
+      var startPct = Math.max(0, Math.min(100, transitionStartMs / dur * 100));
+      var endPct = Math.max(startPct + 1.2, Math.min(100, (transitionStartMs + crossfadeMs) / dur * 100));
+      band.style.left = startPct.toFixed(3) + '%';
+      band.style.width = (endPct - startPct).toFixed(3) + '%';
+      band.classList.add('visible');
+      if (els.barWrap) els.barWrap.classList.add('has-mix-plan');
+    }
   };
 
   np.clearTransitionPoint = function () {
-    if (!els.transitionMarker) return;
     _transitionPointMs = -1;
-    els.transitionMarker.classList.remove('visible');
+    _transitionMixDurationMs = 0;
+    _mixTransitionActive = false;
+    _lastMixProgress = 0;
+    if (_mixBandEl) _mixBandEl.style.setProperty('--mix-progress', '0');
+    if (els.transitionMarker) els.transitionMarker.classList.remove('visible');
     if (els.timeRow) els.timeRow.classList.remove('is-transitioning');
+    if (els.barWrap) {
+      els.barWrap.classList.remove('is-mixing');
+      els.barWrap.classList.remove('has-mix-plan');
+    }
+    if (_mixBandEl) _mixBandEl.classList.remove('visible');
   };
 
   np.showTransition = function (active) {
-    if (!els.transitionMarker) return;
-    if (active) {
-      els.transitionMarker.classList.add('visible');
-      if (els.timeRow) els.timeRow.classList.add('is-transitioning');
-    } else {
-      els.transitionMarker.classList.remove('visible');
-      if (els.timeRow) els.timeRow.classList.remove('is-transitioning');
+    if (els.transitionMarker) {
+      if (active) els.transitionMarker.classList.add('visible');
+      else els.transitionMarker.classList.remove('visible');
     }
+    if (els.timeRow) {
+      if (active) els.timeRow.classList.add('is-transitioning');
+      else els.timeRow.classList.remove('is-transitioning');
+    }
+    if (els.barWrap) {
+      if (active) els.barWrap.classList.add('is-mixing');
+      else els.barWrap.classList.remove('is-mixing');
+    }
+    _mixTransitionActive = !!active;
+    if (!active) {
+      _lastMixProgress = 0;
+      if (_mixBandEl) _mixBandEl.style.setProperty('--mix-progress', '0');
+    }
+  };
+
+  // 交叠音频已完成、曲目随即交接：让标签与区间带进入形变收尾，
+  // 而不是在曲目更新到来前瞬间消失。实际清理由 _onTrackChanged 统一处理。
+  np.beginMixHandoff = function () {
+    _mixTransitionActive = false;
+    _lastMixProgress = 1;
+    if (_mixBandEl) _mixBandEl.style.setProperty('--mix-progress', '1');
   };
 
   // ── 音质标识（标准 / 无损 / 高解析度无损 / Dolby Atmos）────────────────
@@ -3869,6 +4677,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _syncSecondaryActions();
   };
 
+  np.syncSecondaryActions = function () {
+    _syncSecondaryActions();
+  };
+
   np.getSecondaryActions = function () {
     return _secondaryActionIds.slice();
   };
@@ -3896,6 +4708,14 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
         }
 
         var iconEl = btn.querySelector('.material-symbols-rounded');
+        if (action.id === 'cast') {
+          var casting = !!(App.cast && App.cast.isConnected && App.cast.isConnected());
+          if (iconEl) iconEl.textContent = casting ? 'cast_connected' : 'cast';
+          btn.classList.toggle('active', casting);
+          var devName = casting && App.cast.getDevice ? ((App.cast.getDevice() || {}).name || '') : '';
+          btn.setAttribute('title', devName ? App.i18n.t('np.castingTo', { name: devName }) : App.i18n.t('np.cast'));
+          return;
+        }
         if (action.id === 'repeat') {
           var rep = App.state.repeat;
           if (iconEl) iconEl.textContent = (rep === 'one') ? 'repeat_one' : 'repeat';
@@ -4279,8 +5099,9 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
   // ── Logo 彩蛋 ────────────────────────────────────────────────────────
   // 点击标题栏 Logo：进入全窗口视图，隐藏页面内所有控件，背景换成专辑封面加一点模糊，
-  // 中央是真实品牌 SVG。外圈频谱和按拍回缩都照搬 osu! 的开源实现（ppy/osu，MIT）：
-  // LogoVisualisation.cs、OsuLogo.cs 的 OnNewBeat（2% 回缩 + 2 拍 OutQuint 弹回）。
+  // 中央是真实品牌 SVG。外圈频谱、按拍回缩、hover 缩放、ripple、flash 与盘内线纹速度
+  // 都照搬 osu! 的开源实现（ppy/osu，MIT）：LogoVisualisation.cs、OsuLogo.cs（OnNewBeat /
+  // Update / OnHover）、MenuLogoVisualisation.cs（Kiai 提亮）与 TrianglesV2.cs 的速度模型。
   // 鼓点包络直接读全窗口律动循环算好的 _beatPulse（已按输出延迟对齐），
   // 所以"看到的跳"和"听到的鼓点"在同一时刻。
   // 鼠标停在圆饼上时每拍打一声心跳（osu 的 osu-logo-heartbeat）。
@@ -4296,6 +5117,25 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var EGG_VIS_INDEX_CHANGE = 5;                  // osu: index_change
   var EGG_VIS_DECAY = 0.0024;                    // osu: decay_per_millisecond
   var EGG_VIS_DEAD_ZONE = 1 / 600;               // osu: amplitude_dead_zone
+  var EGG_VIS_ALPHA = 0.5;                       // osu: visualizer_default_alpha
+  var EGG_VIS_ALPHA_MAX = 1.8;                   // osu: FadeTo(visualizer_default_alpha * 1.8 * amplitudeAdjust)
+  var EGG_VIS_KIAI_DIM = 0.5;                    // osu: 非 Kiai 段频谱幅度 ×0.5（kiaiMultiplier）
+  var EGG_FLASH_ALPHA = 0.2;                     // osu: flashLayer.FadeTo(0.2 * amplitudeAdjust)
+  var EGG_HOVER_SCALE = 1.1;                     // osu: logoHoverContainer.ScaleTo(1.1, 500, OutElastic)
+  var EGG_HOVER_MS = 500;
+  var EGG_AMP_CUTOFF = 0.4;                      // osu OsuLogo.Update: max(0, maxAmplitude - 0.4)
+  var EGG_AMP_SHRINK = 0.04;                     // osu: 1 - (...) * 0.04
+  var EGG_AMP_DAMP = 0.9;                        // osu: Interpolation.Damp(..., 0.9, elapsed)
+  var EGG_DIA_PAUSE_VEL = 0.5;                   // osu TrianglesV2: triangles_paused_velocity
+  var EGG_DIA_DAMP_PLAY = 0.995;                 // osu TrianglesV2.Update: running 时 Damp base
+  var EGG_DIA_DAMP_PAUSE = 0.9;                  // osu TrianglesV2.Update: paused 时 Damp base
+  // osu TrianglesV2 粒子平均速度：base_velocity(50) × SpeedMultiplier 均值(≈0.564) × 圆盘 0.94 缩放，
+  // 再换算成 SVG 视窗单位（1073 视窗 ≈ 481 设计像素）
+  var EGG_DIA_BASE_SPEED = 50 * 0.94 * 0.564 * 1073 / 481.28;
+  // osu Framework DefaultEasingFunction 的 OutElastic 常量
+  var EGG_ELASTIC_CONST = 2 * Math.PI / 0.3;
+  var EGG_ELASTIC_CONST2 = 0.3 / 4;
+  var EGG_ELASTIC_OFFSET = Math.pow(2, -11);
   // 频谱采样快照的历史窗口：analyser 取的是"信号进输出链路时"的频谱，
   // 比耳朵听到的早一个输出延迟，所以要存一段历史按延迟回读，外圈频谱才和声音/圆饼同拍
   var EGG_VIS_HIST_MS = 2400;
@@ -4333,6 +5173,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var _eggDiscEl = null;
   var _eggArtEl = null;
   var _eggRippleEl = null;
+  var _eggFlashEl = null;
   var _eggBackdropEl = null;
   var _eggDiaMove = null;       // 盘内菱形线纹浮动组（osu 三角形上升的品牌版）
   var _eggCoverId = '';         // 背景当前铺的封面所属曲目
@@ -4344,13 +5185,18 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var _eggVisHist = null;       // 已采好的频谱快照环形缓冲，每格 Float32Array(EGG_VIS_BARS)
   var _eggVisHistT = null;      // 每格快照的时间戳（performance.now），-1 = 空
   var _eggVisHistAt = 0;        // 下一次写入的槽位
-  var _eggBeat = 0;              // 0..1 本拍回缩进度（1 = 压到最沉）
   var _eggBeatAmp = 0;           // 本拍的 amplitudeAdjust（0.4~1）
+  var _eggBeatKiai = true;       // 本拍是否处在 Kiai（副歌）段
   var _eggBeatStart = -1e9;      // 本拍起拍时刻（performance.now）
   var _eggBeatLen = 500;         // 没有 BPM 档案时用相邻鼓点间隔估的拍长（ms）
   var _eggBeatRising = false;    // 上一帧包络是否在抬头（只在抬头首帧起拍）
   var _eggPrevPulse = 0;         // 上一帧读到的鼓点包络（用来找抬头的那一帧）
   var _eggHover = false;         // 鼠标是否停在圆饼上（悬停时打心跳声）
+  var _eggHoverScale = 1;        // 悬停缩放（osu: 1 → 1.1，OutElastic 500ms）
+  var _eggHoverFrom = 1;
+  var _eggHoverTo = 1;
+  var _eggHoverStart = -1e9;
+  var _eggAmpScale = 1;          // 幅度容器缩放（osu logoAmplitudeContainer，随混合能量阻尼）
   var _eggTickArmed = true;      // 没有 BPM 时退回鼓点检测：包络落回低位后重新上膛
   var _eggLastTickAt = 0;        // 上一声心跳的时刻（鼓点回退用）
   var _eggTempo = null;          // AutoMix 档案里的 BPM / 拍点网格
@@ -4362,6 +5208,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var _eggNoiseCtx = null;       // 拍手声用的噪声缓冲（按 AudioContext 缓存）
   var _eggNoiseBuf = null;
   var _eggDiaAcc = 0;           // 菱形线纹上浮累计位移（viewBox 单位）
+  var _eggDiaVel = 1;           // 菱形线纹滚动速度（osu TrianglesV2.Velocity）
   var _eggEnterAt = 0;
   var _eggLastT = 0;
   var _eggSrcRect = null;       // 标题栏 Logo 的屏幕矩形：入场从这里长出来
@@ -4415,6 +5262,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _eggDiscEl = document.getElementById('np-osu-logo');
     _eggArtEl = document.getElementById('np-osu-art');
     _eggRippleEl = document.getElementById('np-osu-ripple');
+    _eggFlashEl = document.getElementById('np-osu-flash');
     _eggBackdropEl = document.getElementById('np-osu-backdrop');
     _eggInjectLogo();
     _eggSyncCover();
@@ -4430,15 +5278,21 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _eggVisHistAt = 0;
     _eggVisOffset = 0;
     _eggVisAcc = 0;
-    _eggBeat = 0;
     _eggBeatAmp = 0;
+    _eggBeatKiai = true;
     _eggBeatStart = -1e9;
     _eggBeatLen = 500;
     _eggBeatRising = false;
     _eggPrevPulse = 0;
     _eggHover = false;
+    _eggHoverScale = 1;
+    _eggHoverFrom = 1;
+    _eggHoverTo = 1;
+    _eggHoverStart = -1e9;
+    _eggAmpScale = 1;
     _eggMetroReset();
     _eggDiaAcc = 0;
+    _eggDiaVel = 1;
     _eggLastT = 0;
     _eggEnterAt = performance.now();
 
@@ -4451,16 +5305,50 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _eggRafId = requestAnimationFrame(_eggTick);
   }
 
-  // 鼠标停在圆饼上：每拍打一声心跳（osu 是 IsHovered 时按拍播 osu-logo-heartbeat）
+  // 鼠标停在圆饼上：每拍打一声心跳（osu 是 IsHovered 时按拍播 osu-logo-heartbeat），
+  // 并把整枚 Logo 按 osu 的 hover 动画弹到 1.1 倍
   function _eggOnDiscEnter() {
     _eggHover = true;
+    _eggHoverAnimTo(EGG_HOVER_SCALE);
     _eggMetroReset();
     _eggLoadTempo();
   }
 
   function _eggOnDiscLeave() {
     _eggHover = false;
+    _eggHoverAnimTo(1);
     _eggMetroReset();
+  }
+
+  // osu: logoHoverContainer.ScaleTo(target, 500, Easing.OutElastic)
+  function _eggHoverAnimTo(target) {
+    _eggHoverFrom = _eggHoverScale;
+    _eggHoverTo = target;
+    _eggHoverStart = performance.now();
+  }
+
+  // osu Framework DefaultEasingFunction 的 Easing.OutElastic（t ∈ 0..1）
+  function _eggEaseOutElastic(t) {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    return Math.pow(2, -10 * t) * Math.sin((t - EGG_ELASTIC_CONST2) * EGG_ELASTIC_CONST)
+      + 1 - EGG_ELASTIC_OFFSET * t;
+  }
+
+  // osu 的 LogoVisualisation 只在谱面 Kiai 段满幅显示：非 Kiai 频谱 ×0.5、不闪白。
+  // 这里拿 AutoMix 档案里的副歌段充当 Kiai 段；档案里还没有段落信息时返回 null，
+  // 调用方退回原来的做法（每拍都按 Kiai 演）。
+  function _eggKiaiSections() {
+    if (!App.getCurrentKiaiSections) return null;
+    try { return App.getCurrentKiaiSections(); } catch (e) { return null; }
+  }
+
+  function _eggIsKiaiAt(sections, ms) {
+    if (sections === null) return true;
+    for (var i = 0; i < sections.length; i++) {
+      if (ms >= sections[i][0] && ms < sections[i][1]) return true;
+    }
+    return false;
   }
 
   function _eggMetroReset() {
@@ -4669,7 +5557,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _eggTicks.push({ src: src, lo: lo, at: t });
   }
 
-  function _stopLogoEgg() {
+  function _stopLogoEgg(instant) {
     if (!_eggActive) return;
     _eggActive = false;
     if (_eggRafId) {
@@ -4705,6 +5593,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       _eggRippleEl.style.transform = '';
       _eggRippleEl.style.opacity = '0';
     }
+    if (_eggFlashEl) _eggFlashEl.style.opacity = '0';
 
     var restoreCollapsed = _eggWasCollapsed;
     var wasForced = _eggForcedFullscreen;
@@ -4718,12 +5607,13 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _eggArtEl = null;
     _eggDiaMove = null;
     _eggRippleEl = null;
+    _eggFlashEl = null;
     _eggBackdropEl = null;
     _eggCanvasEl = null;
     _eggCtx = null;
     _eggStageEl = null;
 
-    if (wasForced && pane && pane.classList.contains('fullscreen')) _toggleFullscreen();
+    if (wasForced && pane && pane.classList.contains('fullscreen')) _toggleFullscreen(instant);
     if (restoreCollapsed && pane) pane.classList.add('collapsed');
     // 圆饼是从漫游里打开的：关掉后回到漫游（队列还在就只是换界面，不换歌）。
     // 期间已经翻到设置页就不回去了，那里的侧栏是收起来的。
@@ -4771,6 +5661,19 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     });
   }
 
+  // 把同一份品牌 SVG 同时铺进圆盘本体和 ripple 副本。ripple 是 osu 里那张 logo 贴图的
+  // additive 复本，所以这里克隆一份、id 再换一套前缀，避免两个 SVG 的 url(#...) 互相串。
+  function _eggApplyLogoSvg(svg) {
+    if (!svg) return;
+    if (_eggArtEl) {
+      _eggArtEl.innerHTML = svg;
+      _eggDiaMove = _eggArtEl.querySelector('.np-osu-dia-move');
+    }
+    if (_eggRippleEl) {
+      _eggRippleEl.innerHTML = svg.replace(/np-osu-/g, 'np-osu-r-');
+    }
+  }
+
   // 真正的品牌 SVG：和标题栏用同一份资源（浅色 / 暗色各一份），注入后由 CSS 铺满
   function _eggInjectLogo() {
     var el = _eggArtEl;
@@ -4778,18 +5681,14 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
     var key = isDark ? 'dark' : 'light';
     if (_eggLogoSvg[key]) {
-      el.innerHTML = _eggLogoSvg[key];
-      _eggDiaMove = el.querySelector('.np-osu-dia-move');
+      _eggApplyLogoSvg(_eggLogoSvg[key]);
       return;
     }
     fetch(isDark ? 'logo-dark.svg' : 'logo.svg')
       .then(function (res) { return res.text(); })
       .then(function (svg) {
         _eggLogoSvg[key] = _eggWrapDiamonds(_eggScopeSvgIds(svg));
-        if (_eggActive && _eggArtEl) {
-          _eggArtEl.innerHTML = _eggLogoSvg[key];
-          _eggDiaMove = _eggArtEl.querySelector('.np-osu-dia-move');
-        }
+        if (_eggActive) _eggApplyLogoSvg(_eggLogoSvg[key]);
       })
       .catch(function () { });
   }
@@ -4816,15 +5715,16 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   // analyser 读到的是信号刚进输出链路时的频谱，比耳朵听到的早一个输出延迟，
   // 所以采样先存进历史环形缓冲，再推迟 _beatCompMs 回读——外圈频谱、圆饼回缩
   // 和听到的鼓点才会落在同一时刻。
-  function _eggUpdateVisualisation(playing, dt, now) {
+  function _eggUpdateVisualisation(playing, dt, now, kiaiNow) {
     var engine = App.audioEngine;
     var analyser = engine && engine._analyser;
     var usable = !!(playing && analyser && _eggVis);
+    var kiaiMul = kiaiNow ? 1 : EGG_VIS_KIAI_DIM;
 
     _eggVisAcc += dt;
-    if (_eggVisAcc > EGG_VIS_UPDATE_MS * 4) _eggVisAcc = EGG_VIS_UPDATE_MS * 4;
-    while (_eggVisAcc >= EGG_VIS_UPDATE_MS) {
-      _eggVisAcc -= EGG_VIS_UPDATE_MS;
+    // osu 的定时器 PerformRepeatCatchUpExecutions = false：卡帧后不补跑，直接重新计时
+    if (_eggVisAcc >= EGG_VIS_UPDATE_MS) {
+      _eggVisAcc = 0;
       if (usable && _eggVisHist && _eggVisHistT) {
         // osu 直接读 FFT512 的前 200 个线性频点（BASS），这里同样是 256 个线性频点；
         // 读 dB 而不是 byte：byte 在 −30 dB 就顶死，线性幅度全被压成 1.0
@@ -4834,7 +5734,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
         var writeSlot = _eggVisHist[_eggVisHistAt];
         for (var i = 0; i < EGG_VIS_BARS; i++) {
           var db = _eggSpec[(i + _eggVisOffset) % EGG_VIS_BARS];
-          writeSlot[i] = db > -160 ? Math.pow(10, db / 20) * EGG_AMP_GAIN : 0;
+          writeSlot[i] = db > -160 ? Math.pow(10, db / 20) * EGG_AMP_GAIN * kiaiMul : 0;
         }
         _eggVisHistT[_eggVisHistAt] = now;
         _eggVisHistAt = (_eggVisHistAt + 1) % EGG_VIS_HIST_SLOTS;
@@ -4901,6 +5801,16 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     var st = App.state.playbackState;
     var playing = st === 'playing' || st === 'loading';
 
+    // Kiai 段：用 AutoMix 档案里的副歌段充当 osu 谱面的 Kiai；没有档案信息时退回"每拍都算"。
+    // getCurrentPositionMs 已经扣掉输出延迟，跟"听到的时刻"同一条时间轴。
+    var kiaiSections = _eggKiaiSections();
+    var heardPosMs = 0;
+    try {
+      var engPos = App.audioEngine;
+      if (engPos && engPos.getCurrentPositionMs) heardPosMs = engPos.getCurrentPositionMs() || 0;
+    } catch (e) { }
+    var kiaiNow = _eggIsKiaiAt(kiaiSections, heardPosMs);
+
     // 鼓点包络直接用全窗口律动循环的读数（已按输出延迟对齐）。
     // 包络开始抬头的那一帧就是"听到的鼓点"：记下起拍时刻与幅度，交给下面按 osu 的节奏演完。
     var pulse = playing && np.getBeatPulse ? (np.getBeatPulse() || 0) : 0;
@@ -4917,6 +5827,9 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
         // 所以直接把动画时钟拨到收尾处，从最大回缩开始弹回，不再往后叠 60ms。
         _eggBeatStart = now - EGG_BEAT_EARLY_MS;
         _eggBeatAmp = ampNow;
+        _eggBeatKiai = kiaiNow;
+        // osu: triangles.Velocity += amplitudeAdjust * (kiai ? 6 : 3)
+        _eggDiaVel += ampNow * (_eggBeatKiai ? 6 : 3);
       } else if (ampNow > _eggBeatAmp) {
         _eggBeatAmp = ampNow;
       }
@@ -4942,7 +5855,36 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
         shrinkProg = Math.pow(1 - tOut, 5);
       }
     }
-    _eggBeat = shrinkProg;
+
+    // 悬停缩放：osu logoHoverContainer.ScaleTo(1.1 / 1, 500, Easing.OutElastic)
+    var hoverT = Math.min(1, Math.max(0, (now - _eggHoverStart) / EGG_HOVER_MS));
+    _eggHoverScale = _eggHoverFrom + (_eggHoverTo - _eggHoverFrom) * _eggEaseOutElastic(hoverT);
+
+    // osu OsuLogo.Update：幅度容器随混合能量阻尼（超过 0.4 的部分每多 1 缩 4%）
+    if (playing) {
+      var maxAmp = np.getBeatLevel ? (np.getBeatLevel() || 0) : 0;
+      var ampTarget = 1 - Math.max(0, maxAmp - EGG_AMP_CUTOFF) * EGG_AMP_SHRINK;
+      _eggAmpScale += (ampTarget - _eggAmpScale) * (1 - Math.pow(EGG_AMP_DAMP, dt));
+    }
+
+    // osu LogoVisualisation 的 Kiai 提亮：60ms Out 升到 0.5 * 1.8 * amplitudeAdjust，
+    // 再用 beatLength 线性回到 0.5（visualizer_default_alpha）；同时 flashLayer 闪白
+    var visAlpha = EGG_VIS_ALPHA;
+    var flashAlpha = 0;
+    if (age >= 0 && _eggBeatAmp > 0 && _eggBeatKiai) {
+      var visPeak = EGG_VIS_ALPHA * EGG_VIS_ALPHA_MAX * _eggBeatAmp;
+      var flashPeak = EGG_FLASH_ALPHA * _eggBeatAmp;
+      if (age < EGG_BEAT_EARLY_MS) {
+        var tRise = age / EGG_BEAT_EARLY_MS;
+        var easeRise = 1 - (1 - tRise) * (1 - tRise);
+        visAlpha = EGG_VIS_ALPHA + (visPeak - EGG_VIS_ALPHA) * easeRise;
+        flashAlpha = flashPeak * easeRise;
+      } else {
+        var tFall = Math.min(1, (age - EGG_BEAT_EARLY_MS) / beatLen);
+        visAlpha = visPeak + (EGG_VIS_ALPHA - visPeak) * tFall;
+        flashAlpha = flashPeak * (1 - tFall);
+      }
+    }
 
     // 悬停圆饼时的节拍器：按 AutoMix 的 BPM / 拍点网格打；没有档案才退回鼓点检测
     if (_eggHover && playing) {
@@ -4953,15 +5895,16 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     }
 
     _eggSyncCover();
-    _eggUpdateVisualisation(playing, dt, now);
+    _eggUpdateVisualisation(playing, dt, now, kiaiNow);
 
-    // osu 的按拍回缩：满拍最多 2% * amplitudeAdjust
-    var scale = 1 - EGG_BEAT_SHRINK * _eggBeatAmp * shrinkProg;
+    // osu 的按拍回缩：满拍最多 2% * amplitudeAdjust；再叠上幅度容器与悬停缩放
+    var beatScale = 1 - EGG_BEAT_SHRINK * _eggBeatAmp * shrinkProg;
+    var scale = beatScale * _eggAmpScale * _eggHoverScale;
 
     var discSize = _eggDiscSize(w, h);
     var discParentScale = scale;
     if (_eggDiscEl) {
-      // 入场：从标题栏 Logo 的位置和尺寸长到正中央，与按拍回缩叠加
+      // 入场：从标题栏 Logo 的位置和尺寸长到正中央，与按拍回缩/幅度/悬停叠加
       if (_eggSrcRect && !_eggSrcOffset) {
         _eggSrcOffset = {
           x: _eggSrcRect.left + _eggSrcRect.width / 2 - w / 2,
@@ -4977,33 +5920,44 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
         + dy.toFixed(2) + 'px,0) scale(' + s.toFixed(4) + ')';
     }
     // osu 的 ripple：beatLength 内按 Easing.OutQuint 外扩 4% * amplitudeAdjust，
-    // 透明度从 0.15 * amplitudeAdjust 淡出。它挂在 logo 里面会跟着父级一起缩，
-    // 所以自己乘 1 / scale 抵消父级，才是 osu 里独立外扩的那圈白环。
+    // 透明度从 0.15 * amplitudeAdjust 淡出。它挂在 logo 里面会跟着按拍回缩一起缩，
+    // 所以自己除掉父级缩放、只保留 hover × 幅度容器基准：osu 里它就是一枚独立的 Logo 副本。
     if (_eggRippleEl) {
       var tRip = (age >= 0 && _eggBeatAmp > 0) ? Math.min(1, age / beatLen) : 1;
       var easeRip = 1 - Math.pow(1 - tRip, 5);
       var ripScale = 1 + EGG_RIPPLE_GROW * _eggBeatAmp * easeRip;
-      var ownScale = discParentScale > 0 ? ripScale / discParentScale : ripScale;
+      var ripTarget = ease * _eggHoverScale * _eggAmpScale * ripScale;
+      var ownScale = discParentScale > 0 ? ripTarget / discParentScale : ripTarget;
       _eggRippleEl.style.transform = 'scale(' + ownScale.toFixed(4) + ')';
       _eggRippleEl.style.opacity = (EGG_RIPPLE_ALPHA * _eggBeatAmp * (1 - easeRip) * ease).toFixed(3);
     }
-    // 盘内菱形线纹上浮：慢速漂，鼓点越密浮得越快；循环周期是视窗高 1073
+    // 盘内菱形线纹：照搬 osu TrianglesV2 的速度模型——每拍顶一下速度，
+    // 再用 0.995^ms 的阻尼回落；Kiai 段目标速度与冲量翻倍，循环周期是视窗高 1073
     if (_eggDiaMove) {
-      _eggDiaAcc += (0.020 + 0.030 * _eggBeat) * dt;
-      if (_eggDiaAcc >= 1073) _eggDiaAcc -= 1073;
+      var diaTarget = playing
+        ? EGG_DIA_PAUSE_VEL * (kiaiNow ? 4 : 2)
+        : EGG_DIA_PAUSE_VEL;
+      var diaDamp = playing ? EGG_DIA_DAMP_PLAY : EGG_DIA_DAMP_PAUSE;
+      _eggDiaVel += (diaTarget - _eggDiaVel) * (1 - Math.pow(diaDamp, dt));
+      _eggDiaAcc += EGG_DIA_BASE_SPEED * _eggDiaVel * dt / 1000;
+      if (_eggDiaAcc >= 1073) _eggDiaAcc %= 1073;
       _eggDiaMove.setAttribute('transform', 'translate(0,' + (-_eggDiaAcc).toFixed(2) + ')');
     }
+    // osu 的 flashLayer：Kiai 拍上整枚圆盘叠一层白色 additive 闪光
+    if (_eggFlashEl) {
+      _eggFlashEl.style.opacity = (flashAlpha * ease).toFixed(3);
+    }
     stage.style.setProperty('--egg-in', ease.toFixed(3));
-    // osu 的 visualiser 挂在 logo 容器里，会跟着按拍回缩一起缩
+    // osu 的 visualiser 挂在 logo 容器里，会跟着按拍回缩、幅度容器和 hover 一起缩
     if (canvas) canvas.style.transform = 'scale(' + scale.toFixed(4) + ')';
 
-    _eggDrawVisualisation(ctx, canvas, w, h, ease, discSize);
+    _eggDrawVisualisation(ctx, canvas, w, h, ease, discSize, visAlpha);
     _eggRafId = requestAnimationFrame(_eggTick);
   }
 
   // 照搬 osu LogoVisualisation 的绘制：200 根条 × 5 重叠轮，白色 additive。
   // 每轮整体旋转 72°，这就是 osu 主菜单那圈五重对称的长条频谱。
-  function _eggDrawVisualisation(ctx, canvas, w, h, fade, discSize) {
+  function _eggDrawVisualisation(ctx, canvas, w, h, fade, discSize, visAlpha) {
     var dpr = Math.min(2, window.devicePixelRatio || 1);
     var cw = Math.round(w * dpr);
     var ch = Math.round(h * dpr);
@@ -5023,8 +5977,8 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     ctx.translate(w / 2, h / 2);
     // osu 用 additive 混合：五轮重叠处自然叠亮
     ctx.globalCompositeOperation = 'lighter';
-    // osu 是白色 0.2 × visualizer alpha 0.5；鼓点时按 kiai 的倍率提亮
-    ctx.fillStyle = 'rgba(255,255,255,' + ((0.1 + 0.08 * _eggBeat) * fade).toFixed(3) + ')';
+    // osu 的每条是白色 0.2 × visualizer alpha（默认 0.5，Kiai 拍由上方动画提到 0.9×幅度）
+    ctx.fillStyle = 'rgba(255,255,255,' + (0.2 * visAlpha * fade).toFixed(4) + ')';
 
     for (var r = 0; r < EGG_VIS_ROUNDS; r++) {
       var round = r * (Math.PI * 2 / EGG_VIS_ROUNDS);
@@ -5049,7 +6003,13 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     ctx.restore();
   }
 
-  function _toggleFullscreen() {
+  function _closeTransientPopups() {
+    if (els.bgModeMenu && els.bgModeMenu.style.display !== 'none') _closeBgModeMenu();
+    _closeSourceDropdown();
+    if (els.lyricsSettingsPopup && els.lyricsSettingsPopup.style.display !== 'none') _closeLyricsSettings();
+  }
+
+  function _toggleFullscreen(instant) {
     const pane = document.getElementById('now-playing-pane');
     if (!pane) return;
     // 漫游时面板已经带着全窗口视图的布局：先收起漫游，再按普通路径进出全窗口
@@ -5057,15 +6017,25 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     const enteringFullscreen = !pane.classList.contains('fullscreen');
 
     if (!enteringFullscreen && _npDefaultView === 'fullscreen') {
-      _toggleCollapse();
+      _toggleCollapse(instant);
       return;
     }
 
     if (!enteringFullscreen && pane.classList.contains('theater')) {
       _exitTheater();
     }
-    pane.classList.add('fs-transitioning');
 
+    _clearExpandTimers();
+    _morphCancel();
+    _closeTransientPopups();
+    // instant：目标页马上要盖住面板（如进设置页），不再做形变，避免幽灵壳悬在目标页上
+    var reduced = _morphReduced() || !!instant;
+    // 侧栏 ⇄ 全窗口：同一组 DOM，按旧矩形做 FLIP，位移/缩放/圆角一起形变
+    var morphFrom = reduced ? null : _morphCapture('pane');
+    var containers = reduced ? null : _morphCaptureContainers();
+    var shellFrom = reduced ? null : _shellCapture(pane);
+
+    pane.classList.remove('fs-transitioning');
     pane.classList.toggle('fullscreen', enteringFullscreen);
     document.body.classList.toggle('np-fullscreen', enteringFullscreen);
     if (_videoBg) _videoBg.onFullscreenChange();
@@ -5074,24 +6044,20 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       _applyContentModePanels(true);
       _startBeatLoop();
       _startMeshBg();
-      requestAnimationFrame(function () {
-        _applyContentModePanels(true);
-      });
     } else {
       const activeTab = _activePivotTab();
       switchTab(activeTab ? activeTab.getAttribute('data-tab') : 'info', false);
       _syncBgActivity();
-      requestAnimationFrame(function () {
-        var anyActive = false;
-        els.panels.forEach(function (p) { if (p.classList.contains('active')) anyActive = true; });
-        if (!anyActive) {
-          switchTab('info', false);
-        }
-      });
     }
 
-    setTimeout(function () {
-      pane.classList.remove('fs-transitioning');
+    if (morphFrom) {
+      _morphShell(shellFrom, pane);
+      _morphPlay(morphFrom, 'pane');
+      _morphContainers(containers);
+      _morphReveal(pane, ['#np-album', '#np-more-btn', '.np-time-row'], 60);
+    }
+
+    _expandTimers.push(setTimeout(function () {
       if (enteringFullscreen) {
         _applyContentModePanels(true);
       } else {
@@ -5100,7 +6066,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
         if (!anyActive) switchTab('info', false);
       }
       _resyncLyricsScroll();
-    }, 320);
+    }, reduced ? 60 : _MORPH_MS + 50));
   }
 
   // 漫游：面板以全窗口视图的布局住进内容区，侧栏与标题栏留在它上面。
@@ -5166,6 +6132,28 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     if (_videoBg) _videoBg.onFullscreenChange();
     _syncBgActivity();
     _resyncLyricsScroll();
+  };
+
+  // 页面导航（App.navigate）在换页前调用：全窗口 / 剧场 / 圆饼这些盖住整页的播放视图
+  // 必须先让位，否则新页在底下渲染好了，用户却只看到播放面板——在播放页点歌手、专辑
+  // 或从标题栏菜单进设置时就像「没反应」。instant 用于目标页会立刻把面板藏起来的场景
+  // （设置页），不走形变，避免幽灵壳悬在新页上。
+  np.leaveImmersiveForPage = function (pageId) {
+    var instant = pageId === 'settings';
+    _closeTransientPopups();
+    if (_eggActive) {
+      // 圆饼是从漫游里打开的：翻页后别再弹回漫游
+      _eggFromRoam = false;
+      _stopLogoEgg(instant);
+    }
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    if (pane.classList.contains('theater')) {
+      if (instant || !pane.classList.contains('fullscreen')) _exitTheater();
+    }
+    if (!pane.classList.contains('fullscreen')) return;
+    // _toggleFullscreen 已覆盖：剧场先退、默认全窗时收到底栏、否则回到侧栏
+    _toggleFullscreen(instant);
   };
 
   var _theaterIdleTimer = null;
@@ -5241,6 +6229,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   function _clearExpandTimers() {
     _expandTimers.forEach(function (t) { clearTimeout(t); });
     _expandTimers = [];
+    _morphCancel();
   }
 
   // 动画真正跑完再撤动画类：固定 delay 在主线程忙/掉帧时会中途掐断动画，
@@ -5261,7 +6250,318 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _expandTimers.push(setTimeout(finish, fallbackMs));
   }
 
-  function _toggleCollapse() {
+  /* ═══════════════════════════════════════════════════════════════════
+     M3 Expressive 三视图共享元素形变
+     ──────────────────────────────────────────────────────────────────
+     侧边播放 / 全窗口 / 底栏在用户眼里是一套控制系统。切换时：
+       · 同一组语义控件（封面、标题、艺人、播放/上下首、进度）按 FLIP
+         从旧矩形平移+缩放到新矩形，圆角同步过渡 —— 行程由真实布局差决定；
+       · 同一帧起跑（并行），统一 340ms 空间弹簧（M3E spatial default）；
+       · 布局外框（顶栏/标签/功能区/音量）做容器级位移或淡入，避免整块瞬移；
+       · 只动 transform / opacity / 单个封面圆角，不触发大区域重栅格；
+       · prefers-reduced-motion 下跳过所有形变，直接切换。
+     ═══════════════════════════════════════════════════════════════════ */
+  var _MORPH_MS = 340;
+  var _MORPH_EASE = 'cubic-bezier(0.38, 1.21, 0.22, 1)';
+  var _MORPH_PAIRS = [
+    { key: 'cover',    pane: '#np-cover',       mini: '#mini-player .mini-player-cover', radius: true },
+    { key: 'title',    pane: '#np-title',       mini: '#mini-title' },
+    { key: 'artist',   pane: '#np-artist',      mini: '#mini-artist' },
+    { key: 'play',     pane: '#btn-play-pause', mini: '#mini-btn-play' },
+    { key: 'prev',     pane: '#btn-prev',       mini: '#mini-btn-prev' },
+    { key: 'next',     pane: '#btn-next',       mini: '#mini-btn-next' },
+    { key: 'progress', pane: '#np-progress-bar', mini: '#mini-progress-bar' }
+  ];
+  var _MORPH_CONTAINER_SELECTORS = [
+    '.np-top-bar', '.np-pivot', '.np-volume', '.np-mini-info',
+    '.np-panel--queue.active', '.np-panel--lyrics.active'
+  ];
+  var _morphAnims = [];
+  var _morphRestores = [];
+  var _morphVisRestores = [];
+
+  function _morphReduced() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  function _morphVisible(el) {
+    if (!el) return null;
+    var cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return null;
+    var r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return null;
+    return r;
+  }
+
+  function _morphRadius(el, rect) {
+    try {
+      var raw = window.getComputedStyle(el).borderTopLeftRadius || '0';
+      if (raw.indexOf('%') >= 0) return (parseFloat(raw) / 100) * Math.min(rect.width, rect.height);
+      return parseFloat(raw) || 0;
+    } catch (e) { return 0; }
+  }
+
+  function _morphCapture(source) {
+    var map = {};
+    var items = _morphElements(source);
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      var r = _morphVisible(it.el);
+      if (!r) continue;
+      map[it.key] = { rect: r, radius: it.radius ? _morphRadius(it.el, r) : 0 };
+    }
+    return map;
+  }
+
+  function _morphCaptureContainers() {
+    var out = [];
+    for (var i = 0; i < _MORPH_CONTAINER_SELECTORS.length; i++) {
+      var el = document.querySelector('#now-playing-pane ' + _MORPH_CONTAINER_SELECTORS[i]);
+      if (!el) continue;
+      out.push({ el: el, rect: _morphVisible(el) });
+    }
+    return out;
+  }
+
+  // 取某一视图里全部共享元素：静态控件 + 功能区按钮（按 data-action 配对）
+  function _morphElements(kind) {
+    var out = [];
+    var i, p, el;
+    for (i = 0; i < _MORPH_PAIRS.length; i++) {
+      p = _MORPH_PAIRS[i];
+      el = document.querySelector(kind === 'mini' ? p.mini : p.pane);
+      if (el) out.push({ key: p.key, el: el, radius: !!p.radius });
+    }
+    var host = document.querySelector(kind === 'mini' ? '#mini-secondary-controls' : '#np-secondary-controls');
+    if (host) {
+      var btns = host.querySelectorAll('[data-action]');
+      for (i = 0; i < btns.length; i++) {
+        var act = btns[i].getAttribute('data-action');
+        if (act) out.push({ key: 'secondary:' + act, el: btns[i], radius: false });
+      }
+    }
+    return out;
+  }
+
+  function _morphTrack(anim) {
+    _morphAnims.push(anim);
+    return anim;
+  }
+
+  function _morphCancel() {
+    for (var i = 0; i < _morphAnims.length; i++) {
+      try { _morphAnims[i].cancel(); } catch (e) {}
+    }
+    _morphAnims = [];
+    for (var j = 0; j < _morphRestores.length; j++) {
+      try { _morphRestores[j](); } catch (e) {}
+    }
+    _morphRestores = [];
+    _restoreMorphSources();
+  }
+
+  // 只恢复跨 DOM 形变时被临时藏起来的源元素（动画收尾定时器也会调）
+  function _restoreMorphSources() {
+    for (var k = 0; k < _morphVisRestores.length; k++) {
+      try { _morphVisRestores[k](); } catch (e) {}
+    }
+    _morphVisRestores = [];
+  }
+
+  // 形变期间把源元素的可见性藏起来（跨 DOM 两套视图时避免重影），清理时恢复
+  function _morphHideSources(fromMap, source) {
+    var items = _morphElements(source);
+    for (var i = 0; i < items.length; i++) {
+      if (!fromMap[items[i].key]) continue;
+      (function (node) {
+        var prev = node.style.visibility;
+        node.style.visibility = 'hidden';
+        _morphVisRestores.push(function () { node.style.visibility = prev; });
+      })(items[i].el);
+    }
+  }
+
+  function _morphPlay(fromMap, target) {
+    if (!fromMap) return;
+    var miniPlayer = els.miniPlayer;
+    if (target === 'mini' && miniPlayer) {
+      miniPlayer.classList.add('is-morphing');
+      _morphRestores.push(function () {
+        if (miniPlayer) miniPlayer.classList.remove('is-morphing');
+      });
+    }
+    var targets = _morphElements(target);
+    for (var i = 0; i < targets.length; i++) {
+      var p = targets[i];
+      var src = fromMap[p.key];
+      if (!src) continue;
+      var el = p.el;
+      if (!el) continue;
+      var tr = _morphVisible(el);
+      if (!tr) continue;
+      var dx = src.rect.left - tr.left;
+      var dy = src.rect.top - tr.top;
+      var sx = src.rect.width / tr.width;
+      var sy = src.rect.height / tr.height;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(sx - 1) < 0.005 && Math.abs(sy - 1) < 0.005) continue;
+      (function (node, s, t, dxv, dyv, sxv, syv, morphPair) {
+        var st = node.style;
+        var prevOrigin = st.transformOrigin;
+        var prevWill = st.willChange;
+        st.transformOrigin = 'top left';
+        st.willChange = 'transform';
+        var restore = function () { st.transformOrigin = prevOrigin; st.willChange = prevWill; };
+        _morphRestores.push(restore);
+        var k0 = { transform: 'translate(' + dxv.toFixed(2) + 'px, ' + dyv.toFixed(2) + 'px) scale(' + sxv.toFixed(4) + ', ' + syv.toFixed(4) + ')' };
+        var k1 = { transform: 'translate(0px, 0px) scale(1, 1)' };
+        if (morphPair.radius) {
+          var endR = _morphRadius(node, t);
+          k0.borderRadius = Math.max(0, s.radius / Math.max(sxv, 0.001)).toFixed(2) + 'px';
+          k1.borderRadius = endR.toFixed(2) + 'px';
+        }
+        try {
+          var anim = node.animate([k0, k1], { duration: _MORPH_MS, easing: _MORPH_EASE, fill: 'backwards' });
+          _morphAnims.push(anim);
+          anim.finished.then(restore, restore);
+        } catch (e) { restore(); }
+      })(el, src, tr, dx, dy, sx, sy, p);
+    }
+  }
+
+  // 布局外框：同一 DOM（侧栏↔全窗）做位移 FLIP；新出现的块做短淡入上浮
+  function _morphContainers(containers) {
+    if (!containers) return;
+    for (var i = 0; i < containers.length; i++) {
+      var item = containers[i];
+      var el = item.el;
+      if (!el) continue;
+      var now = _morphVisible(el);
+      if (!now) continue;
+      if (item.rect) {
+        var dx = item.rect.left - now.left;
+        var dy = item.rect.top - now.top;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+        try {
+          _morphTrack(el.animate([
+            { transform: 'translate(' + dx.toFixed(2) + 'px, ' + dy.toFixed(2) + 'px)' },
+            { transform: 'translate(0px, 0px)' }
+          ], { duration: _MORPH_MS, easing: _MORPH_EASE, fill: 'backwards' }));
+        } catch (e) {}
+      } else {
+        try {
+          _morphTrack(el.animate([
+            { opacity: 0, transform: 'translateY(10px)' },
+            { opacity: 1, transform: 'translateY(0px)' }
+          ], { duration: 220, easing: _MORPH_EASE, fill: 'backwards' }));
+        } catch (e) {}
+      }
+    }
+  }
+
+  // 容器级短淡入（背景壳跟着布局出现，不做整块缩放）
+  function _morphFadeIn(el, from, ms) {
+    if (!el || typeof el.animate !== 'function') return;
+    try {
+      _morphTrack(el.animate(
+        [{ opacity: from }, { opacity: 1 }],
+        { duration: ms || 160, easing: 'cubic-bezier(0.34, 0.80, 0.34, 1.00)', fill: 'backwards' }
+      ));
+    } catch (e) {}
+  }
+
+  // 背景壳（面板底板 / 底栏条）：按实际矩形插值 left/top/width/height/圆角，
+  // 目标壳暂隐底色并提到幽灵之上，让内部共享元素在壳前方飞行；结束后无缝换回真实壳。
+  function _shellCapture(el) {
+    if (!el) return null;
+    var r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return null;
+    var cs = window.getComputedStyle(el);
+    return { rect: r, radius: parseFloat(cs.borderTopLeftRadius) || 0 };
+  }
+
+  function _morphShell(from, targetEl) {
+    if (!from || !targetEl || typeof targetEl.animate !== 'function') return;
+    var toRect = targetEl.getBoundingClientRect();
+    if (toRect.width < 2 || toRect.height < 2) return;
+    var toCs = window.getComputedStyle(targetEl);
+    var toRadius = parseFloat(toCs.borderTopLeftRadius) || 0;
+
+    var ghost = document.createElement('div');
+    ghost.className = 'np-morph-shell';
+    ghost.setAttribute('aria-hidden', 'true');
+    var gs = ghost.style;
+    gs.position = 'fixed';
+    gs.left = from.rect.left + 'px';
+    gs.top = from.rect.top + 'px';
+    gs.width = from.rect.width + 'px';
+    gs.height = from.rect.height + 'px';
+    gs.background = toCs.backgroundColor;
+    gs.borderRadius = from.radius + 'px';
+    gs.zIndex = '941';
+    gs.pointerEvents = 'none';
+    gs.willChange = 'left, top, width, height, border-radius';
+    document.body.appendChild(ghost);
+
+    var prevZ = targetEl.style.zIndex;
+    targetEl.classList.add('np-shell-morphing');
+    targetEl.style.zIndex = '942';
+    var done = false;
+    function cleanup() {
+      if (done) return;
+      done = true;
+      if (ghost.parentNode) ghost.parentNode.removeChild(ghost);
+      targetEl.classList.remove('np-shell-morphing');
+      targetEl.style.zIndex = prevZ;
+    }
+    _morphRestores.push(cleanup);
+    try {
+      var anim = ghost.animate([
+        { left: from.rect.left + 'px', top: from.rect.top + 'px', width: from.rect.width + 'px', height: from.rect.height + 'px', borderRadius: from.radius + 'px' },
+        { left: toRect.left + 'px', top: toRect.top + 'px', width: toRect.width + 'px', height: toRect.height + 'px', borderRadius: toRadius + 'px' }
+      ], { duration: _MORPH_MS, easing: _MORPH_EASE, fill: 'both' });
+      _morphAnims.push(anim);
+      anim.finished.then(cleanup, cleanup);
+    } catch (e) { cleanup(); }
+  }
+
+  // 非共享的附属块（时间标签、专辑名、更多按钮、标签栏、音量等）：短淡入上浮，不瞬移
+  function _morphReveal(root, selectors, delay) {
+    if (!root) return;
+    for (var i = 0; i < selectors.length; i++) {
+      var el = root.querySelector(selectors[i]);
+      if (!_morphVisible(el)) continue;
+      (function (node, idx) {
+        try {
+          _morphTrack(node.animate([
+            { opacity: 0, transform: 'translateY(8px)' },
+            { opacity: 1, transform: 'translateY(0px)' }
+          ], { duration: 240, delay: (delay || 0) + idx * 24, easing: _MORPH_EASE, fill: 'backwards' }));
+        } catch (e) {}
+      })(el, i);
+    }
+  }
+
+  function _flipPaneContent(firstRect, contentEl, reducedMotion) {
+    if (!contentEl || !firstRect || reducedMotion || typeof contentEl.animate !== 'function') return;
+    var lastRect = contentEl.getBoundingClientRect();
+    var scaleX = firstRect.width / lastRect.width;
+    if (Math.abs(scaleX - 1) < 0.01) return;
+    contentEl.style.transformOrigin = 'left center';
+    contentEl.style.transform = 'scaleX(' + scaleX + ')';
+    contentEl.style.willChange = 'transform';
+    contentEl.offsetHeight;
+    var flip = contentEl.animate([
+      { transform: 'scaleX(' + scaleX + ')' },
+      { transform: 'scaleX(1)' }
+    ], { duration: 220, easing: _MORPH_EASE, fill: 'none' });
+    flip.onfinish = function () {
+      contentEl.style.transform = '';
+      contentEl.style.transformOrigin = '';
+      contentEl.style.willChange = '';
+    };
+  }
+
+  function _toggleCollapse(instant) {
     const pane = document.getElementById('now-playing-pane');
     if (!pane) return;
     // 漫游时收起按钮只负责退出漫游（回到内容区），面板本身保持展开
@@ -5275,172 +6575,152 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     }
 
     if (_npDefaultView === 'fullscreen') {
-      _toggleCollapseFullscreenDefault(pane);
+      _toggleCollapseFullscreenDefault(pane, instant);
       return;
     }
 
-if (pane.classList.contains('fullscreen')) {
-pane.classList.remove('fullscreen');
-document.body.classList.remove('np-fullscreen');
-const activeTab = _activePivotTab();
-switchTab(activeTab ? activeTab.getAttribute('data-tab') : 'info', false);
-if (_videoBg) _videoBg.onFullscreenChange();
-}
-
     var isCollapsed = pane.classList.contains('collapsed');
-    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var reduced = _morphReduced() || !!instant;
 
     _clearExpandTimers();
+    _morphCancel();
+    _closeTransientPopups();
 
     var content = document.querySelector('.content-pane');
-
-    function _flipContent(firstRect, contentEl, reducedMotion) {
-      if (!contentEl || !firstRect || reducedMotion) return;
-      var lastRect = contentEl.getBoundingClientRect();
-      var scaleX = firstRect.width / lastRect.width;
-      if (Math.abs(scaleX - 1) < 0.01) return;
-      contentEl.style.transformOrigin = 'left center';
-      contentEl.style.transform = 'scaleX(' + scaleX + ')';
-      contentEl.style.willChange = 'transform';
-      contentEl.offsetHeight;
-      var flip = contentEl.animate([
-        { transform: 'scaleX(' + scaleX + ')' },
-        { transform: 'scaleX(1)' }
-      ], { duration: 200, easing: 'cubic-bezier(0.05, 0.7, 0.1, 1)', fill: 'none' });
-      flip.onfinish = function () {
-        contentEl.style.transform = '';
-        contentEl.style.transformOrigin = '';
-        contentEl.style.willChange = '';
-      };
-    }
+    var mp = els.miniPlayer;
+    var firstRect = (content && !reduced) ? content.getBoundingClientRect() : null;
 
     if (isCollapsed) {
+      // 底栏 → 侧栏：底栏壳放大成面板壳，共享元素同帧飞入侧栏位置
+      var fromMini = reduced ? null : _morphCapture('mini');
+      var miniShell = reduced ? null : _shellCapture(mp);
+
       document.body.classList.add('player-expanding');
-      var mp = els.miniPlayer;
+      document.body.classList.remove('player-collapsed');
+      pane.classList.remove('collapsed', 'fs-transitioning');
+      _syncBgActivity();
+      _flipPaneContent(firstRect, content, reduced);
 
-      var firstRect = content ? content.getBoundingClientRect() : null;
-
-      if (mp && !reduced) {
-        mp.classList.add('mini-leaving');
+      if (fromMini) {
+        _morphHideSources(fromMini, 'mini');
+        _morphShell(miniShell, pane);
+        _morphPlay(fromMini, 'pane');
+        _morphReveal(pane, ['.np-top-bar', '.np-pivot', '.np-volume', '.np-mini-info', '#np-album', '#np-more-btn', '.np-time-row', '.np-panel--queue.active', '.np-panel--lyrics.active'], 40);
       }
 
       _expandTimers.push(setTimeout(function () {
-        pane.classList.remove('collapsed');
-        document.body.classList.remove('player-collapsed');
-        pane.classList.add('expanding');
-        _syncBgActivity();
-        _flipContent(firstRect, content, reduced);
-
-        if (mp && mp.classList.contains('mini-leaving')) {
-          mp.classList.remove('mini-leaving');
-        }
-
-        _afterPaneAnimation(pane, 'np-slide-in', 700, function () {
-          document.body.classList.remove('player-expanding');
-          pane.classList.remove('expanding');
-          _resyncLyricsScroll();
-        });
-      }, 120));
+        if (mp && mp.classList.contains('mini-leaving')) mp.classList.remove('mini-leaving');
+        document.body.classList.remove('player-expanding');
+        _restoreMorphSources();
+        _resyncLyricsScroll();
+      }, reduced ? 80 : _MORPH_MS + 80));
     } else {
-      document.body.classList.add('player-collapsing');
-      pane.classList.add('collapsing');
-      var mp2 = els.miniPlayer;
+      // 侧栏（或非默认全窗）→ 底栏：面板壳缩成底栏条，共享元素飞回底栏
+      var fromPane = reduced ? null : _morphCapture('pane');
+      var paneShell = reduced ? null : _shellCapture(pane);
 
-      var firstRect2 = content ? content.getBoundingClientRect() : null;
+      if (pane.classList.contains('fullscreen')) {
+        pane.classList.remove('fullscreen');
+        document.body.classList.remove('np-fullscreen');
+        const activeTab = _activePivotTab();
+        switchTab(activeTab ? activeTab.getAttribute('data-tab') : 'info', false);
+        if (_videoBg) _videoBg.onFullscreenChange();
+      }
 
+      document.body.classList.add('player-collapsing', 'player-collapsed');
+      pane.classList.remove('collapsing');
+      pane.classList.add('collapsed');
+      _syncBgActivity();
+      _flipPaneContent(firstRect, content, reduced);
 
-      _expandTimers.push(setTimeout(function () {
-        pane.classList.add('collapsed');
-        document.body.classList.add('player-collapsed');
-        _syncBgActivity();
-        _flipContent(firstRect2, content, reduced);
-
-        if (mp2 && !reduced) {
-          mp2.classList.add('mini-entering');
-        }
-      }, 120));
+      if (fromPane) {
+        _morphHideSources(fromPane, 'pane');
+        if (mp) mp.classList.remove('mini-leaving', 'mini-entering');
+        _morphShell(paneShell, mp);
+        _morphPlay(fromPane, 'mini');
+        _morphReveal(mp, ['.mini-time-cur', '.mini-time-dur', '.mini-btn-expand', '.mini-player-progress-inline .mini-time'], 60);
+      }
 
       _expandTimers.push(setTimeout(function () {
         document.body.classList.remove('player-collapsing');
         pane.classList.remove('collapsing');
-        if (mp2 && mp2.classList.contains('mini-entering')) {
-          mp2.classList.remove('mini-entering');
-        }
-      }, 360));
+        if (mp) mp.classList.remove('is-morphing');
+        _restoreMorphSources();
+      }, reduced ? 80 : _MORPH_MS + 60));
     }
   }
 
-  function _toggleCollapseFullscreenDefault(pane) {
-    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function _toggleCollapseFullscreenDefault(pane, instant) {
+    var reduced = _morphReduced() || !!instant;
+    var mp = els.miniPlayer;
+    var content = document.querySelector('.content-pane');
     _clearExpandTimers();
+    _morphCancel();
     pane.classList.remove('expanding', 'collapsing', 'fs-transitioning');
+    _closeTransientPopups();
 
     if (pane.classList.contains('collapsed')) {
+      // 底栏 → 全窗口：底栏壳放大成全窗口面板，共享元素同帧飞入
+      var fromMini = reduced ? null : _morphCapture('mini');
+      var miniShell = reduced ? null : _shellCapture(mp);
+      var firstRect = (content && !reduced) ? content.getBoundingClientRect() : null;
+
       document.body.classList.add('player-expanding');
-      var mp = els.miniPlayer;
+      document.body.classList.remove('player-collapsed');
+      pane.classList.remove('collapsed');
+      pane.classList.add('fullscreen');
+      document.body.classList.add('np-fullscreen');
 
-      if (mp && !reduced) {
-        mp.classList.add('mini-leaving');
+      _applyContentModePanels(true);
+      _startBeatLoop();
+      _startMeshBg();
+      _flipPaneContent(firstRect, content, reduced);
+      if (_videoBg) _videoBg.onFullscreenChange();
+      if (fromMini) {
+        _morphHideSources(fromMini, 'mini');
+        _morphShell(miniShell, pane);
+        _morphPlay(fromMini, 'pane');
+        _morphReveal(pane, ['.np-top-bar', '.np-pivot', '.np-volume', '.np-mini-info', '#np-album', '#np-more-btn', '.np-time-row', '.np-panel--queue.active', '.np-panel--lyrics.active'], 40);
       }
-
-      _expandTimers.push(setTimeout(function () {
-        pane.classList.remove('collapsed');
-        document.body.classList.remove('player-collapsed');
-        pane.classList.add('fullscreen');
-        document.body.classList.add('np-fullscreen');
-        pane.classList.add('fs-transitioning');
-
-        if (mp && mp.classList.contains('mini-leaving')) {
-          mp.classList.remove('mini-leaving');
-        }
-
-        _applyContentModePanels(true);
-        _startBeatLoop();
-        _startMeshBg();
-        if (_videoBg) _videoBg.onFullscreenChange();
-        requestAnimationFrame(function () {
-          _applyContentModePanels(true);
-        });
-      }, 120));
 
       _expandTimers.push(setTimeout(function () {
         document.body.classList.remove('player-expanding');
-        pane.classList.remove('fs-transitioning');
+        _restoreMorphSources();
         _applyContentModePanels(true);
-      }, 440));
+        _resyncLyricsScroll();
+      }, reduced ? 80 : _MORPH_MS + 80));
     } else {
-      if (pane.classList.contains('theater')) {
-        _exitTheater();
-      }
+      // 全窗口 → 底栏：全窗口壳缩成底栏条，共享元素飞回底栏
+      var fromPane = reduced ? null : _morphCapture('pane');
+      var paneShell = reduced ? null : _shellCapture(pane);
+      var firstRect2 = (content && !reduced) ? content.getBoundingClientRect() : null;
 
-      document.body.classList.add('player-collapsing');
-      pane.classList.add('collapsing');
+      if (pane.classList.contains('theater')) _exitTheater();
+      document.body.classList.add('player-collapsing', 'player-collapsed');
+      pane.classList.remove('collapsing');
+      pane.classList.remove('fullscreen', 'fs-transitioning');
+      document.body.classList.remove('np-fullscreen');
+      pane.classList.add('collapsed');
 
       _applyContentModePanels(true);
       _stopBeatLoop();
       if (_videoBg) _videoBg.onFullscreenChange();
+      _syncBgActivity();
+      _flipPaneContent(firstRect2, content, reduced);
 
-      var mp2 = els.miniPlayer;
-
-      _expandTimers.push(setTimeout(function () {
-        pane.classList.remove('fullscreen');
-        document.body.classList.remove('np-fullscreen');
-        pane.classList.add('collapsed');
-        document.body.classList.add('player-collapsed');
-        _syncBgActivity();
-
-        if (mp2 && !reduced) {
-          mp2.classList.add('mini-entering');
-        }
-      }, 120));
+      if (fromPane) {
+        _morphHideSources(fromPane, 'pane');
+        _morphShell(paneShell, mp);
+        _morphPlay(fromPane, 'mini');
+        _morphReveal(mp, ['.mini-time-cur', '.mini-time-dur', '.mini-btn-expand', '.mini-player-progress-inline .mini-time'], 60);
+      }
 
       _expandTimers.push(setTimeout(function () {
         document.body.classList.remove('player-collapsing');
         pane.classList.remove('collapsing');
-        if (mp2 && mp2.classList.contains('mini-entering')) {
-          mp2.classList.remove('mini-entering');
-        }
-      }, 360));
+        if (mp) mp.classList.remove('is-morphing');
+        _restoreMorphSources();
+      }, reduced ? 80 : _MORPH_MS + 60));
     }
   }
 
@@ -5497,8 +6777,8 @@ if (_videoBg) _videoBg.onFullscreenChange();
       }
     }
     updatePivotIndicator();
-    if (tabName !== 'lyrics' && els.bgModeMenu && els.bgModeMenu.style.display !== 'none') {
-      _closeBgModeMenu();
+    if (tabName !== 'lyrics') {
+      _closeTransientPopups();
     }
     requestAnimationFrame(_resyncLyricsScroll);
   }
@@ -5536,7 +6816,7 @@ if (_videoBg) _videoBg.onFullscreenChange();
 
   function _playContentFlip(state) {
     if (!state) return;
-    var EASE = 'cubic-bezier(0.05, 0.7, 0.1, 1)';
+    var EASE = 'cubic-bezier(0.38, 1.21, 0.22, 1)';
     state.candidates.forEach(function (el) {
       if (!el) return;
       var visibleNow = window.getComputedStyle(el).display !== 'none';
@@ -5546,7 +6826,7 @@ if (_videoBg) _videoBg.onFullscreenChange();
           el.animate([
             { opacity: 0, transform: 'translateY(14px)' },
             { opacity: 1, transform: 'translateY(0)' }
-          ], { duration: 200, delay: 50, easing: EASE, fill: 'backwards' });
+          ], { duration: 220, easing: EASE, fill: 'backwards' });
         }
         return;
       }
@@ -5559,7 +6839,7 @@ if (_videoBg) _videoBg.onFullscreenChange();
       var anim = el.animate([
         { transform: 'translate(' + dx + 'px, ' + dy + 'px)' },
         { transform: 'translate(0px, 0px)' }
-      ], { duration: 260, easing: EASE, fill: 'none' });
+      ], { duration: 220, easing: EASE, fill: 'none' });
       anim.onfinish = function () { el.style.willChange = ''; };
     });
   }
@@ -5726,16 +7006,21 @@ function _updateLyricsSourceBadge() {
     if (!els.lyrics) return;
     var hasTrans = els.lyrics.querySelectorAll('.np-lyrics-trans').length > 0;
     var hasRomaji = els.lyrics.querySelectorAll('.np-lyrics-romaji').length > 0;
+    var hasFurigana = els.lyrics.querySelectorAll('.np-lyrics-ruby').length > 0;
     if (els.lyricsTransBtn) {
       els.lyricsTransBtn.style.display = hasTrans ? '' : 'none';
     }
     if (els.lyricsRomajiBtn) {
       els.lyricsRomajiBtn.style.display = hasRomaji ? '' : 'none';
     }
+    if (els.lyricsFuriganaBtn) {
+      els.lyricsFuriganaBtn.style.display = hasFurigana ? '' : 'none';
+    }
     // 工具条实际宽度随按钮隐显变化；来源标签靠它让位（32 按钮 / 4 缝 / 8 内边距）
     var panel = els.lyricsToolbar && els.lyricsToolbar.closest('.np-panel--lyrics');
     if (panel) {
-      var count = 1 + (hasTrans ? 1 : 0) + (hasRomaji ? 1 : 0) + 1 + (els.bgModeBtn ? 1 : 0);
+      var count = 1 + (hasTrans ? 1 : 0) + (hasRomaji ? 1 : 0) + (hasFurigana ? 1 : 0) +
+        1 + (els.bgModeBtn ? 1 : 0);
       panel.style.setProperty('--np-lyrics-toolbar-w', (count * 32 + (count - 1) * 4 + 8) + 'px');
     }
   }

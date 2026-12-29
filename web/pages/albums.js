@@ -116,14 +116,20 @@
     return null;
   }
 
-  /** 卡片/详情里那一行艺人：多艺人时主艺人 + 「等 N 位」。 */
+  /** 卡片/详情里那一行艺人：多艺人时主艺人 + 「等 N 位」；N 只算主艺人署名之外的艺人。 */
+  function _extraArtistCount(album, names) {
+    if (typeof album.extra_artist_count === 'number') return album.extra_artist_count;
+    return Math.max(0, (names ? names.length : 1) - 1);
+  }
+
   function _artistLabel(album) {
     var names = (album.album_artists && album.album_artists.length)
       ? album.album_artists
       : [album.album_artist];
     var primary = album.album_artist || names[0];
-    if (names.length > 1) {
-      return App.i18n.t('albums.multiArtist', { artist: primary, count: names.length, more: names.length - 1 });
+    var extra = _extraArtistCount(album, names);
+    if (extra > 0) {
+      return App.i18n.t('albums.multiArtist', { artist: primary, more: extra, count: extra + 1 });
     }
     return primary;
   }
@@ -469,8 +475,11 @@
     const artistKnown = !!albumArtist &&
       (App.state.allArtists || []).some(function (a) { return a.name === albumArtist; });
     const artistCount = (album.album_artists && album.album_artists.length) || 1;
-    const moreHtml = artistCount > 1
-      ? '<span class="detail-byline-more">' + App.i18n.t('albums.andMoreArtists', { count: artistCount, more: artistCount - 1 }) + '</span>'
+    const extraArtists = typeof album.extra_artist_count === 'number'
+      ? album.extra_artist_count
+      : Math.max(0, artistCount - 1);
+    const moreHtml = extraArtists > 0
+      ? '<span class="detail-byline-more">' + App.i18n.t('albums.andMoreArtists', { count: extraArtists + 1, more: extraArtists }) + '</span>'
       : '';
     const artistHtml = !albumArtist ? '' :
       (artistKnown

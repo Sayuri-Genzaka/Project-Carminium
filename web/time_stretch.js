@@ -132,9 +132,16 @@
 
     var srcPosAcc = 0;
     var prevInPos = 0;
+    var sourcePosAt = (typeof options.sourcePosAt === 'function') ? options.sourcePosAt : null;
     for (var f = 0; f < frameCount; f++) {
+      if (options.shouldAbort && (f & 15) === 0 && options.shouldAbort()) return new Float32Array(0);
       var inPos, HaF;
-      if (rateAt) {
+      if (sourcePosAt) {
+        // 由单调源位置函数直接给出本分析帧位置，避免逐帧速率积分舍入累积误差
+        inPos = Math.max(0, Math.round(sourcePosAt(f * Hs)));
+        HaF = Math.max(1, inPos - prevInPos);
+        prevInPos = inPos;
+      } else if (rateAt) {
         inPos = Math.round(srcPosAcc);
         HaF = Math.max(1, inPos - prevInPos);
         prevInPos = inPos;
@@ -215,7 +222,7 @@
           var dr = rr * pr + ii * pii;
           var di = ii * pr - rr * pii;
           var d2r, d2i;
-          if (rateAt) {
+          if (rateAt || sourcePosAt) {
             var cth = Math.cos(omega[p] * HaF);
             var sth = Math.sin(omega[p] * HaF);
             d2r = dr * cth + di * sth;
@@ -327,6 +334,7 @@
       return score;
     }
     while (outPos < outputFrames && inPos < frames) {
+      if (options.shouldAbort && (outPos & 65535) === 0 && options.shouldAbort()) return new Float32Array(0);
       var best = clamp(inPos, 0, Math.max(0, frames - window));
       if (!first) {
         var expected = clamp(inPos, 0, Math.max(0, frames - window));
@@ -364,13 +372,16 @@
   function stretchInterleaved(input, channels, tempo, options) {
     if (!(input && input.length) || !(channels > 0)) return new Float32Array(0);
     options = options || {};
-    // 时变速率：tempo 为函数（outFrame → 速率）或 options.rateAt 给出速率曲线。
-    if (typeof tempo === 'function' || typeof options.rateAt === 'function') {
+    // 时变速率：tempo 为函数（outFrame → 速率）、options.rateAt 或 options.sourcePosAt
+    if (typeof tempo === 'function' || typeof options.rateAt === 'function' || typeof options.sourcePosAt === 'function') {
       var opts = options;
       if (typeof tempo === 'function') {
         opts = {};
         for (var key in options) if (Object.prototype.hasOwnProperty.call(options, key)) opts[key] = options[key];
         opts.rateAt = tempo;
+      } else if (opts.sourcePosAt && !opts.rateAt) {
+        opts = {};
+        for (var key2 in options) if (Object.prototype.hasOwnProperty.call(options, key2)) opts[key2] = options[key2];
       }
       var outLen = (opts.outputFrames > 0) ? opts.outputFrames : Math.max(1, Math.round(input.length / channels));
       opts.outputFrames = outLen;

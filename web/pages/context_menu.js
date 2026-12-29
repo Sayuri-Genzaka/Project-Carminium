@@ -20,8 +20,8 @@
   let submenuDeadline = 0;
   const lastMouse = { x: 0, y: 0 };
 
-  // 人声控制只挂在正在播放页的「更多」菜单里：开关 / 人声音量 / 分离状态
-  const _vocal = { enabled: false, volume: 100, status: null };
+  // 人声控制只挂在正在播放页的「更多」菜单里：开关 / 人声音量 / 伴奏音量 / 质量偏向 / 分离状态
+  const _vocal = { enabled: false, volume: 100, instVolume: 100, quality: 'balanced', status: null };
   let _vocalUi = null;
 
   document.addEventListener('mousemove', function (e) {
@@ -140,9 +140,16 @@
       _armSubmenuHide();
     });
 
+    // ESC 分层：有对话框压在上面时让对话框自己收；菜单里先收子菜单，再收主菜单。
+    // 捕获阶段拦下并停止传播，避免同一次按键顺手把底下的剧场/全窗口也关掉。
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && overlayEl.classList.contains('open')) hide();
-    });
+      if (e.key !== 'Escape' || !overlayEl.classList.contains('open')) return;
+      if (App.utils && App.utils.hasOpenDialog && App.utils.hasOpenDialog()) return;
+      if (submenuEl && submenuEl.style.display !== 'none') _hideSubmenu();
+      else hide();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }, true);
   }
 
   function hide() {
@@ -163,11 +170,15 @@
       _hardHide();
       return;
     }
+    if (_fadeMotion()) {
+      _fadeClose();
+      return;
+    }
     _closeShell();
   }
 
   // ── 弹出动画 / 定位 ──────────────────────────────────────────────────
-  // 弹簧按 450ms 标定，**不要再按「看着太快」自行调频**——压缩时间轴会把位移
+  // 弹簧按 320ms（M3 Expressive 快档）标定；所有时间常数同步收紧，行程不变。
   // 挤进前几帧，看着像硬切。
   //
   // 展开：一条弹簧把壳从锚点处「41% 锚框短边（点按则 0）的小方块」弹到菜单框，
@@ -181,32 +192,32 @@
   var _CARD_RADIUS = _ITEM_RADIUS + _CARD_INSET;   // 卡片圆角 = 24
   var _PLATTER_IN_CONTROL = 0.41;   // 壳的起始尺寸占锚框短边的比例
   var _CORNERS_REACH_PER_WIDTH = 0.48;
-  var _CORNERS_DELAY = 0.07;
+  var _CORNERS_DELAY = 0.05;
   var _OPEN_CONTENT_BLUR = 4.0;
   var _OPEN_BLUR_BUMP = 1.9;
-  var _BLUR_BUMP_PEAK = 0.069;
+  var _BLUR_BUMP_PEAK = 0.048;
   var _BLUR_BUMP_SHARP = 2.1;
   var _UNSEEN_BLUR = 0.1;
   var _DISMISS_SCALE = 0.8;         // 无源控件收起时的最小缩放
-  var _OPEN_SECONDS = 0.45;         // 展开时长
-  var _SHRINK_SECONDS = 0.2;        // 无源控件时的收起时长
-  // 展开弹簧：mass 1、stiffness 400、阻尼比 0.754
-  var _OPEN_OMEGA = Math.sqrt(400); // ωn = √(k/m) = 20
+  var _OPEN_SECONDS = 0.32;         // 展开时长（原 0.45，收紧 0.72×）
+  var _SHRINK_SECONDS = 0.14;       // 无源控件时的收起时长（原 0.2）
+  // 展开弹簧：阻尼比 0.754，ωn 随总时长同比放宽
+  var _OPEN_OMEGA = Math.sqrt(400) / 0.72; // 27.78
   var _OPEN_ZETA = 0.754;
-  // 圆角弹簧：mass 1、stiffness 324、阻尼比 0.75
-  var _CORNERS_OMEGA = Math.sqrt(324); // 18
+  // 圆角弹簧：阻尼比 0.75
+  var _CORNERS_OMEGA = Math.sqrt(324) / 0.72; // 25
   var _CORNERS_ZETA = 0.75;
-  // 缩回源控件那条路径专用的液滴弹簧：mass 1、stiffness 165、阻尼比 0.8
-  var _DROPLET_OMEGA = Math.sqrt(165); // 12.845
+  // 缩回源控件那条路径专用的液滴弹簧：阻尼比 0.8
+  var _DROPLET_OMEGA = Math.sqrt(165) / 0.72; // 17.84
   var _DROPLET_ZETA = 0.8;
   var _DROPLET_SHARE = 0.25;        // 液滴缩到的比例
   var _DROPLET_BLEND = 28.0;        // 液滴与壳的融合距离
-  var _DROPLET_CONTENT_OUT = 0.1;   // 内容模糊淡出的时长
-  var _DROPLET_GLYPH_IN = 0.47;     // 快照亮起的时长
+  var _DROPLET_CONTENT_OUT = 0.07;  // 内容模糊淡出的时长
+  var _DROPLET_GLYPH_IN = 0.33;     // 快照亮起的时长
   var _GLYPH_UNDER_AT = 0.25;       // 小锚点下快照被吸收的进度
   var _MAX_CONTENT_BLUR = 8.0;      // 收起时内容最大模糊
   var _RIM_DEPTH = 8.0;             // 液滴内缩深度
-  var _DISMISS_SECONDS = 0.5;       // 有源控件时的收起时长
+  var _DISMISS_SECONDS = 0.34;      // 有源控件时的收起时长
 
   var _morphState = null;
   var _lastRect = null;     // 菜单最终框（视口坐标）
@@ -216,12 +227,18 @@
   var _openT = 0;           // 当前展开进度对应的时间（秒）
   var _card = null;
   var _closing = false;
+  var _fadeAnim = null;
+  var _fadeTimer = 0;
   var _ghostEl = null;      // 源控件快照（克隆节点，盖在壳上方）
   var _sourceEl = null;     // 被快照顶替的真控件
   var _sourceHiddenStyle = '';
 
   function _reducedMotion() {
     return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+  // 设置里的「减弱动画效果」单独走淡入淡出，不再跑下面那套逐帧弹簧形变。
+  function _fadeMotion() {
+    return !!(window.Motion && window.Motion.isSettingEnabled && window.Motion.isSettingEnabled());
   }
   function _shellPad() {
     return parseFloat(getComputedStyle(menuContainer).paddingLeft) || 8;
@@ -336,7 +353,7 @@
       var toCard = g.cy - g.ay;
       var dist = Math.abs(toCard);
       cy += (toCard < 0 ? -1 : 1) *
-        (Math.min(1, dist / 30) * 23 + 0.124 * dist) * _riseAndFall(t, 0.098, 3.3);
+        (Math.min(1, dist / 30) * 23 + 0.124 * dist) * _riseAndFall(t, 0.07, 3.3);
       // 液滴：从整颗控件缩到 25%，沉进卡片内圈
       var extent = 1 + (_DROPLET_SHARE - 1) * p;
       var inset = Math.max(g.aw, g.ah) * _DROPLET_SHARE / 2 + _DROPLET_BLEND + _RIM_DEPTH;
@@ -507,7 +524,17 @@
     _card = null;
   }
 
+  function _cancelFade() {
+    if (_fadeTimer) { clearTimeout(_fadeTimer); _fadeTimer = 0; }
+    if (_fadeAnim) {
+      var a = _fadeAnim;
+      _fadeAnim = null;
+      try { a.cancel(); } catch (e) { }
+    }
+  }
+
   function _hardHide() {
+    _cancelFade();
     _stopMorph();
     _dropGhost();
     overlayEl.classList.remove('open');
@@ -535,6 +562,7 @@
     _card = _buildCard(_lastRect, _lastSource);
 
     if (_reducedMotion()) { _settleOpen(); return; }
+    if (_fadeMotion()) { _fadeOpen(); return; }
 
     // 只有紧凑控件（会被菜单整个盖住）才用快照顶替；列表条目/卡片/封面被缩回时
     // 壳本身就收成它们那条形，再叠一份快照只会看到"一整行的回声"
@@ -558,6 +586,66 @@
       state.raf = requestAnimationFrame(frame);
     }
     state.raf = requestAnimationFrame(frame);
+  }
+
+  // 「减弱动画效果」下的打开：直接落位，只把菜单壳做一次透明度淡入。
+  function _fadeOpen() {
+    _stopMorph();
+    _dropGhost();
+    _cancelFade();
+    menuContainer.style.opacity = '';
+    _settleOpen();
+    if (typeof menuContainer.animate !== 'function') return;
+    var anim;
+    try {
+      anim = menuContainer.animate([
+        { opacity: 0 },
+        { opacity: 1 }
+      ], { duration: 180, easing: 'cubic-bezier(0.2, 0, 0, 1)', fill: 'none' });
+    } catch (e) { return; }
+    _fadeAnim = anim;
+    anim.finished.then(function () {
+      if (_fadeAnim === anim) _fadeAnim = null;
+    }).catch(function () {
+      if (_fadeAnim === anim) _fadeAnim = null;
+    });
+  }
+
+  // 「减弱动画效果」下的收起：菜单停在原位淡出，遮罩淡出由 CSS opacity 过渡负责。
+  function _fadeClose() {
+    _stopMorph();
+    _dropGhost();
+    // 淡入还没结束就被关掉时，从当前透明度接着淡出，别先跳回不透明。
+    var fromOpacity = 1;
+    try {
+      var cur = parseFloat(getComputedStyle(menuContainer).opacity);
+      if (isFinite(cur)) fromOpacity = cur;
+    } catch (e) { }
+    _cancelFade();
+    menuContainer.style.opacity = '';
+    menuContainer.style.transform = '';
+    menuContainer.style.transformOrigin = '';
+    _card = null;
+    _closing = true;
+    if (scrimEl) scrimEl.classList.remove('open');
+    if (typeof menuContainer.animate !== 'function') { _hardHide(); return; }
+    var anim;
+    try {
+      anim = menuContainer.animate([
+        { opacity: fromOpacity },
+        { opacity: 0 }
+      ], { duration: 180, easing: 'cubic-bezier(0.2, 0, 0, 1)', fill: 'forwards' });
+    } catch (e) { _hardHide(); return; }
+    _fadeAnim = anim;
+    var finish = function () {
+      if (_fadeAnim !== anim) return;
+      _fadeAnim = null;
+      if (_fadeTimer) { clearTimeout(_fadeTimer); _fadeTimer = 0; }
+      try { anim.cancel(); } catch (e) { }
+      _hardHide();
+    };
+    anim.finished.then(finish).catch(finish);
+    _fadeTimer = setTimeout(finish, 320);
   }
 
   // 收起（无源控件快照的路径）：
@@ -617,12 +705,12 @@
       if (_morphState !== state) return;
       var time = Math.min(duration, (now - t0) / 1000);
       // 弹簧落位后还会有轻微余振，用 easeIn 在最后 0.1s 收掉，让控件精确接管液滴
-      var ringing = 1 - _easeIn(_clamp01((time - 0.4) / 0.1));
+      var ringing = 1 - _easeIn(_clamp01((time - 0.29) / 0.07));
       var progress = 1 + (_springAt(time, _DROPLET_OMEGA, _DROPLET_ZETA) - 1) * ringing;
       var toCard = from.cy - g.ay;
       var away = toCard < 0 ? -1 : 1;
-      var dip = Math.min(0.21 * Math.abs(toCard), 22) * _riseAndFall(time, 0.072, 2.4);
-      var lift = Math.min(0.25 * Math.abs(toCard), 19) * _riseAndFall(time, 0.176, 4.9);
+      var dip = Math.min(0.21 * Math.abs(toCard), 22) * _riseAndFall(time, 0.052, 2.4);
+      var lift = Math.min(0.25 * Math.abs(toCard), 19) * _riseAndFall(time, 0.127, 4.9);
       var scale = _lerp(1, _PLATTER_IN_CONTROL * Math.min(g.aw, g.ah) / Math.max(from.w, from.h), progress);
       var beyondK = _clamp01(progress);
       var plW = Math.max(0, from.w * scale + g.beyondW * beyondK);
@@ -720,6 +808,7 @@
 
   // 每次重新打开前把壳恢复成「正常尺寸」，否则量出来的是上一场动画的临时宽高
   function _prepareShow() {
+    _cancelFade();
     _stopMorph();
     // 上一场没收干净时先把真控件还回去，别让它一直是 opacity 0
     _dropGhost();
@@ -888,11 +977,30 @@
     if (!_vocalUi) return;
     if (!_vocalUi.toggle.isConnected) { _vocalUi = null; return; }
     var volume = Math.max(0, Math.min(100, _vocal.volume));
+    var instVolume = Math.max(0, Math.min(100, _vocal.instVolume));
     _vocalUi.toggle.checked = _vocal.enabled;
     _vocalUi.slider.value = String(volume);
     _vocalUi.slider.style.setProperty('--slider-val', volume + '%');
     _vocalUi.value.textContent = volume + '%';
+    if (_vocalUi.instSlider) {
+      _vocalUi.instSlider.value = String(instVolume);
+      _vocalUi.instSlider.style.setProperty('--slider-val', instVolume + '%');
+      _vocalUi.instValue.textContent = instVolume + '%';
+    }
     _vocalUi.volumeRow.classList.toggle('is-off', !_vocal.enabled);
+    if (_vocalUi.instRow) _vocalUi.instRow.classList.toggle('is-off', !_vocal.enabled);
+    if (_vocalUi.qualityRow) _vocalUi.qualityRow.classList.toggle('is-off', !_vocal.enabled);
+    if (_vocalUi.qualityButtons) {
+      var mode = _vocal.quality || 'balanced';
+      _vocalUi.qualityButtons.forEach(function (btn) {
+        var on = btn.getAttribute('data-quality') === mode;
+        btn.classList.toggle('is-active', on);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    }
+    if (_vocalUi.qualityWarning) {
+      _vocalUi.qualityWarning.style.display = (_vocal.enabled && _vocal.quality === 'quality') ? '' : 'none';
+    }
     _vocalUi.status.textContent = _vocalStatusText();
   }
 
@@ -953,13 +1061,73 @@
       App.utils.call('set_vocal_volume', _vocal.volume);
     });
 
+    var instRow = document.createElement('div');
+    instRow.className = 'context-menu-item context-menu-vocal-volume';
+    instRow.innerHTML =
+      '<div class="context-menu-vocal-vol-head">' +
+        '<span class="material-symbols-rounded">music_note</span>' +
+        '<span class="context-menu-text">' + App.utils.esc(App.i18n.t('np.instrumentalVolume')) + '</span>' +
+        '<span class="context-menu-value context-menu-instrumental-vol-value"></span>' +
+      '</div>' +
+      '<input type="range" class="settings-slider context-menu-vocal-slider" min="0" max="100" step="1">';
+
+    var instSlider = instRow.querySelector('input');
+    var instValueEl = instRow.querySelector('.context-menu-instrumental-vol-value');
+    instRow.addEventListener('click', function (e) { e.stopPropagation(); });
+    instSlider.addEventListener('input', function () {
+      var v = parseInt(instSlider.value, 10);
+      if (!isFinite(v)) v = 100;
+      _vocal.instVolume = v;
+      instSlider.style.setProperty('--slider-val', v + '%');
+      instValueEl.textContent = v + '%';
+      if (window.__audioEngine && window.__audioEngine.setVocalInstrumentalVolume) {
+        window.__audioEngine.setVocalInstrumentalVolume(v / 100);
+      }
+    });
+    instSlider.addEventListener('change', function () {
+      App.utils.call('set_vocal_instrumental_volume', _vocal.instVolume);
+    });
+
+    var qualityRow = document.createElement('div');
+    qualityRow.className = 'context-menu-item context-menu-vocal-volume context-menu-vocal-quality';
+    qualityRow.innerHTML =
+      '<div class="context-menu-vocal-vol-head">' +
+        '<span class="material-symbols-rounded">tune</span>' +
+        '<span class="context-menu-text">' + App.utils.esc(App.i18n.t('np.vocalQuality')) + '</span>' +
+      '</div>' +
+      '<div class="context-menu-vocal-quality-opts">' +
+        '<button type="button" class="context-menu-vocal-quality-btn" data-quality="performance">' + App.utils.esc(App.i18n.t('np.vocalQuality.performance')) + '</button>' +
+        '<button type="button" class="context-menu-vocal-quality-btn" data-quality="balanced">' + App.utils.esc(App.i18n.t('np.vocalQuality.balanced')) + '</button>' +
+        '<button type="button" class="context-menu-vocal-quality-btn" data-quality="quality">' + App.utils.esc(App.i18n.t('np.vocalQuality.quality')) + '</button>' +
+      '</div>' +
+      '<div class="context-menu-vocal-quality-warning">' + App.utils.esc(App.i18n.t('np.vocalQuality.warning')) + '</div>';
+
+    var qualityButtons = Array.prototype.slice.call(qualityRow.querySelectorAll('.context-menu-vocal-quality-btn'));
+    qualityRow.addEventListener('click', function (e) { e.stopPropagation(); });
+    qualityButtons.forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        _vocal.quality = btn.getAttribute('data-quality') || 'balanced';
+        _syncVocalUi();
+        App.utils.call('set_vocal_quality_mode', _vocal.quality);
+      });
+    });
+
     frag.appendChild(toggleRow);
     frag.appendChild(volumeRow);
+    frag.appendChild(instRow);
+    frag.appendChild(qualityRow);
 
     _vocalUi = {
       toggle: toggleInput,
       slider: slider,
       value: valueEl,
+      instSlider: instSlider,
+      instValue: instValueEl,
+      instRow: instRow,
+      qualityButtons: qualityButtons,
+      qualityRow: qualityRow,
+      qualityWarning: qualityRow.querySelector('.context-menu-vocal-quality-warning'),
       status: toggleRow.querySelector('.context-menu-vocal-status'),
       volumeRow: volumeRow,
     };
@@ -980,6 +1148,9 @@
       _vocal.enabled = !!s.vocal_control;
       var v = parseInt(s.vocal_volume, 10);
       _vocal.volume = isFinite(v) ? Math.max(0, Math.min(100, v)) : 100;
+      var iv = parseInt(s.vocal_instrumental_volume, 10);
+      _vocal.instVolume = isFinite(iv) ? Math.max(0, Math.min(100, iv)) : 100;
+      _vocal.quality = (s.vocal_quality_mode === 'performance' || s.vocal_quality_mode === 'quality') ? s.vocal_quality_mode : 'balanced';
       _syncVocalUi();
     }).catch(function () { });
   }
@@ -1024,9 +1195,22 @@
     ++submenuGeneration;
     var cur = (App.nowPlaying && App.nowPlaying.getPitchSemitones)
       ? App.nowPlaying.getPitchSemitones() : 0;
+    var follow = (App.nowPlaying && App.nowPlaying.getPitchFollowSpeed)
+      ? !!App.nowPlaying.getPitchFollowSpeed() : false;
 
     var list = document.createElement('div');
     list.className = 'md-seglist context-submenu-list';
+
+    var followRow = document.createElement('div');
+    followRow.className = 'context-menu-item context-menu-vocal-pitch-follow';
+    followRow.innerHTML =
+      '<span class="material-symbols-rounded">sync_alt</span>' +
+      '<span class="context-menu-text">' + App.utils.esc(App.i18n.t('cm.pitchFollowSpeed')) + '</span>' +
+      '<label class="toggle toggle--sm context-menu-vocal-switch">' +
+        '<input type="checkbox"' + (follow ? ' checked' : '') + '>' +
+        '<div class="toggle-track"></div>' +
+        '<div class="toggle-thumb"></div>' +
+      '</label>';
 
     var row = document.createElement('div');
     row.className = 'context-menu-item context-menu-vocal-volume context-submenu-pitch';
@@ -1057,12 +1241,45 @@
       }
     });
 
+    var followInput = followRow.querySelector('input');
+    followInput.addEventListener('click', function (e) { e.stopPropagation(); });
+    followInput.addEventListener('change', function () {
+      follow = !!followInput.checked;
+      if (App.nowPlaying && App.nowPlaying.setPitchFollowSpeed) {
+        App.nowPlaying.setPitchFollowSpeed(follow);
+      }
+      var st = (App.nowPlaying && App.nowPlaying.getPitchSemitones)
+        ? App.nowPlaying.getPitchSemitones() : 0;
+      sync(st);
+    });
+    followRow.addEventListener('click', function (e) {
+      e.stopPropagation();
+      followInput.checked = !followInput.checked;
+      followInput.dispatchEvent(new Event('change'));
+    });
+
+    list.appendChild(followRow);
     list.appendChild(row);
     submenuEl.innerHTML = '';
     submenuEl.appendChild(list);
     submenuEl.style.display = 'flex';
     _cancelSubmenuHide();
     _positionSubmenu(itemEl);
+  }
+
+  function _showVocalSubmenu(itemEl) {
+    _hideSubmenu();
+    ++submenuGeneration;
+    var list = document.createElement('div');
+    list.className = 'md-seglist context-submenu-list';
+    list.appendChild(_buildVocalSection());
+    submenuEl.innerHTML = '';
+    submenuEl.appendChild(list);
+    submenuEl.style.display = 'flex';
+    _cancelSubmenuHide();
+    _positionSubmenu(itemEl);
+    _syncVocalUi();
+    _loadVocalState();
   }
 
   function _showOrderSubmenu(itemEl) {
@@ -1362,6 +1579,12 @@
         id: 'like', icon: 'favorite', text: App.i18n.t('np.like'),
         checked: !!(App.nowPlaying && App.nowPlaying.isLiked && App.nowPlaying.isLiked()),
       });
+      items.push({
+        id: 'vocal_control', icon: 'mic',
+        text: App.i18n.t('np.vocalControl'),
+        value: _vocal.enabled ? (_vocal.volume + '%') : '',
+        hasSubmenu: true, submenuType: 'vocal',
+      });
     } else {
       items.push(
         { id: 'play', icon: 'play_arrow', text: isMulti ? App.i18n.t('cm.playSelected') : App.i18n.t('cm.play'), color: 'var(--md-primary)' },
@@ -1542,6 +1765,8 @@
               _showPitchSubmenu(el);
             } else if (item.submenuType === 'order') {
               _showOrderSubmenu(el);
+            } else if (item.submenuType === 'vocal') {
+              _showVocalSubmenu(el);
             } else {
               _showPlaylistSubmenu(selectedTracks, el);
             }
@@ -1559,13 +1784,6 @@
       el.addEventListener('click', function () { runItem(item); });
       list.appendChild(el);
     });
-
-    // 人声控制放在收藏之后、曲目操作之前：属于播放控制，不与文件操作混在一起
-    if (isNp) {
-      var vocalAnchor = list.querySelector(
-        '[data-item-id="add_to_playlist"], [data-item-id="view_artwork"], [data-item-id="copy_path"]');
-      list.insertBefore(_buildVocalSection(), vocalAnchor || null);
-    }
 
     // 正在播放页的入口就在曲目信息旁，再放一遍封面/标题纯属重复
     if (!isNp) list.insertBefore(header, list.firstChild);
@@ -1641,10 +1859,13 @@
 
     var albumName = album.album || App.i18n.t('common.unknownAlbum');
     var albumArtist = album.album_artist || App.i18n.t('common.unknownArtist');
-    // 合并出来的专辑：主艺人 + 「等 N 位」，别只写主艺人让人以为菜单漏了曲子。
+    // 合并出来的专辑：主艺人 + 「等 N 位」，N 只算主艺人署名之外的艺人。
     var artistCount = (album.album_artists && album.album_artists.length) || 1;
-    if (artistCount > 1 && album.album_artist) {
-      albumArtist = App.i18n.t('albums.multiArtist', { artist: album.album_artist, count: artistCount, more: artistCount - 1 });
+    var extraArtists = typeof album.extra_artist_count === 'number'
+      ? album.extra_artist_count
+      : Math.max(0, artistCount - 1);
+    if (extraArtists > 0 && album.album_artist) {
+      albumArtist = App.i18n.t('albums.multiArtist', { artist: album.album_artist, more: extraArtists, count: extraArtists + 1 });
     }
 
     header.innerHTML =
@@ -2002,6 +2223,14 @@
     if (s.vocal_volume !== undefined) {
       var v = parseInt(s.vocal_volume, 10);
       if (isFinite(v)) _vocal.volume = Math.max(0, Math.min(100, v));
+    }
+    if (s.vocal_instrumental_volume !== undefined) {
+      var iv = parseInt(s.vocal_instrumental_volume, 10);
+      if (isFinite(iv)) _vocal.instVolume = Math.max(0, Math.min(100, iv));
+    }
+    if (s.vocal_quality_mode !== undefined) {
+      _vocal.quality = (s.vocal_quality_mode === 'performance' || s.vocal_quality_mode === 'quality')
+        ? s.vocal_quality_mode : 'balanced';
     }
     if (!_vocal.enabled) _vocal.status = null;
     _syncVocalUi();

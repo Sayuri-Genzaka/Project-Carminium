@@ -1,7 +1,8 @@
 'use strict';
 /*
- * AutoMix 过渡渲染服务（主进程侧）：管理一个 worker_thread，把渲染请求
- * 排队/去重后交给 automix_render_worker.js。渲染纯计算、无 IO，单线程即可。
+ * AutoMix 过渡渲染服务（主进程侧）：单 worker_thread 串行渲染。
+ * 支持按 renderId 去重与取消：取消正在执行的渲染时终止当前 worker（CPU 立即停），
+ * 旧 worker 的迟到 exit/error 事件不会误清新 worker 引用。
  */
 const path = require('path');
 const { Worker } = require('worker_threads');
@@ -28,7 +29,7 @@ class AutomixRenderService {
     }
     const w = new Worker(WORKER_PATH, { stdio: 'ignore' });
     w.on('message', (msg) => {
-      if (!msg) return;
+      if (!msg || this._worker !== w) return;
       if (msg.id === '__ready') return;
       const job = this._pending.get(msg.id);
       if (!job) return;
@@ -39,13 +40,21 @@ class AutomixRenderService {
       this._scheduleIdle();
     });
     w.on('error', (e) => {
+      if (this._worker !== w) return;
       this._log('render worker error: ' + e.message);
       this._pending.forEach((job) => job.reject(e));
       this._pending.clear();
       this._worker = null;
     });
     w.on('exit', () => {
-      if (this._worker === w) this._worker = null;
+      if (this._worker === w) {
+        this._worker = null;
+        if (this._pending.size) {
+          const err = new Error('render worker exited');
+          this._pending.forEach((job) => job.reject(err));
+          this._pending.clear();
+        }
+      }
     });
     if (w.unref) w.unref();
     this._worker = w;
@@ -59,33 +68,59 @@ class AutomixRenderService {
     this._idleTimer = setTimeout(() => {
       this._idleTimer = null;
       if (this._pending.size > 0 || !this._worker) return;
-      try { this._worker.terminate(); } catch {  }
+      const w = this._worker;
       this._worker = null;
+      try { w.terminate(); } catch {  }
     }, IDLE_WORKER_TIMEOUT_MS);
     if (this._idleTimer.unref) this._idleTimer.unref();
   }
 
   render(payload) {
-    return new Promise((resolve, reject) => {
-      if (!payload) { resolve(null); return; }
-      let w;
-      try {
-        w = this._ensureWorker();
-      } catch (e) {
-        reject(e);
-        return;
+    if (!payload) return Promise.resolve(null);
+    const renderId = typeof payload.renderId === 'string' ? payload.renderId : '';
+    if (renderId) {
+      for (const job of this._pending.values()) {
+        if (job.renderId === renderId) return job.promise;
       }
-      const id = 'r' + (++this._seq);
-      this._pending.set(id, { resolve, reject });
-      try {
-        if (w.ref) w.ref();
-        w.postMessage({ id, type: 'render', payload });
-      } catch (e) {
-        this._pending.delete(id);
-        if (this._pending.size === 0 && w.unref) w.unref();
-        reject(e);
-      }
-    });
+    }
+
+    let w;
+    try {
+      w = this._ensureWorker();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+
+    const id = 'r' + (++this._seq);
+    let resolveP, rejectP;
+    const promise = new Promise((resolve, reject) => { resolveP = resolve; rejectP = reject; });
+    this._pending.set(id, { resolve: resolveP, reject: rejectP, renderId: renderId, promise: promise });
+    try {
+      if (w.ref) w.ref();
+      w.postMessage({ id, type: 'render', payload });
+    } catch (e) {
+      this._pending.delete(id);
+      if (this._pending.size === 0 && w.unref) w.unref();
+      rejectP(e);
+    }
+    return promise;
+  }
+
+  cancel(renderId) {
+    if (!renderId) return false;
+    let found = false;
+    for (const job of this._pending.values()) {
+      if (job.renderId === renderId) { found = true; break; }
+    }
+    if (!found) return false;
+    if (this._idleTimer) { clearTimeout(this._idleTimer); this._idleTimer = null; }
+    const w = this._worker;
+    this._worker = null;
+    const err = new Error('render cancelled');
+    this._pending.forEach((job) => job.reject(err));
+    this._pending.clear();
+    if (w) { try { w.terminate(); } catch (_) {} }
+    return true;
   }
 }
 

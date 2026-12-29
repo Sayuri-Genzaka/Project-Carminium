@@ -265,6 +265,7 @@ class TaskbarLyricsController {
     if (!s) {
       return {
         enabled: false,
+        reduceMotion: false,
         position: 'auto',
         autoMaxWidth: true,
         autoAdjust: false,
@@ -286,6 +287,7 @@ class TaskbarLyricsController {
     const colorMode = String(s.get('taskbar_lyrics_color_mode', 'taskbar'));
     return {
       enabled: s.get('taskbar_lyrics', false) === true,
+      reduceMotion: s.get('reduce_motion', false) === true,
       position: ['left', 'right', 'auto'].includes(position) ? position : 'auto',
       autoMaxWidth: s.get('taskbar_lyrics_auto_max_width', true) !== false,
       autoAdjust: s.get('taskbar_lyrics_auto_adjust_occupied_space', false) === true,
@@ -313,7 +315,7 @@ class TaskbarLyricsController {
     } catch {
       return;
     }
-    if (!Object.keys(data).some((k) => k.startsWith('taskbar_lyrics') || k === 'ui_font' || k === 'custom_font_enabled')) return;
+    if (!Object.keys(data).some((k) => k.startsWith('taskbar_lyrics') || k === 'ui_font' || k === 'custom_font_enabled' || k === 'reduce_motion')) return;
 
     this._cfg = this._readConfig();
     if (!this._cfg.enabled) {
@@ -493,6 +495,7 @@ class TaskbarLyricsController {
         isLight,
       },
       config: {
+        reduceMotion: cfg.reduceMotion,
         colorMode: cfg.colorMode,
         showBackground: cfg.showBackground,
         doubleLine: cfg.doubleLine,

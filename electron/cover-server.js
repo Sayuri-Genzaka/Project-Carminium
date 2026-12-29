@@ -200,6 +200,9 @@ class CoverHTTPServer {
       } else if (pathname.startsWith('/video/')) {
         const encodedPath = pathname.slice('/video/'.length);
         this._handleVideo(req, res, encodedPath, method);
+      } else if (pathname.startsWith('/dynamic-cover/')) {
+        const trackId = decodeURIComponent(pathname.slice('/dynamic-cover/'.length));
+        this._handleDynamicCover(req, res, trackId, method);
       } else if (pathname.startsWith('/subsonic/cover/')) {
         const raw = decodeURIComponent(pathname.slice('/subsonic/cover/'.length));
         this._handleSubsonicCover(req, res, raw, method);
@@ -350,12 +353,8 @@ class CoverHTTPServer {
     const reqSize = (size && size !== 'max' && size !== 'original') ? parseInt(size, 10) : 300;
 
     try {
-      const { proxyRequest } = require('./subsonic');
-      const { body, contentType } = await proxyRequest(
-        cfg.server_url, cfg.username, cfg.password,
-        'getCoverArt', { id: coverId, size: reqSize },
-        cfg.protocol_mode || 'subsonic', 30.0
-      );
+      const { proxyRemoteCover } = require('./media_servers');
+      const { body, contentType } = await proxyRemoteCover(cfg, coverId, reqSize, 30.0);
 
       if (body && (contentType || '').startsWith('image/')) {
         this._library.writeSubsonicCoverCache(serverId, coverId, body, size);
@@ -711,6 +710,70 @@ class CoverHTTPServer {
     return [serverId, subsonicId];
   }
 
+  setDynamicCoverService(service) {
+    this._dynamicCoverService = service || null;
+  }
+
+  async _handleDynamicCover(req, res, trackId, method) {
+    const svc = this._dynamicCoverService;
+    if (!svc) {
+      this._sendError(res, 404);
+      return;
+    }
+    let result = null;
+    try {
+      result = await svc.resolve(trackId);
+    } catch (e) {
+      result = null;
+    }
+    if (!result || !result.available || !result.path || !fs.existsSync(result.path)) {
+      this._sendError(res, 404);
+      return;
+    }
+    let stat;
+    try {
+      stat = fs.statSync(result.path);
+    } catch (e) {
+      this._sendError(res, 404);
+      return;
+    }
+    const fileSize = stat.size;
+    const headers = {
+      'Content-Type': 'video/mp4',
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, max-age=300',
+      'Access-Control-Allow-Origin': '*',
+    };
+    if (method === 'HEAD') {
+      this._sendHeaders(res, 200, Object.assign({ 'Content-Length': fileSize }, headers));
+      return;
+    }
+    const rangeHeader = req.headers['range'];
+    if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+      try {
+        const spec = rangeHeader.slice(6);
+        const dash = spec.indexOf('-');
+        let start = dash > 0 ? parseInt(spec.slice(0, dash), 10) : 0;
+        let end = dash >= 0 && spec.slice(dash + 1) ? parseInt(spec.slice(dash + 1), 10) : fileSize - 1;
+        if (!isFinite(start) || start < 0) start = 0;
+        if (!isFinite(end) || end >= fileSize) end = fileSize - 1;
+        if (start > end || start >= fileSize) {
+          this._sendError(res, 416);
+          return;
+        }
+        const len = end - start + 1;
+        this._sendHeaders(res, 206, Object.assign({
+          'Content-Length': len,
+          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        }, headers));
+        this._sendFileRange(res, result.path, start, len);
+        return;
+      } catch (e) { }
+    }
+    this._sendHeaders(res, 200, Object.assign({ 'Content-Length': fileSize }, headers));
+    this._sendFileRange(res, result.path, 0, fileSize);
+  }
+
   _handleSubsonicCover(req, res, raw, method) {
     const parsed = this._parseSubsonicPath(raw);
     if (!parsed) {
@@ -749,12 +812,8 @@ class CoverHTTPServer {
     const reqSize = (size && size !== 'max' && size !== 'original') ? parseInt(size, 10) : 300;
 
     try {
-      const { proxyRequest } = require('./subsonic');
-      const { body, contentType } = await proxyRequest(
-        cfg.server_url, cfg.username, cfg.password,
-        'getCoverArt', { id: coverId, size: reqSize },
-        cfg.protocol_mode || 'subsonic', 30.0
-      );
+      const { proxyRemoteCover } = require('./media_servers');
+      const { body, contentType } = await proxyRemoteCover(cfg, coverId, reqSize, 30.0);
 
       if (body && (contentType || '').startsWith('image/')) {
         this._library.writeSubsonicCoverCache(serverId, coverId, body, size);
@@ -858,94 +917,145 @@ class CoverHTTPServer {
       } catch (e) {  }
     }
 
-    const { SubsonicClient } = require('./subsonic');
-    const client = new SubsonicClient(
-      cfg.server_url, cfg.username, cfg.password,
-      cfg.protocol_mode || 'subsonic', 120.0
-    );
-    const streamUrl = client._buildUrl('stream', { id: subsonicId, maxBitRate: 0 });
+    const { createRemoteClient } = require('./media_servers');
+    const client = createRemoteClient(cfg, 120.0);
+
+    let streamUrls = [];
+    try {
+      streamUrls = await client.getStreamUrls(subsonicId, 0);
+    } catch (e) {
+      streamUrls = [];
+    }
+    if (!streamUrls || streamUrls.length === 0) {
+      this._sendError(res, 502, 'Remote stream URL unavailable');
+      return;
+    }
 
     let writer = null;
     let completed = false;
     let upstreamRes = null;
-
-    const lib = streamUrl.startsWith('https:') ? require('https') : require('http');
-    const proxyReq = lib.request(streamUrl, {
-      headers: {
-        'User-Agent': 'Carminium/1.0',
-        'Accept-Encoding': 'identity',
-        'Connection': 'close',
-        ...(req.headers.range ? { Range: req.headers.range } : {}),
-      },
-    }, (upstream) => {
-      upstreamRes = upstream;
-      const contentType = upstream.headers['content-type'] || 'audio/mpeg';
-      const contentLength = upstream.headers['content-length'];
-
-      const headers = {
-        'Content-Type': contentType,
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        'Access-Control-Allow-Origin': '*',
-      };
-      if (contentLength) headers['Content-Length'] = contentLength;
-
-      if (method === 'HEAD') {
-        this._sendHeaders(res, upstream.statusCode >= 400 ? 502 : 200, headers);
-        upstream.destroy();
-        return;
-      }
-
-      if (upstream.statusCode >= 400) {
-        this._sendError(res, 502, 'Subsonic stream failed');
-        upstream.destroy();
-        return;
-      }
-
-      // 边转发边落盘：只有完整收到上游数据才会转正，中断则丢弃分片。
-      if (cache) {
-        writer = cache.startWrite(sid, subsonicId, contentType, contentLength);
-      }
-
-      this._sendHeaders(res, upstream.statusCode === 206 ? 206 : 200, headers);
-      upstream.on('data', (chunk) => {
-        if (writer) {
-          const ok = writer.write(chunk);
-          if (ok === false) {
-            upstream.pause();
-            writer.onDrain(() => upstream.resume());
-          }
-        }
-        if (!res.write(chunk)) {
-          upstream.pause();
-          res.once('drain', () => upstream.resume());
-        }
-      });
-      upstream.on('end', () => {
-        completed = true;
-        if (writer) writer.finish();
-        res.end();
-      });
-      upstream.on('error', () => {
-        if (writer) writer.abort();
-        try { res.end(); } catch {  }
-      });
-    });
+    let proxyReq = null;
 
     res.on('close', () => {
       if (completed) return;
       if (writer) writer.abort();
       try { if (upstreamRes && !upstreamRes.destroyed) upstreamRes.destroy(); } catch { /* 忽略 */ }
-      try { if (!proxyReq.destroyed) proxyReq.destroy(); } catch { /* 忽略 */ }
+      try { if (proxyReq && !proxyReq.destroyed) proxyReq.destroy(); } catch { /* 忽略 */ }
     });
 
-    proxyReq.on('error', () => {
+    const opened = await this._openRemoteStream(streamUrls, req.headers.range, 120000);
+    if (!opened) {
+      if (!res.headersSent) this._sendError(res, 502, 'Remote stream failed');
+      return;
+    }
+    proxyReq = opened.req;
+    upstreamRes = opened.res;
+    const upstream = upstreamRes;
+
+    const contentType = upstream.headers['content-type'] || 'audio/mpeg';
+    const contentLength = upstream.headers['content-length'];
+
+    const headers = {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      'Access-Control-Allow-Origin': '*',
+    };
+    if (contentLength) headers['Content-Length'] = contentLength;
+
+    if (method === 'HEAD') {
+      this._sendHeaders(res, 200, headers);
+      try { upstream.destroy(); } catch { /* 忽略 */ }
+      return;
+    }
+
+    // 边转发边落盘：只有完整收到上游数据才会转正，中断则丢弃分片。
+    if (cache) {
+      writer = cache.startWrite(sid, subsonicId, contentType, contentLength);
+    }
+
+    this._sendHeaders(res, upstream.statusCode === 206 ? 206 : 200, headers);
+    upstream.on('data', (chunk) => {
+      if (writer) {
+        const ok = writer.write(chunk);
+        if (ok === false) {
+          upstream.pause();
+          writer.onDrain(() => upstream.resume());
+        }
+      }
+      if (!res.write(chunk)) {
+        upstream.pause();
+        res.once('drain', () => upstream.resume());
+      }
+    });
+    upstream.on('end', () => {
+      completed = true;
+      if (writer) writer.finish();
+      res.end();
+    });
+    upstream.on('error', () => {
       if (writer) writer.abort();
-      try { this._sendError(res, 502, 'Subsonic stream failed'); } catch {  }
+      try { res.end(); } catch { /* 忽略 */ }
     });
-    proxyReq.setTimeout(120000, () => {
-      proxyReq.destroy(new Error('timeout'));
+  }
+
+  /**
+   * 依次尝试候选直链（含重定向跟随），返回第一个 2xx/206 的 { req, res }。
+   */
+  _openRemoteStream(urls, range, timeoutMs) {
+    const requestOnce = (urlStr, redirects) => new Promise((resolve) => {
+      let url;
+      try { url = new URL(urlStr); } catch { resolve(null); return; }
+      const lib = url.protocol === 'https:' ? require('https') : require('http');
+      const tlsOpts = url.protocol === 'https:' ? { rejectUnauthorized: false } : {};
+      let req;
+      try {
+        req = lib.request({
+          hostname: url.hostname,
+          port: url.port || (url.protocol === 'https:' ? 443 : 80),
+          path: url.pathname + url.search,
+          method: 'GET',
+          headers: {
+            'User-Agent': 'Carminium/1.0',
+            'Accept-Encoding': 'identity',
+            'Connection': 'close',
+            ...(range ? { Range: range } : {}),
+          },
+          ...tlsOpts,
+        }, (resp) => {
+          const status = resp.statusCode;
+          if ([301, 302, 303, 307, 308].includes(status) && resp.headers.location && redirects < 4) {
+            let loc = String(resp.headers.location);
+            if (loc.startsWith('/')) loc = `${url.protocol}//${url.host}${loc}`;
+            else if (!/^https?:\/\//i.test(loc)) loc = new URL(loc, urlStr).href;
+            try { resp.resume(); } catch { /* 忽略 */ }
+            requestOnce(loc, redirects + 1).then(resolve);
+            return;
+          }
+          if (status >= 400) {
+            try { resp.resume(); } catch { /* 忽略 */ }
+            resolve(null);
+            return;
+          }
+          resolve({ req, res: resp });
+        });
+      } catch {
+        resolve(null);
+        return;
+      }
+      req.on('error', () => resolve(null));
+      req.setTimeout(timeoutMs, () => {
+        try { req.destroy(new Error('timeout')); } catch { /* 忽略 */ }
+      });
+      req.end();
     });
-    proxyReq.end();
+
+    return (async () => {
+      for (const urlStr of urls) {
+        const opened = await requestOnce(urlStr, 0);
+        if (opened) return opened;
+      }
+      return null;
+    })();
   }
 
   _proxySubsonicStreamForTrack(req, res, track, method) {

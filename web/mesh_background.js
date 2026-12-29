@@ -1166,6 +1166,7 @@
       this.contextLost = false;
       this.albumRequestId = 0;
       this.albumLoadController = null;
+      this._albumSource = null;
       this.lastImageData = undefined;
       this.lastFrameTime = 0;
       this.frameTime = 0;
@@ -1184,6 +1185,7 @@
       this.isNoCover = true;
       this.meshStates = [];
       this._disposed = false;
+      this._released = false;
 
       this._tick = this.onTick.bind(this);
       this._onContextLost = this.onContextLost.bind(this);
@@ -1283,18 +1285,31 @@
       this.fbo = null;
       this.fboTexture = null;
       this.currentSize = { x: 0, y: 0 };
+      // 上下文丢失会一并作废程序/缓冲区，恢复后必须重建；
+      // 即使仍处于主动释放期间也要先建好，否则 resume() 后无可用的着色器。
       this.initializeGLResources();
       this.lastFrameTime = performance.now();
+      if (this._released) {
+        this.lastImageData = undefined;
+        this.isNoCover = true;
+        return;
+      }
       this.isNoCover = !this.lastImageData;
       if (this.lastImageData) {
         this.meshStates.push(this.createMeshState(this.lastImageData));
+        this.requestTick();
+      } else if (this._albumSource) {
+        // 后台/释放期间上下文丢失时，恢复时 setAlbum 会被 contextLost 拦下，资源丢失后
+        // 又没人再发起加载；这里用记住的封面源重新加载，避免回来时背景一直空白。
+        this.setAlbum(this._albumSource);
+      } else {
+        this.requestTick();
       }
-      this.requestTick();
     }
 
     onTick(tickTime) {
       this.tickHandle = 0;
-      if (this.paused) return;
+      if (this.paused || this._released) return;
       if (this._disposed) return;
       if (this.contextLost) return;
 
@@ -1459,13 +1474,14 @@
     }
 
     requestTick() {
-      if (this._disposed) return;
+      if (this._disposed || this._released) return;
       if (this.tickHandle === 0) {
         this.tickHandle = requestAnimationFrame(this._tick);
       }
     }
 
     onResize(width, height) {
+      if (this._released) return;
       this.targetSize.x = Math.ceil(width);
       this.targetSize.y = Math.ceil(height);
       this.requestTick();
@@ -1473,6 +1489,7 @@
 
     setRenderScale(scale) {
       this.renderScale = scale;
+      if (this._released) return;
       this.onResize(
         this.canvas.clientWidth * window.devicePixelRatio * this.renderScale,
         this.canvas.clientHeight * window.devicePixelRatio * this.renderScale
@@ -1493,6 +1510,48 @@
       this.requestTick();
     }
 
+    /**
+     * 真正释放与视口等大的 GPU 表面和网格纹理，仅保留 WebGL 上下文/小程序。
+     * 被视频背景遮挡、窗口隐藏或处于不透明模式时调用；下次可见时 resume() 重建。
+     */
+    releaseResources() {
+      if (this._disposed || this._released) return;
+      this._released = true;
+      this.paused = true;
+      if (this.tickHandle) {
+        cancelAnimationFrame(this.tickHandle);
+        this.tickHandle = 0;
+      }
+      this.albumRequestId++;
+      if (this.albumLoadController) {
+        try { this.albumLoadController.abort(); } catch (e) {  }
+        this.albumLoadController = null;
+      }
+      this._deleteSurfaceResources();
+      this.lastImageData = undefined;
+      this.isNoCover = true;
+      this.currentSize.x = 0;
+      this.currentSize.y = 0;
+      this.targetSize.x = 0;
+      this.targetSize.y = 0;
+      if (this.canvas.width !== 1 || this.canvas.height !== 1) {
+        this.canvas.width = 1;
+        this.canvas.height = 1;
+      }
+    }
+
+    _deleteSurfaceResources() {
+      var gl = this.gl;
+      if (!gl) return;
+      for (var i = 0; i < this.meshStates.length; i++) {
+        try { this.meshStates[i].mesh.dispose(); } catch (e) {  }
+        try { this.meshStates[i].texture.dispose(); } catch (e) {  }
+      }
+      this.meshStates = [];
+      if (this.fbo) { gl.deleteFramebuffer(this.fbo); this.fbo = null; }
+      if (this.fboTexture) { gl.deleteTexture(this.fboTexture); this.fboTexture = null; }
+    }
+
     pause() {
       if (this.tickHandle) {
         cancelAnimationFrame(this.tickHandle);
@@ -1503,6 +1562,19 @@
 
     resume() {
       if (this._disposed) return;
+      if (this._released) {
+        this._released = false;
+        this.paused = false;
+        this.isNoCover = true;
+        this.lastFrameTime = performance.now();
+        this.lastTickTime = 0;
+        this.onResize(
+          Math.max(1, this.canvas.clientWidth * window.devicePixelRatio * this.renderScale),
+          Math.max(1, this.canvas.clientHeight * window.devicePixelRatio * this.renderScale)
+        );
+        this.requestTick();
+        return;
+      }
       if (!this.paused) {
         this.requestTick();
         return;
@@ -1527,9 +1599,11 @@
       if (this.albumLoadController) this.albumLoadController.abort();
       var loadController = new AbortController();
       this.albumLoadController = loadController;
+      var hasSource = !(albumSource === undefined || albumSource === null ||
+        (typeof albumSource === 'string' && albumSource.trim().length === 0));
+      this._albumSource = hasSource ? albumSource : null;
 
-      if (albumSource === undefined || albumSource === null ||
-          (typeof albumSource === 'string' && albumSource.trim().length === 0)) {
+      if (!hasSource) {
         this.isNoCover = true;
         this.lastImageData = undefined;
         return;
@@ -1656,6 +1730,7 @@
 
     dispose() {
       this._disposed = true;
+      this._released = true;
       if (this.albumLoadController) this.albumLoadController.abort();
       if (this.observer) this.observer.disconnect();
       this.canvas.removeEventListener('webglcontextlost', this._onContextLost);
@@ -1667,13 +1742,8 @@
       if (this.mainProgram) this.mainProgram.dispose();
       if (this.quadProgram) this.quadProgram.dispose();
       if (this.quadBuffer) this.gl.deleteBuffer(this.quadBuffer);
-      if (this.fbo) this.gl.deleteFramebuffer(this.fbo);
-      if (this.fboTexture) this.gl.deleteTexture(this.fboTexture);
-      for (var i = 0; i < this.meshStates.length; i++) {
-        this.meshStates[i].mesh.dispose();
-        this.meshStates[i].texture.dispose();
-      }
-      this.meshStates = [];
+      this._deleteSurfaceResources();
+      this.lastImageData = undefined;
     }
   }
 

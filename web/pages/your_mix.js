@@ -309,6 +309,16 @@
 
 
   var _mixTypeConfig = {
+    signature: { icon: 'auto_awesome', label: 'yourMix.recommendBadge' },
+    liked: { icon: 'favorite', label: 'yourMix.recommendBadge' },
+    rediscover: { icon: 'history', label: 'yourMix.recommendBadge' },
+    decade: { icon: 'calendar_today', label: 'yourMix.recommendBadge' },
+    time: { icon: 'schedule', label: 'yourMix.recommendBadge' },
+    fresh: { icon: 'new_releases', label: 'yourMix.recommendBadge' },
+    blend: { icon: 'graphic_eq', label: 'yourMix.recommendBadge' },
+    b_side: { icon: 'library_music', label: 'yourMix.recommendBadge' },
+    short: { icon: 'schedule', label: 'yourMix.recommendBadge' },
+    deep: { icon: 'album', label: 'yourMix.recommendBadge' },
     artist:  { icon: 'person', label: 'yourMix.typeArtist' },
     genre:   { icon: 'graphic_eq', label: 'yourMix.typeGenre' },
     album:   { icon: 'album', label: 'yourMix.typeAlbum' },
@@ -318,20 +328,27 @@
 
   function _coverUrlsFromTracks(tracks, size) {
     if (!tracks || !window.coverUrl) return [];
-    for (var i = 0; i < tracks.length; i++) {
+    var covers = [];
+    var seen = {};
+    for (var i = 0; i < tracks.length && covers.length < 6; i++) {
       var t = tracks[i];
-      if (t && t.has_cover) return [window.coverUrl(t.id, size || 512)];
+      if (!t || !t.has_cover) continue;
+      // 同一张专辑只取一次，让多封面拼版真正呈现合集里的不同作品。
+      var key = t.album ? String(t.album) + '|' + String(t.album_artist || t.artist || '') : String(t.id);
+      if (seen[key]) continue;
+      seen[key] = true;
+      covers.push(window.coverUrl(t.id, size || 512));
     }
-    return [];
+    return covers;
   }
 
   function _buildMixArt(mix, size) {
     var covers = _coverUrlsFromTracks(mix && mix.tracks, size);
     if (mix && mix.type === 'artist' && mix.name && window.artistImageUrl) {
-      var aurl = window.artistImageUrl(mix.name);
-      if (aurl) covers = [aurl];
+      var aurl = window.artistImageUrl(mix.artist || mix.name);
+      if (aurl) covers.unshift(aurl);
     }
-    return App.utils.playlistArt({ seed: (mix && mix.name) || '', covers: covers });
+    return App.utils.playlistArt({ seed: (mix && mix.name) || '', covers: covers, layout: 'auto' });
   }
 
   function _renderDailyMix() {
@@ -344,8 +361,8 @@
       return;
     }
 
-    _mixes.slice(_heroTookLeadMix ? 1 : 0).forEach(function (mix, i) {
-      rail.appendChild(_buildMixCard(_mixPick(mix), i === 0 ? 'ym-card--lg' : (i === 1 ? 'ym-card--md' : '')));
+    _mixes.slice(_heroTookLeadMix ? 1 : 0).forEach(function (mix) {
+      rail.appendChild(_buildMixCard(_mixPick(mix)));
     });
     if (_heroTookLeadMix && _mixes.length === 1) {
       _hideSection('ym-daily-mix-section');
@@ -366,8 +383,9 @@
         type: 'explore',
         name: exName,
         tracks: _exploreData.tracks,
+        subtitle: _exploreData.subtitle || '',
         coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 512),
-        mix: { type: 'explore', name: exName, tracks: _exploreData.tracks }
+        mix: { type: 'explore', name: exName, subtitle: _exploreData.subtitle || '', tracks: _exploreData.tracks }
       });
     }
     var recs = _recommendations || [];
@@ -385,6 +403,7 @@
     }
 
     var shown = picks.slice(0, 5);
+    host.classList.toggle('ym-hero--few', shown.length < 5);
     var solo = shown.length === 1;
     var featured = shown.length >= 5;
     shown.forEach(function (p, idx) {
@@ -401,6 +420,7 @@
     return {
       type: m.type,
       name: m.name,
+      subtitle: m.subtitle || '',
       tracks: m.tracks || [],
       coverHTML: _buildMixArt(m, 512),
       mix: m
@@ -408,13 +428,14 @@
   }
 
   function _recommendPick(r) {
-    var fakeMix = { name: r.name, type: 'genre', tracks: r.tracks || [] };
+    var fakeMix = { name: r.name, type: 'recommend', tracks: r.tracks || [] };
     return {
       type: 'recommend',
       name: r.name,
+      subtitle: r.subtitle || '',
       tracks: r.tracks || [],
       coverHTML: _buildMixArt(fakeMix, 512),
-      mix: { type: 'genre', name: r.name, tracks: r.tracks || [] }
+      mix: { type: 'recommend', name: r.name, subtitle: r.subtitle || '', tracks: r.tracks || [] }
     };
   }
 
@@ -446,7 +467,7 @@
         </button>
       </div>
       <div class="ym-card-text">
-        <p class="ym-card-name">${App.utils.esc(pick.name)}</p>
+        <p class="ym-card-name" title="${App.utils.esc(pick.name)}">${App.utils.esc(pick.name)}</p>
         <p class="ym-card-meta">
           <span class="ym-card-type"><span class="material-symbols-rounded">${cfg.icon}</span>${App.i18n.t(cfg.label)}</span>
           <span class="ym-card-sep">·</span>
@@ -506,8 +527,9 @@
       type: 'explore',
       name: exName,
       tracks: _exploreData.tracks,
+      subtitle: _exploreData.subtitle || '',
       coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 512),
-      mix: { type: 'explore', name: exName, tracks: _exploreData.tracks }
+      mix: { type: 'explore', name: exName, subtitle: _exploreData.subtitle || '', tracks: _exploreData.tracks }
     }));
     _syncRail('ym-explore-rail');
   }
@@ -525,8 +547,8 @@
       return;
     }
 
-    rest.forEach(function (rec, i) {
-      rail.appendChild(_buildMixCard(_recommendPick(rec), i === 0 ? 'ym-card--lg' : (i === 1 ? 'ym-card--md' : '')));
+    rest.forEach(function (rec) {
+      rail.appendChild(_buildMixCard(_recommendPick(rec)));
     });
     _syncRail('ym-recommend-rail');
   }
@@ -547,6 +569,7 @@
     var tracks = mix.tracks || [];
     var cfg = _mixTypeConfig[mix.type] || { icon: 'auto_awesome', label: 'yourMix.exploreBadge' };
     var coverHTML = _buildMixArt(mix, 512);
+    var detailSub = (mix.subtitle ? mix.subtitle + ' · ' : '') + App.i18n.t('music.trackCount', { count: tracks.length });
 
     container.innerHTML = `
       <div class="ym-mix-detail-page">
@@ -560,7 +583,7 @@
               ${App.i18n.t(cfg.label)}
             </span>
             <h1 class="ym-mix-detail-title">${App.utils.esc(mix.name)}</h1>
-            <p class="ym-mix-detail-sub">${App.i18n.t('music.trackCount', { count: tracks.length })}</p>
+            <p class="ym-mix-detail-sub">${App.utils.esc(detailSub)}</p>
             <div class="ym-mix-detail-actions">
               <button class="detail-play-btn" id="ym-mix-detail-play">
                 <span class="material-symbols-rounded">play_arrow</span>${App.i18n.t('yourMix.play')}

@@ -887,20 +887,20 @@ class NativeRenderer extends EventEmitter {
   resumeDecoders() {}
 
   restartMainDecoder(positionMs) {
-    if (!this._currentFilePath || this._webAudioBrowserDecode || !this._decoder) return false;
+    if (!this._currentFilePath || this._webAudioBrowserDecode || !this._decoder) return 0;
     const wasPlaying = this._playing;
     this._cancelPreroll();
     if (!this._dummyMode) {
       try { _f.ca_stop(); } catch { /* 忽略 */ }
     }
     this._clearNativeBuffer();
-    this._startMainDecoder(this._currentFilePath, positionMs);
+    const streamId = this._startMainDecoder(this._currentFilePath, positionMs);
     if (wasPlaying) {
       this._playing = true;
       this._paused = false;
       this._startWithPreroll(this.PREROLL_MS);
     }
-    return true;
+    return streamId || this._currentStreamId || 0;
   }
 
   async play(onStarted) {

@@ -20,7 +20,7 @@ body.tray-body {
   padding: 18px;
   background: transparent !important;
   opacity: 0;
-  transition: opacity 110ms cubic-bezier(0.2, 0, 0, 1);
+  transition: opacity var(--motion-effects-fast);
   user-select: none;
   cursor: default;
   -webkit-app-region: no-drag;
@@ -45,7 +45,7 @@ body.tray-body.is-shown {
   width: 300px;
   transform: scale(0.97);
   transform-origin: 50% 100%;
-  transition: transform 120ms cubic-bezier(0.2, 0, 0, 1);
+  transition: transform var(--motion-spatial-fast);
 }
 body.tray-body.is-shown .tray-shell {
   transform: scale(1);
@@ -130,7 +130,7 @@ body.tray-body.is-shown .tray-shell {
   pointer-events: none;
 }
 .tray-progress-wrap .np-progress-fill {
-  transition: width 240ms linear;
+  transition: width 200ms linear;
 }
 
 /* 无曲目时的占位封面 */

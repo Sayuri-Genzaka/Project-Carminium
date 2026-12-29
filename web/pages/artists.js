@@ -115,7 +115,9 @@
     // 亚克力模式下不做视差：照片的底部渐隐是挂在图片自己身上的（跟着图走），
     // 一旦位移，盒子的下缘就会切断一块还没化开的不透明画面 → 一道硬边。
     // 玻璃模式里照片老老实实跟着页面滚，渐隐始终落在盒子底边，接缝自然。
-    if (document.documentElement.classList.contains('acrylic-window')) {
+    // 减弱动画效果下同理：照片固定在原位，只随页面正常滚动。
+    if (document.documentElement.classList.contains('acrylic-window') ||
+        (window.Motion && typeof window.Motion.isReduced === 'function' && window.Motion.isReduced())) {
       if (_heroImgEl.style.transform) _heroImgEl.style.transform = '';
       if (_heroToneEl && _heroToneEl.style.transform) _heroToneEl.style.transform = '';
       return;
@@ -154,6 +156,12 @@
       }, { passive: true });
     }
     _heroParallaxTick();
+  }
+
+  if (window.Motion && typeof window.Motion.onChange === 'function') {
+    window.Motion.onChange(function () {
+      if (_heroImgEl) _heroParallaxSchedule();
+    });
   }
 
   function _imageUrl(name) {

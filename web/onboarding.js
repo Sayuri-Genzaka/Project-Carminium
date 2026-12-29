@@ -232,7 +232,12 @@
   function _prev() { if (_current > 0) { _current--; _renderStep(); } }
 
   function _finish() {
-    App.utils.call('save_settings', JSON.stringify({ onboarding_complete: true })).then(function () {
+    var p = App.utils.call('save_settings', JSON.stringify({ onboarding_complete: true }));
+    // 首次安装的用户刚走完引导，把当前版本记为已看过 What's New，避免下次启动再弹一次
+    if (App.whatsNew && App.whatsNew.markCurrentSeen) {
+      p = p.then(function () { return App.whatsNew.markCurrentSeen(); });
+    }
+    p.then(function () {
       _close();
     }).catch(function () { _close(); });
   }
@@ -571,7 +576,12 @@
     });
     servers.forEach(function (s) {
       var lastSync = s.last_sync ? (App.utils.formatDate ? App.utils.formatDate(s.last_sync) : '') : _t('folders.notSynced');
-      var protocolLabel = s.protocol_mode === 'opensubsonic' ? 'OpenSubsonic' : 'Subsonic';
+      var kindLabels = {
+        subsonic: 'Subsonic', opensubsonic: 'OpenSubsonic',
+        airsonic: 'Airsonic', gonic: 'Gonic', lms: 'LMS',
+        jellyfin: 'Jellyfin', emby: 'Emby',
+      };
+      var protocolLabel = kindLabels[s.protocol_mode || 'subsonic'] || 'Subsonic';
       html +=
         '<div class="folder-row subsonic-server-row">' +
           '<span class="folder-icon-badge folder-icon-badge--cloud"><span class="material-symbols-rounded folder-icon">cloud</span></span>' +
@@ -713,6 +723,7 @@
       { bind: 'wasapi_exclusive',    key: 'settings.wasapiExclusive', apply: function (v) { _applyWasapiExclusive(v); } },
       { bind: 'eq_enabled',          key: 'settings.eq',              apply: function (v) { var ae = window.__audioEngine; if (ae) ae.setEqEnabled(v); } },
       { bind: 'dynamic_bass',        key: 'settings.dynamicBass',     apply: function (v) { var ae = window.__audioEngine; if (ae) ae.setDynamicBass(v); } },
+      { bind: 'vbe_enabled',         key: 'settings.vbe',             apply: function (v) { var ae = window.__audioEngine; if (ae) ae.setVirtualBass(v); } },
       { bind: 'compressor_enabled',  key: 'settings.compressor',      apply: function (v) { var ae = window.__audioEngine; if (ae) ae.setCompressorEnabled(v); } },
       { bind: 'vocal_enhance',       key: 'settings.vocalEnhance',    apply: function (v) { var ae = window.__audioEngine; if (ae) ae.setVocalEnhance(v); } },
     ];

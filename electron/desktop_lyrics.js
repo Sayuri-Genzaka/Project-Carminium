@@ -44,6 +44,7 @@ const SUB_GAP_RATIO = 0.06;
 
 const SETTING_KEYS = [
   'desktop_lyrics',
+  'reduce_motion',
   'desktop_lyrics_font_size',
   'desktop_lyrics_align',
   'desktop_lyrics_double_line',
@@ -179,6 +180,7 @@ class DesktopLyricsController {
     if (!s) {
       return {
         enabled: false,
+        reduceMotion: false,
         fontSize: 40,
         align: 'left',
         doubleLine: true,
@@ -204,6 +206,7 @@ class DesktopLyricsController {
 
     return {
       enabled: s.get('desktop_lyrics', false) === true,
+      reduceMotion: s.get('reduce_motion', false) === true,
       fontSize: _clampInt(s.get('desktop_lyrics_font_size', 40), FONT_MIN, FONT_MAX, 40),
       // 主窗歌词默认左对齐（居中排版是可选设置），桌面歌词跟它保持一致。
       align: ['left', 'center', 'right'].includes(align) ? align : 'left',
@@ -680,6 +683,7 @@ class DesktopLyricsController {
     return {
       type: 'state',
       config: {
+        reduceMotion: cfg.reduceMotion,
         fontSize: cfg.fontSize,
         lyricsFontFamily: cfg.lyricsFontFamily,
         uiFontFamily: cfg.uiFontFamily,

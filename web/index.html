@@ -8,8 +8,22 @@
 
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="m3e_loading.css">
+  <link rel="stylesheet" href="reduced_motion.css">
 </head>
 <body>
+  <div class="cold-start" id="cold-start" role="status" aria-live="polite">
+    <div class="cold-start-brand">
+      <img class="cold-start-logo" id="cold-start-logo" src="logo.svg" alt="">
+      <span class="cold-start-name" data-app-name>Project Carminium</span>
+    </div>
+    <div class="cold-start-loader" aria-hidden="true">
+      <svg class="cold-shape cold-shape--1" viewBox="0 0 1 1" focusable="false"><path d="M1 .5C1 .7761 .7761 1 .5 1C.2239 1 0 .7761 0 .5C0 .2239 .2239 0 .5 0C.7761 0 1 .2239 1 .5Z"/></svg>
+      <svg class="cold-shape cold-shape--2" viewBox="0 0 1 1" focusable="false"><path d="M.6383 .0222C.8531 -.0711 1.0711 .1469 .9778 .3617L.9624 .3972C.9339 .4628 .9339 .5372 .9624 .6028L.9778 .6383C1.0711 .8531 .8531 1.0711 .6383 .9778L.6028 .9624C.5372 .9339 .4628 .9339 .3972 .9624L.3617 .9778C.1469 1.0711 -.0711 .8531 .0222 .6383L.0376 .6028C.0661 .5372 .0661 .4628 .0376 .3972L.0222 .3617C-.0711 .1469 .1469 -.0711 .3617 .0222L.3972 .0376C.4628 .0661 .5372 .0661 .6028 .0376L.6383 .0222Z"/></svg>
+      <svg class="cold-shape cold-shape--3" viewBox="0 0 1 1" focusable="false"><path d="M.2662 .1259C.4341 -.042 .7062 -.042 .8741 .1259C1.042 .2938 1.042 .5659 .8741 .7338L.7338 .8741C.5659 1.042 .2938 1.042 .1259 .8741C-.042 .7062 -.042 .4341 .1259 .2662L.2662 .1259Z"/></svg>
+      <svg class="cold-shape cold-shape--4" viewBox="0 0 1 1" focusable="false"><path d="M1 .5375C1 .6772 1 .7471 .9781 .8025C.9463 .8828 .8828 .9463 .8025 .9781C.7471 1 .6772 1 .5375 1H.4625C.3228 1 .2529 1 .1975 .9781C.1172 .9463 .0537 .8828 .0219 .8025C0 .7471 0 .6772 0 .5375L0 .4625C0 .3228 0 .2529 .0219 .1975C.0537 .1172 .1172 .0537 .1975 .0219C.2529 0 .3228 0 .4625 0L.5375 0C.6772 0 .7471 0 .8025 .0219C.8828 .0537 .9463 .1172 .9781 .1975C1 .2529 1 .3228 1 .4625V.5375Z"/></svg>
+    </div>
+  </div>
+
   <svg class="md-shape-defs" aria-hidden="true" focusable="false">
     <defs>
       <clipPath id="md-shape-cookie12" clipPathUnits="objectBoundingBox"><path d="M0.5 0.00515C0.52561 0.00515 0.55123 0.01546 0.57001 0.03608C0.59493 0.06343 0.6335 0.07376 0.66875 0.06254C0.7219 0.04561 0.7781 0.07805 0.79001 0.13255C0.79792 0.16869 0.82615 0.19693 0.8623 0.20483C0.91679 0.21675 0.94923 0.27294 0.93231 0.32609C0.92108 0.36135 0.93142 0.39992 0.95877 0.42484C1 0.4624 1 0.52729 0.95877 0.56485C0.93142 0.58978 0.92108 0.62834 0.93231 0.6636C0.94923 0.71675 0.91679 0.77294 0.8623 0.78486C0.82615 0.79277 0.79792 0.821 0.79001 0.85715C0.7781 0.91164 0.7219 0.94408 0.66875 0.92716C0.6335 0.91593 0.59493 0.92626 0.57001 0.95361C0.53244 0.99485 0.46756 0.99485 0.42999 0.95361C0.40507 0.92626 0.3665 0.91593 0.33125 0.92716C0.2781 0.94408 0.2219 0.91164 0.20999 0.85715C0.20208 0.821 0.17385 0.79277 0.1377 0.78486C0.08321 0.77294 0.05077 0.71675 0.06769 0.6636C0.07892 0.62834 0.06858 0.58978 0.04123 0.56485C0 0.52729 0 0.4624 0.04123 0.42484C0.06858 0.39992 0.07892 0.36135 0.06769 0.32609C0.05077 0.27294 0.08321 0.21675 0.1377 0.20483C0.17385 0.19693 0.20208 0.16869 0.20999 0.13255C0.2219 0.07805 0.2781 0.04561 0.33125 0.06254C0.3665 0.07376 0.40507 0.06343 0.42999 0.03608C0.44877 0.01546 0.47439 0.00515 0.5 0.00515Z"/></clipPath>
@@ -57,6 +71,7 @@
     </div>
 
     <nav class="nav-drawer" id="nav-drawer" aria-label="主导航">
+      <div class="nav-scroll" id="nav-scroll">
       <div class="nav-section nav-main">
         <button class="nav-item" data-page="your_mix" id="nav-your-mix" data-i18n-aria-label="nav.yourMix">
           <span class="nav-indicator">
@@ -107,10 +122,28 @@
           </span>
           <span class="nav-label" data-i18n="nav.liked">喜爱</span>
         </button>
-        <button class="nav-item nav-item-desktop-only nav-has-submenu" id="nav-playlists" data-i18n-aria-label="nav.playlists" aria-haspopup="menu" aria-expanded="false">
+        <!-- 「展开菜单」模式才出现：点开后的浮层歌单面板在 body 尾部（#nav-playlists-menu） -->
+        <button class="nav-item nav-item-desktop-only nav-playlists-nav-item" id="nav-playlists-btn" data-i18n-aria-label="nav.playlists" aria-haspopup="menu" aria-expanded="false">
           <span class="nav-indicator" id="nav-playlists-indicator"></span>
           <span class="nav-label" data-i18n="nav.playlists">歌单</span>
         </button>
+      </div>
+
+      <!-- 歌单区（「铺在侧边栏」模式）：歌单直接列在侧栏里；窄侧栏只留形状图标（悬停显示名称），宽侧栏显示名称；不显示曲目数量；导入/新建用 M3 圆形描边图标按钮 -->
+      <section class="nav-playlists" id="nav-playlists" data-i18n-aria-label="nav.playlists" aria-label="歌单">
+        <div class="nav-playlists-head">
+          <span class="nav-playlists-title" data-i18n="nav.playlists">歌单</span>
+          <div class="nav-playlists-actions">
+            <button class="nav-playlist-action" id="nav-playlist-add" data-playlist-action="add" type="button" data-i18n-title="cm.newPlaylist" data-i18n-aria-label="cm.newPlaylist" aria-label="新建歌单">
+              <span class="material-symbols-rounded">add</span>
+            </button>
+            <button class="nav-playlist-action" id="nav-playlist-import" data-playlist-action="import" type="button" data-i18n-title="nav.importPlaylists" data-i18n-aria-label="nav.importPlaylists" aria-label="导入">
+              <span class="material-symbols-rounded">cloud_download</span>
+            </button>
+          </div>
+        </div>
+        <div class="nav-playlists-list" id="nav-playlists-list"></div>
+      </section>
       </div>
 
       <div class="nav-drawer-handle" id="nav-drawer-handle" aria-hidden="true"></div>
@@ -138,6 +171,8 @@
         <div class="np-bg-tint" aria-hidden="true"></div>
         <canvas class="np-bg-pixels" id="np-bg-pixels" aria-hidden="true"></canvas>
         <div class="np-bg-shapes" id="np-bg-shapes" aria-hidden="true"></div>
+        <!-- 「漫游」背景（nomand_background.js）：Paper Shaders 的封面图像效果，仅在背景模式选「漫游」时显示 -->
+        <div class="np-bg-nomand-layer" id="np-bg-nomand"></div>
       </div>
 
       <!-- Logo 彩蛋：点击标题栏 Logo 后铺满全窗口的 Logo 画面。
@@ -148,6 +183,7 @@
         <div class="np-osu-logo" id="np-osu-logo">
           <div class="np-osu-ripple" id="np-osu-ripple" aria-hidden="true"></div>
           <div class="np-osu-art" id="np-osu-art" aria-hidden="true"></div>
+          <div class="np-osu-flash" id="np-osu-flash" aria-hidden="true"></div>
         </div>
       </div>
 
@@ -185,6 +221,10 @@
             <div class="split-dropdown-item" id="btn-theater">
               <span class="material-symbols-rounded">crop_free</span>
               <span data-i18n="np.fullScreen">全屏视图</span>
+            </div>
+            <div class="split-dropdown-item" id="btn-cast">
+              <span class="material-symbols-rounded">cast</span>
+              <span data-i18n="np.cast">投屏</span>
             </div>
           </div>
         </div>
@@ -316,6 +356,9 @@
             <button class="np-lyrics-tool-btn active" id="np-lyrics-romaji-btn" data-i18n-title="np.toggleRomaji" data-i18n-aria-label="np.toggleRomaji">
               <span class="material-symbols-rounded">abc</span>
             </button>
+            <button class="np-lyrics-tool-btn active" id="np-lyrics-furigana-btn" data-i18n-title="np.toggleFurigana" data-i18n-aria-label="np.toggleFurigana">
+              <span class="material-symbols-rounded">text_fields</span>
+            </button>
             <button class="np-lyrics-tool-btn" id="np-lyrics-settings-btn" data-i18n-title="np.lyricsSettings" data-i18n-aria-label="np.lyricsSettings">
               <span class="material-symbols-rounded">tune</span>
             </button>
@@ -334,6 +377,12 @@
               <span class="material-symbols-rounded">auto_awesome</span>
               <span class="np-bg-mode-option-label" data-i18n="np.bgMode.material">材料美学</span>
               <span class="material-symbols-rounded np-bg-mode-check">check</span>
+            </button>
+            <button class="np-bg-mode-option" data-mode="nomand" role="menuitemradio" aria-checked="false" aria-expanded="false" type="button">
+              <span class="material-symbols-rounded">explore</span>
+              <span class="np-bg-mode-option-label" data-i18n="np.bgMode.nomand">漫游</span>
+              <span class="material-symbols-rounded np-bg-mode-check">check</span>
+              <span class="material-symbols-rounded np-bg-mode-expand">chevron_right</span>
             </button>
             <button class="np-bg-mode-option" data-mode="solid" role="menuitemradio" aria-checked="false" type="button">
               <span class="material-symbols-rounded">circle</span>
@@ -507,23 +556,64 @@
 
   </div>
 
-  <div class="nav-submenu mdx" id="nav-playlists-submenu" role="menu" data-i18n-aria-label="nav.playlists" aria-label="歌单" hidden>
-    <div class="nav-submenu-actions">
-      <button class="nav-submenu-action nav-submenu-action--primary" id="nav-playlist-add" type="button" data-i18n-title="cm.newPlaylist">
-        <span class="material-symbols-rounded">add</span>
-        <span class="nav-submenu-action-label" data-i18n="cm.newPlaylist">新建歌单</span>
-      </button>
-      <button class="nav-submenu-action" id="nav-playlist-import" type="button" data-i18n-title="playlist.importFromServer">
-        <span class="material-symbols-rounded">cloud_download</span>
-        <span class="nav-submenu-action-label" data-i18n="nav.importPlaylists">导入</span>
+  <!-- 「展开菜单」模式：点侧栏「歌单」按钮弹出的浮层歌单面板（列表只显示形状 + 名称，不显示曲目数） -->
+  <div class="nav-submenu mdx nav-playlists-panel" id="nav-playlists-menu" role="menu" data-i18n-aria-label="nav.playlists" aria-label="歌单" hidden>
+    <div class="nav-playlists-panel-head">
+      <span class="nav-playlists-panel-title" data-i18n="nav.playlists">歌单</span>
+      <div class="nav-playlists-actions nav-playlists-actions--row">
+        <button class="nav-playlist-action" data-playlist-action="add" type="button" data-i18n-title="cm.newPlaylist" data-i18n-aria-label="cm.newPlaylist" aria-label="新建歌单">
+          <span class="material-symbols-rounded">add</span>
+        </button>
+        <button class="nav-playlist-action" data-playlist-action="import" type="button" data-i18n-title="nav.importPlaylists" data-i18n-aria-label="nav.importPlaylists" aria-label="导入">
+          <span class="material-symbols-rounded">cloud_download</span>
+        </button>
+      </div>
+    </div>
+    <div class="md-seglist nav-submenu-body" id="nav-playlists-menu-list"></div>
+  </div>
+
+  <div class="np-bg-mode-submenu mdx" id="np-bg-mode-submenu" role="menu" data-i18n-aria-label="settings.nomandBgEffect.label" aria-hidden="true">
+    <div class="np-bg-mode-submenu-header">
+      <span class="material-symbols-rounded np-bg-mode-submenu-heading-icon">explore</span>
+      <span class="np-bg-mode-submenu-title" data-i18n="np.bgMode.nomand">漫游</span>
+      <button class="np-bg-mode-submenu-close" id="np-bg-mode-submenu-close" type="button" data-i18n-aria-label="common.close" data-i18n-title="common.close">
+        <span class="material-symbols-rounded">close</span>
       </button>
     </div>
-    <div class="nav-submenu-body" id="nav-playlists-list"></div>
+    <div class="md-seglist np-bg-mode-submenu-list">
+      <button class="np-bg-mode-sub-option" data-effect="dithering" role="menuitemradio" aria-checked="false" type="button">
+        <span class="np-bg-mode-sub-icon" data-effect="dithering" aria-hidden="true"></span>
+        <span class="np-bg-mode-sub-label" data-i18n="settings.nomandBgEffect.dithering">像素画</span>
+        <span class="material-symbols-rounded np-bg-mode-sub-check">check</span>
+      </button>
+      <button class="np-bg-mode-sub-option" data-effect="halftone-dots" role="menuitemradio" aria-checked="false" type="button">
+        <span class="np-bg-mode-sub-icon" data-effect="halftone-dots" aria-hidden="true"></span>
+        <span class="np-bg-mode-sub-label" data-i18n="settings.nomandBgEffect.halftoneDots">半调网点</span>
+        <span class="material-symbols-rounded np-bg-mode-sub-check">check</span>
+      </button>
+      <button class="np-bg-mode-sub-option" data-effect="fluted-glass" role="menuitemradio" aria-checked="false" type="button">
+        <span class="np-bg-mode-sub-icon" data-effect="fluted-glass" aria-hidden="true"></span>
+        <span class="np-bg-mode-sub-label" data-i18n="settings.nomandBgEffect.flutedGlass">纹理玻璃</span>
+        <span class="material-symbols-rounded np-bg-mode-sub-check">check</span>
+      </button>
+      <button class="np-bg-mode-sub-option" data-effect="lens-distortion" role="menuitemradio" aria-checked="false" type="button">
+        <span class="np-bg-mode-sub-icon" data-effect="lens-distortion" aria-hidden="true"></span>
+        <span class="np-bg-mode-sub-label" data-i18n="settings.nomandBgEffect.lensDistortion">镜头畸变</span>
+        <span class="material-symbols-rounded np-bg-mode-sub-check">check</span>
+      </button>
+      <button class="np-bg-mode-sub-option" data-effect="paper-texture" role="menuitemradio" aria-checked="false" type="button">
+        <span class="np-bg-mode-sub-icon" data-effect="paper-texture" aria-hidden="true"></span>
+        <span class="np-bg-mode-sub-label" data-i18n="settings.nomandBgEffect.paperTexture">纸张纹理</span>
+        <span class="material-symbols-rounded np-bg-mode-sub-check">check</span>
+      </button>
+    </div>
   </div>
 
   <script src="app_identity.js"></script>
 
   <script src="bridge.js"></script>
+
+  <script src="motion.js"></script>
 
   <script src="titlebar.js"></script>
 
@@ -543,8 +633,10 @@
   <script src="pages/card_color.js"></script>
   <script src="pages/context_menu.js"></script>
   <script src="mesh_background.js"></script>
-  <script src="material_aesthetics.js"></script>
-  <script src="pages/now_playing.js"></script>
+    <script src="material_aesthetics.js"></script>
+    <script src="vendor/paper_shaders.js"></script>
+    <script src="nomand_background.js"></script>
+    <script src="pages/now_playing.js"></script>
   <script src="pages/roam.js"></script>
   <script src="pages/your_mix.js"></script>
   <script src="pages/yearly_report.js"></script>
@@ -559,6 +651,7 @@
   <script src="pages/playlists.js"></script>
   <script src="pages/settings.js"></script>
   <script src="pages/about.js"></script>
+  <script src="pages/update.js"></script>
 
   <script src="format_detector.js"></script>
   <script src="audio_buffer_cache.js"></script>
@@ -587,7 +680,11 @@
 
   <script src="onboarding.js"></script>
 
+  <script src="whats_new.js"></script>
+
   <script src="title_alias.js"></script>
+
+  <script src="pages/cast.js"></script>
 
   <script src="app.js"></script>
 </body>

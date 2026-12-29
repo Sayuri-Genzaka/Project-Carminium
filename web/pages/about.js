@@ -11,6 +11,8 @@
   var GITLAB_REPO = 'https://gitlab.com/Seirai-Haraguchi/carminium';
   var AMLL_REPO = 'https://github.com/amll-dev/applemusic-like-lyrics';
   var M3_SHAPES_REPO = 'https://github.com/androidx/androidx/tree/androidx-main/graphics/graphics-shapes';
+  var FOLIA_REPO = 'https://github.com/chthollyphile/folia-major';
+  var PAPER_SHADERS_REPO = 'https://github.com/paper-design/shaders';
 
   var CHEVRON_SVG = '<svg class="about-chevron" viewBox="0 0 24 24" width="20" height="20">' +
     '<path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z" fill="currentColor"/></svg>';
@@ -90,13 +92,6 @@
         '</div>' +
 
         '<div class="md-seglist">' +
-          '<div class="settings-row about-action-row" id="about-check-update">' +
-            '<div class="settings-row-body">' +
-              '<p class="settings-row-label" data-i18n="about.checkUpdate">检查更新</p>' +
-              '<p class="settings-row-sub about-update-sub" id="about-update-sub" hidden></p>' +
-            '</div>' +
-            '<div class="settings-row-trailing">' + CHEVRON_SVG + '</div>' +
-          '</div>' +
           '<div class="settings-row about-action-row" id="about-release">' +
             '<div class="settings-row-body"><p class="settings-row-label" data-i18n="about.viewRelease">查看 Release</p></div>' +
             '<div class="settings-row-trailing">' + CHEVRON_SVG + '</div>' +
@@ -149,6 +144,20 @@
             '<span class="settings-row-body">' +
               '<span class="settings-row-label">Material Shapes (AndroidX graphics-shapes)</span>' +
               '<span class="settings-row-sub" data-i18n="about.license.shapes"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
+          '<a class="settings-row about-action-row about-link-card" href="' + FOLIA_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">Folia (folia-major)</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.folia"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
+          '<a class="settings-row about-action-row about-link-card" href="' + PAPER_SHADERS_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">Paper Shaders (@paper-design/shaders)</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.paperShaders"></span>' +
             '</span>' +
             '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
           '</a>' +
@@ -212,6 +221,13 @@
     if (release) {
       release.addEventListener('click', function () {
         window.open(GITHUB_RELEASES, '_blank');
+      });
+    }
+
+    var whatsNew = container.querySelector('#about-whats-new');
+    if (whatsNew) {
+      whatsNew.addEventListener('click', function () {
+        if (App.whatsNew && App.whatsNew.showCurrent) App.whatsNew.showCurrent();
       });
     }
 

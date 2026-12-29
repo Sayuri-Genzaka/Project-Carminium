@@ -508,6 +508,10 @@
 
     document.documentElement.setAttribute('data-theme', next.theme === 'light' ? 'light' : 'dark');
 
+    if (window.Motion && next.reduceMotion !== undefined) {
+      window.Motion.setSetting(!!next.reduceMotion);
+    }
+
     var palette = next.palette || null;
     if (palette) {
       for (var key in palette) {

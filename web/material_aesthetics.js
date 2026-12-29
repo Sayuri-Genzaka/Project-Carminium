@@ -27,6 +27,14 @@
     return SIN_TABLE[(((a * SIN_SCALE) | 0) + (SIN_N >> 2)) & (SIN_N - 1)];
   }
 
+  // 设置里的「减弱动画效果」或系统 prefers-reduced-motion 任一开启：只画静止帧。
+  function prefersReducedMotion() {
+    try {
+      if (window.Motion && typeof window.Motion.isReduced === 'function') return !!window.Motion.isReduced();
+      return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) { return false; }
+  }
+
   // 4x4 Bayer 有序抖动阈值（0..1）
   var BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
   var BAYER_TH = new Float32Array(16);
@@ -176,7 +184,7 @@
       this._needResize = true;
       this._lastCanvasOpacity = -1;
       this._lastCanvasTransform = '';
-      this._reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      this._reduced = prefersReducedMotion();
 
       // 解析主题颜色用的探针与 1x1 画布
       this._probe = document.createElement('span');
@@ -216,6 +224,7 @@
     start() {
       if (this._running) return;
       this._running = true;
+      this._reduced = prefersReducedMotion();
       this._lastT = 0;
       this._lastPixelT = 0;
       this._needResize = true;
@@ -255,6 +264,26 @@
     setBeat(volume) {
       var v = +volume || 0;
       this._beat = v < 0 ? 0 : (v > 1 ? 1 : v);
+    }
+
+    // 开关在运行中切换：打开时停在当前配色/构图的静止帧，关闭时重启循环。
+    setReduced(on) {
+      on = !!on;
+      if (this._reduced === on) return;
+      this._reduced = on;
+      if (!this._running) return;
+      if (on) {
+        if (this._raf) {
+          cancelAnimationFrame(this._raf);
+          this._raf = 0;
+        }
+        this._drawPixels();
+        this._updateShapes(0);
+      } else {
+        this._lastT = 0;
+        this._lastPixelT = 0;
+        if (!this._raf) this._raf = requestAnimationFrame(this._tick);
+      }
     }
 
     dispose() {
@@ -435,7 +464,7 @@
         el.style.height = size.toFixed(2) + 'vmin';
         el.style.color = 'var(' + role + ')';
         el.style.opacity = opacity.toFixed(3);
-        el.style.setProperty('--np-shape-delay', Math.round(s * 55) + 'ms');
+        el.style.setProperty('--np-shape-delay', Math.round(s * 24) + 'ms');
         el.innerHTML = shapeSvg(def, halftone);
         host.appendChild(el);
         this._shapes.push({

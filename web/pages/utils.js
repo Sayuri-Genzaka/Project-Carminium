@@ -342,10 +342,36 @@
   // 取色规范版本：'2021'（Material You 原始规范）或 '2025'（Material 3 Expressive）。
   // 2021 沿用原先的 HSL 近似实现以保持既有观感；2025 走 HCT 精确实现
   // （web/color/color_spec.js），两者可随时切换。
+  var _themeRequestToken = 0;
+  var _themeSeq = 0;
+  var _pendingThemeKey = '';
+  var _themeCache = new Map();
+  var THEME_CACHE_MAX = 24;
+
+  function _rememberTheme(key, entry) {
+    if (_themeCache.has(key)) _themeCache.delete(key);
+    _themeCache.set(key, entry);
+    while (_themeCache.size > THEME_CACHE_MAX) {
+      _themeCache.delete(_themeCache.keys().next().value);
+    }
+  }
+
+  function _cancelThemeRequest() {
+    _themeRequestToken++;
+    var key = _pendingThemeKey;
+    _pendingThemeKey = '';
+    if (key && window.__electronAPI && window.__electronAPI.invoke) {
+      try {
+        var p = window.__electronAPI.invoke('cancel_color_theme', key);
+        if (p && p.catch) p.catch(function () { });
+      } catch (_) { }
+    }
+    return _themeRequestToken;
+  }
+
   utils.applyDynamicTheme = function(rgb, scheme, spec) {
-    _applyThemeVars(rgb, scheme, spec);
-    // 托盘菜单是独立窗口，拿不到这里的 <html> 内联变量：每次重算都把结果推给主进程
-    utils.pushThemePalette(rgb);
+    var deferred = _applyThemeVars(rgb, scheme, spec);
+    if (!deferred) utils.pushThemePalette(rgb);
   };
 
   // 把当前内联的 --md-* 令牌打包发给主进程（托盘弹出菜单 / 桌面歌词用）。
@@ -373,6 +399,7 @@
   function _applyThemeVars(rgb, scheme, spec) {
     var root = document.documentElement;
     if (!rgb) {
+      _cancelThemeRequest();
       var props = [
         '--md-primary', '--md-on-primary', '--md-primary-container', '--md-on-primary-container',
         '--md-secondary', '--md-on-secondary', '--md-secondary-container', '--md-on-secondary-container',
@@ -393,7 +420,7 @@
       // 回到基线配色时也要推一次：否则托盘菜单/桌面歌词会一直停在
       // 上一张封面的取色上（主窗自己已经切回 CSS 基线了）。
       utils.pushThemePalette(null, true);
-      return;
+      return false;
     }
 
     var schemeName = scheme || (window.App && App.state && App.state.colorScheme) || 'tonal_spot';
@@ -402,6 +429,52 @@
 
     if (specVersion === '2025' && window.AppColorSpec) {
       var isDarkTheme = root.getAttribute('data-theme') === 'dark';
+      var cacheKey = rgb.join(',') + '|' + schemeName + '|' + (isDarkTheme ? 'd' : 'l');
+      var cached = _themeCache.get(cacheKey);
+      if (cached) {
+        _cancelThemeRequest();
+        _themeCache.delete(cacheKey);
+        _themeCache.set(cacheKey, cached);
+        AppColorSpec.apply(cached.main, root, '');
+        AppColorSpec.apply(cached.vd, root, '-vd');
+        return false;
+      }
+
+      var invoke = window.__electronAPI && window.__electronAPI.invoke;
+      if (invoke) {
+        var token = _cancelThemeRequest();
+        var key = 'theme-' + (++_themeSeq);
+        _pendingThemeKey = key;
+        Promise.resolve(invoke('compute_color_theme', {
+          requestKey: key,
+          rgb: rgb,
+          scheme: schemeName,
+          isDark: isDarkTheme,
+        })).then(function (res) {
+          if (token !== _themeRequestToken) return;
+          if (_pendingThemeKey === key) _pendingThemeKey = '';
+          var mainRoles = res && res.main ? res.main : null;
+          var vdRoles = res && res.vd ? res.vd : mainRoles;
+          if (!mainRoles) {
+            try {
+              mainRoles = AppColorSpec.generate(rgb,
+                { variant: schemeName, isDark: isDarkTheme, spec: '2025' });
+              vdRoles = isDarkTheme ? mainRoles : AppColorSpec.generate(rgb,
+                { variant: schemeName, isDark: true, spec: '2025' });
+            } catch (_) { return; }
+          }
+          _rememberTheme(cacheKey, { main: mainRoles, vd: vdRoles });
+          AppColorSpec.apply(mainRoles, root, '');
+          AppColorSpec.apply(vdRoles, root, '-vd');
+          utils.pushThemePalette(rgb);
+        }, function () {
+          if (token !== _themeRequestToken) return;
+          if (_pendingThemeKey === key) _pendingThemeKey = '';
+        });
+        return true;
+      }
+
+      _cancelThemeRequest();
       var roles = AppColorSpec.generate(rgb,
         { variant: schemeName, isDark: isDarkTheme, spec: '2025' });
       AppColorSpec.apply(roles, root, '');
@@ -409,9 +482,10 @@
       var rolesDark = isDarkTheme ? roles : AppColorSpec.generate(rgb,
         { variant: schemeName, isDark: true, spec: '2025' });
       AppColorSpec.apply(rolesDark, root, '-vd');
-      return;
+      return false;
     }
 
+    _cancelThemeRequest();
     var sc = COLOR_SCHEMES[schemeName] || COLOR_SCHEMES.tonal_spot;
 
     var isDark = root.getAttribute('data-theme') === 'dark';
@@ -482,6 +556,7 @@
     root.style.setProperty('--md-surface-container-highest-vd', 'hsl(' + h1 + ', ' + (vdBgSat + 4) + '%, 22%)');
 
     root.style.setProperty('--md-outline-variant-vd', 'hsl(' + h1 + ', ' + Math.max(0, vdBgSat - 2) + '%, 22%)');
+    return false;
   }
 
 
@@ -1042,7 +1117,7 @@
       if (!tm) break;
       s = s.substring(tm[0].length);
     }
-    s = s.replace(/^\s*\[(?:s:[^\]]*|bg)\]\s*/i, '');
+    s = s.replace(/^\s*\[(?:s:[^\]]*|bg|rm)\]\s*/i, '');
     s = s.replace(/<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>/g, '');
     return s.trim();
   }
@@ -1221,6 +1296,10 @@
 
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i];
+      if (String(line).replace(/^\s+/, '').indexOf(AMLL_PAYLOAD_PREFIX) === 0) {
+        kept.push(line);
+        continue;
+      }
       var content = _stripLyricLineTags(line);
       var pairs = content ? _extractCreditLine(content, keywords) : null;
       if (pairs && pairs.length) {
@@ -1247,6 +1326,124 @@
     };
   };
 
+
+  // ─── 结构化歌词（TTML → AMLL 行模型）─────────────────────────────────
+  // 主进程把 TTML 解析成 AMLL 的行模型后，在增强 LRC 末尾附带一行
+  // `[amll-ttml]{...}`。字段含义见 electron/amll_ttml.js 的 encodeAmllLine：
+  // w = [[start, end, text, ruby?], …]（text 自带词后空格；ruby = [[start,end,text],…]）
+  // tr = 翻译 rm = 音译 du = 对唱右对齐行 bg = 嵌套的背景人声（sg/so 旧字段已不再输出）
+  var AMLL_PAYLOAD_PREFIX = '[amll-ttml]';
+
+  function _extractAmllPayload(text) {
+    var idx = text.lastIndexOf(AMLL_PAYLOAD_PREFIX);
+    if (idx < 0) return null;
+    if (idx > 0 && text.charAt(idx - 1) !== '\n') return null;
+    var start = idx + AMLL_PAYLOAD_PREFIX.length;
+    var end = text.indexOf('\n', start);
+    return {
+      raw: text.slice(idx, end < 0 ? text.length : end),
+      json: text.slice(start, end < 0 ? text.length : end)
+    };
+  }
+
+  function _decodeAmllWords(arr) {
+    if (!arr || !arr.length) return null;
+    var words = [];
+    for (var i = 0; i < arr.length; i++) {
+      var w = arr[i];
+      if (!w || w.length < 3) continue;
+      var text = String(w[2] == null ? '' : w[2]);
+      var word = { start: Number(w[0]) || 0, end: Number(w[1]) || 0, text: text };
+      var ruby = w[3];
+      if (ruby && ruby.length) {
+        var lead = text.length - text.replace(/^\s+/, '').length;
+        var core = text.replace(/^\s+|\s+$/g, '');
+        var rubyText = '';
+        for (var r = 0; r < ruby.length; r++) rubyText += String(ruby[r][2] == null ? '' : ruby[r][2]);
+        if (core && rubyText) {
+          word.ruby = [{
+            charIndex: lead,
+            charLength: core.length,
+            text: rubyText,
+            startTime: Number(ruby[0][0]) || 0,
+            endTime: Number(ruby[ruby.length - 1][1]) || 0
+          }];
+        }
+      }
+      words.push(word);
+    }
+    return words.length ? words : null;
+  }
+
+  function _decodeAmllBody(enc, out) {
+    var words = _decodeAmllWords(enc.w);
+    var text = '';
+    if (words) {
+      for (var i = 0; i < words.length; i++) text += words[i].text;
+      out.words = words;
+    }
+    out.text = text;
+    if (enc.tr) out.translation = String(enc.tr);
+    if (enc.rm) out.romaji = String(enc.rm);
+    return out;
+  }
+
+  function _parseAmllPayload(data) {
+    if (!data || !data.lines || !data.lines.length) return [];
+    var out = [];
+    for (var i = 0; i < data.lines.length; i++) {
+      var L = data.lines[i];
+      if (!L || !L.w) continue;
+      var item = { time: Number(L.t) || 0, end: Number(L.e) || 0 };
+      _decodeAmllBody(L, item);
+      if (!item.text) continue;
+      item.duet = !!L.du;
+      if (L.sg) item.singer = String(L.sg);
+      if (typeof L.so === 'number') item.singerOrder = L.so;
+      if (L.bg && L.bg.w) {
+        var bgItem = _decodeAmllBody(L.bg, {});
+        if (bgItem.text) item.bgLines = [bgItem];
+      }
+      out.push(item);
+    }
+    out.sort(function (a, b) { return a.time - b.time; });
+    return out;
+  }
+
+  // 制作人员行被清洗后，按 LRC 正文剩下的「时间|文本」过滤 JSON 里的行，保持两边一致
+  function _collectLrcLineKeys(text) {
+    var keys = {};
+    var lines = String(text || '').split('\n');
+    var timeRegex = /\[(\d{2}):(\d{2})(?:[\.:](\d{2,3}))?\]/g;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line) continue;
+      var times = [];
+      var lastIdx = 0;
+      var match;
+      timeRegex.lastIndex = 0;
+      while ((match = timeRegex.exec(line)) !== null) {
+        var m = parseInt(match[1], 10);
+        var s = parseInt(match[2], 10);
+        var cs = 0;
+        if (match[3] !== undefined) {
+          cs = parseInt(match[3], 10);
+          if (match[3].length === 2) cs *= 10;
+        }
+        times.push(m * 60000 + s * 1000 + cs);
+        lastIdx = match.index + match[0].length;
+      }
+      if (times.length === 0) continue;
+      var rawText = line.substring(lastIdx).trim();
+      var tagM;
+      while ((tagM = /^\[(?:s:[^\]]*|bg|rm)\]\s*/.exec(rawText)) !== null) {
+        rawText = rawText.substring(tagM[0].length);
+      }
+      var parsed = _parseLRCWords(rawText);
+      keys[times[0] + '|' + parsed.text] = 1;
+    }
+    return keys;
+  }
 
   function _parseLRCWords(text) {
     var wordRegex = /<(\d{2}):(\d{2})[\.:](\d{2,3})>([^<]*)/g;
@@ -1287,15 +1484,208 @@
     return { text: plain, words: words };
   }
 
-  utils.parseLRC = function (lrcText) {
+  var CJK_BASE_RE = /[\u4e00-\u9fff\u3400-\u4dbf\u3005\u3006]/;
+  var KANA_DIGIT_RE = /[0-9０-９]/;
+
+  function _parseKanaUnits(content) {
+    var units = [];
+    var i = 0;
+    while (i < content.length) {
+      var ch = content.charAt(i);
+      if (ch >= '1' && ch <= '9') {
+        var kanjiCount = parseInt(ch, 10);
+        i++;
+        var kanaText = '';
+        var spans = [];
+        while (i < content.length) {
+          var c = content.charAt(i);
+          if (c >= '1' && c <= '9') break;
+          if (c === '(') {
+            var close = content.indexOf(')', i);
+            if (close >= 0) {
+              var slice = content.slice(i + 1, close);
+              var comma = slice.indexOf(',');
+              if (comma >= 0) {
+                var st = parseInt(slice.slice(0, comma), 10);
+                var du = parseInt(slice.slice(comma + 1), 10);
+                if (isFinite(st) && isFinite(du)) {
+                  spans.push({ word: kanaText.charAt(kanaText.length - 1) || '', startTime: st, endTime: st + du });
+                }
+              }
+              i = close + 1;
+              continue;
+            }
+          }
+          kanaText += c;
+          i++;
+        }
+        units.push({ kanjiCount: kanjiCount, kanaText: kanaText, spans: spans });
+      } else {
+        i++;
+      }
+    }
+    return units;
+  }
+
+  function _attachRuby(word, charIndex, charLength, unit) {
+    if (!word) return;
+    if (!word.ruby) word.ruby = [];
+    word.ruby.push({
+      charIndex: charIndex,
+      charLength: Math.max(1, charLength || 1),
+      text: unit.kanaText || '',
+      startTime: (unit.spans && unit.spans.length) ? unit.spans[0].startTime : (word.start || 0),
+      endTime: (unit.spans && unit.spans.length) ? unit.spans[unit.spans.length - 1].endTime : (word.end || 0),
+    });
+  }
+
+  function _applyKanaToLyrics(lines, kanaContent) {
+    var units = _parseKanaUnits(kanaContent || '');
+    if (!units.length) return;
+    var locs = [];
+    for (var li = 0; li < lines.length; li++) {
+      var item = lines[li];
+      if (!item.words || !item.words.length) continue;
+      for (var wi = 0; wi < item.words.length; wi++) {
+        var word = item.words[wi];
+        var text = String(word.text == null ? '' : word.text);
+        var idx = 0;
+        while (idx < text.length) {
+          var ch = text.charAt(idx);
+          if (CJK_BASE_RE.test(ch)) {
+            locs.push({ word: word, charIndex: idx, charLength: 1 });
+            idx++;
+            continue;
+          }
+          if (KANA_DIGIT_RE.test(ch)) {
+            var start = idx;
+            while (idx < text.length && KANA_DIGIT_RE.test(text.charAt(idx))) idx++;
+            locs.push({ word: word, charIndex: start, charLength: idx - start });
+            continue;
+          }
+          idx++;
+        }
+      }
+    }
+    if (!locs.length) return;
+    var ptr = 0;
+    for (var u = 0; u < units.length; u++) {
+      if (ptr >= locs.length) break;
+      var unit = units[u];
+      var count = Math.min(unit.kanjiCount, locs.length - ptr);
+      var targets = locs.slice(ptr, ptr + count);
+      ptr += count;
+      if (!unit.kanaText) continue;
+      var first = targets[0];
+      if (targets.length > 1) {
+        var sameWord = true;
+        for (var t = 1; t < targets.length; t++) {
+          if (targets[t].word !== first.word || targets[t].charIndex !== targets[t - 1].charIndex + targets[t - 1].charLength) {
+            sameWord = false;
+            break;
+          }
+        }
+        if (sameWord) {
+          var last = targets[targets.length - 1];
+          _attachRuby(first.word, first.charIndex, (last.charIndex + last.charLength) - first.charIndex, unit);
+          continue;
+        }
+      }
+      _attachRuby(first.word, first.charIndex, first.charLength, unit);
+    }
+  }
+
+  function _lyricEntryKey(entry) {
+    return String(entry && entry.time) + '|' + String(entry && entry.text);
+  }
+
+  // 把未清洗原文算出的 ruby 按「时间|文本」搬回可见歌词行。
+  // 清洗（去制作人员行）会删掉若干行，[kana:] 的假名单元仍含这些行的读音，
+  // 直接在可见行上顺序消费会整体错位，必须先按原文对齐。
+  function _copyRubyFromSource(grouped, sourceEntries) {
+    var rubyMap = {};
+    for (var fe = 0; fe < sourceEntries.length; fe++) {
+      var fent = sourceEntries[fe];
+      if (!fent || !fent.words || !fent.words.length) continue;
+      var ruby = [];
+      var hasRuby = false;
+      for (var fi = 0; fi < fent.words.length; fi++) {
+        var r = fent.words[fi].ruby || null;
+        if (r) hasRuby = true;
+        ruby.push(r);
+      }
+      if (!hasRuby) continue;
+      var key = _lyricEntryKey(fent);
+      if (!rubyMap[key]) rubyMap[key] = [];
+      rubyMap[key].push(ruby);
+    }
+    for (var ge = 0; ge < grouped.length; ge++) {
+      var gent = grouped[ge];
+      if (!gent || !gent.words || !gent.words.length) continue;
+      var list = rubyMap[_lyricEntryKey(gent)];
+      if (!list || !list.length) continue;
+      var pick = null;
+      for (var li = 0; li < list.length; li++) {
+        if (list[li].length === gent.words.length) { pick = list[li]; break; }
+      }
+      if (!pick) continue;
+      for (var wi = 0; wi < gent.words.length; wi++) {
+        if (pick[wi]) gent.words[wi].ruby = pick[wi];
+      }
+    }
+  }
+
+  // AMLL parseBackgroundVocal 会把和声前后包的一层括号去掉（(Отлично) → Отлично）
+  function _stripBgLead(s) {
+    return String(s == null ? '' : s).replace(/^\s*[(（]+/, '');
+  }
+  function _stripBgTrail(s) {
+    return String(s == null ? '' : s).replace(/[)）]+\s*$/, '');
+  }
+
+  utils.parseLRC = function (lrcText, sourceText) {
     if (!lrcText || typeof lrcText !== 'string') return [];
+
+    // TTML 歌词：优先读取主进程给出的 AMLL 结构化行（对唱分侧/背景人声/翻译音译/注音）
+    var payloadInfo = _extractAmllPayload(lrcText);
+    if (payloadInfo) {
+      var payloadLines = null;
+      try {
+        payloadLines = _parseAmllPayload(JSON.parse(payloadInfo.json));
+      } catch (e) {
+        payloadLines = null;
+      }
+      if (payloadLines && payloadLines.length) {
+        // sourceText 与 lrcText 不同 = 制作人员行已被清洗，按 LRC 正文过滤掉被删的行
+        if (sourceText && typeof sourceText === 'string' && sourceText !== lrcText) {
+          var keys = _collectLrcLineKeys(lrcText);
+          var keptLines = [];
+          for (var pi = 0; pi < payloadLines.length; pi++) {
+            var pl = payloadLines[pi];
+            var lrcT = Math.round(pl.time / 10) * 10;
+            if (keys[lrcT + '|' + pl.text]) keptLines.push(pl);
+          }
+          if (keptLines.length) payloadLines = keptLines;
+        }
+        return payloadLines;
+      }
+    }
+
     var lines = lrcText.split('\n');
     var entries = [];
     var timeRegex = /\[(\d{2}):(\d{2})(?:[\.:](\d{2,3}))?\]/g;
+    var kanaContent = '';
+
+    for (var i0 = 0; i0 < lines.length; i0++) {
+      var kline = lines[i0].trim();
+      var km = /^\[kana:([\s\S]*)\]\s*$/i.exec(kline);
+      if (km) kanaContent = km[1];
+    }
 
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i].trim();
       if (!line) continue;
+      if (/^\[kana:/i.test(line)) continue;
 
       var match;
       var lastIdx = 0;
@@ -1316,14 +1706,17 @@
 
       if (times.length > 0) {
         var rawText = line.substring(lastIdx).trim();
-        // 行首标记：[s:歌手名] / [s:顺序|歌手名]（对唱）、[bg]（和声）——TTML 歌词转换产物
+        // 行首标记：[s:歌手名] / [s:顺序|歌手名]（对唱）、[bg]（和声）、[rm]（音译）
         var singer = '';
         var singerOrder = -1;
         var isBg = false;
+        var isRoman = false;
         var tagM;
-        while ((tagM = /^\[(?:s:([^\]]*)|bg)\]\s*/.exec(rawText)) !== null) {
+        while ((tagM = /^\[(?:s:([^\]]*)|bg|rm)\]\s*/.exec(rawText)) !== null) {
           if (tagM[0].charAt(1) === 'b') {
             isBg = true;
+          } else if (tagM[0].charAt(1) === 'r') {
+            isRoman = true;
           } else {
             var rawSinger = tagM[1] || '';
             var orderM = /^(\d+)\|([\s\S]*)$/.exec(rawSinger);
@@ -1343,6 +1736,7 @@
           if (singer) entry.singer = singer;
           if (singerOrder >= 0) entry.singerOrder = singerOrder;
           if (isBg) entry.isBg = true;
+          if (isRoman) entry.isRoman = true;
           entries.push(entry);
         }
       }
@@ -1359,14 +1753,16 @@
         cluster.push(entries[j]);
         j++;
       }
-      // 和声行（[bg]）不参与主/音译/翻译的配对，挂在同时间戳的主行上
+      // 和声行（[bg]）与音译行（[rm]）不参与主行/翻译的配对
       var nonBg = [];
       var bgList = [];
+      var romanList = [];
       for (var ci = 0; ci < cluster.length; ci++) {
         if (cluster[ci].isBg) bgList.push(cluster[ci]);
+        else if (cluster[ci].isRoman) romanList.push(cluster[ci]);
         else nonBg.push(cluster[ci]);
       }
-      var allBg = nonBg.length === 0;
+      var allBg = nonBg.length === 0 && romanList.length === 0;
       if (allBg) {
         // 全为和声的簇：第一行作主体，其余照常走翻译/音译配对，不再挂 bgLines
         nonBg = cluster;
@@ -1378,9 +1774,16 @@
       if (head.singer) item.singer = head.singer;
       if (head.singerOrder !== undefined) item.singerOrder = head.singerOrder;
       if (allBg) item.isBg = true;
+      if (romanList.length > 0) {
+        item.romaji = romanList[0].text;
+        if (romanList[0].words) item.romajiWords = romanList[0].words;
+      }
       if (nonBg.length >= 3) {
-        item.romaji = nonBg[1].text;
-        if (nonBg[1].words) item.romajiWords = nonBg[1].words;
+        // 旧格式：同时间戳按 主行 / 音译 / 翻译 顺序排列（新格式音译带 [rm] 标记，不会走到这里）
+        if (!item.romaji) {
+          item.romaji = nonBg[1].text;
+          if (nonBg[1].words) item.romajiWords = nonBg[1].words;
+        }
         item.translation = nonBg[2].text;
         if (nonBg[2].words) item.translationWords = nonBg[2].words;
       } else if (nonBg.length === 2) {
@@ -1389,16 +1792,95 @@
       }
       if (bgList.length > 0) {
         item.bgLines = [];
-        for (var bi = 0; bi < bgList.length; bi++) {
-          var bgEntry = bgList[bi];
-          var bgItem = { text: bgEntry.text };
-          if (bgEntry.words) bgItem.words = bgEntry.words;
-          if (bgEntry.singer) bgItem.singer = bgEntry.singer;
-          item.bgLines.push(bgItem);
+        // 旧转换产物：同一时间戳会连着给 [bg]词 / [bg]音译 / [bg]翻译 三行
+        var bgHead = bgList[0];
+        var bgItem = { text: _stripBgTrail(_stripBgLead(bgHead.text)) };
+        if (bgHead.words) {
+          var bgW = [];
+          for (var bwi0 = 0; bwi0 < bgHead.words.length; bwi0++) {
+            var w0 = bgHead.words[bwi0];
+            var t0 = w0.text;
+            if (bwi0 === 0) t0 = _stripBgLead(t0);
+            if (bwi0 === bgHead.words.length - 1) t0 = _stripBgTrail(t0);
+            var nw = { start: w0.start, end: w0.end, text: t0 };
+            if (w0.ruby) nw.ruby = w0.ruby;
+            bgW.push(nw);
+          }
+          bgItem.words = bgW;
         }
+        if (bgHead.singer) bgItem.singer = bgHead.singer;
+        if (bgList.length >= 3) {
+          bgItem.romaji = bgList[1].text;
+          bgItem.translation = bgList[2].text;
+        } else if (bgList.length === 2) {
+          bgItem.translation = bgList[1].text;
+        }
+        item.bgLines.push(bgItem);
       }
       grouped.push(item);
       k = j;
+    }
+
+    // 旧版 LRC（旧 TTML 转换产物）：[bg] 行各自单独时间戳，不参与上面的 ±30ms 聚类。
+    // 按 AMLL 的模型把它们挂回时间区间覆盖它的主行（继承对唱分侧，并像 AMLL 的
+    // parseBackgroundVocal 一样去掉包裹和声的括号），否则会以左对齐的独立小字行出现。
+    if (grouped.length > 1) {
+      var lineEnds = new Array(grouped.length);
+      for (var le = grouped.length - 1; le >= 0; le--) {
+        var leItem = grouped[le];
+        var leEnd = 0;
+        if (leItem.words && leItem.words.length) {
+          leEnd = leItem.words[leItem.words.length - 1].end;
+        } else {
+          for (var lj = le + 1; lj < grouped.length; lj++) {
+            if (!grouped[lj].isBg) { leEnd = grouped[lj].time; break; }
+          }
+          if (!leEnd) leEnd = Infinity;
+        }
+        lineEnds[le] = leEnd > leItem.time ? leEnd : Infinity;
+      }
+      var cleaned = [];
+      for (var gi = 0; gi < grouped.length; gi++) {
+        var gItem = grouped[gi];
+        if (!gItem.isBg) { cleaned.push({ item: gItem, gi: gi }); continue; }
+        var parentSlot = null;
+        for (var pc = cleaned.length - 1; pc >= 0; pc--) {
+          var slot = cleaned[pc];
+          if (slot.item.time > gItem.time + 30) continue;
+          if (lineEnds[slot.gi] + 30 >= gItem.time) { parentSlot = slot; break; }
+        }
+        if (!parentSlot) { cleaned.push({ item: gItem, gi: gi }); continue; }
+        var parentLine = parentSlot.item;
+        var bgText = _stripBgTrail(_stripBgLead(gItem.text));
+        var nestedBg = { text: bgText };
+        if (gItem.words && gItem.words.length) {
+          var bgWords = [];
+          for (var bwi = 0; bwi < gItem.words.length; bwi++) {
+            var gw = gItem.words[bwi];
+            var wt = gw.text;
+            if (bwi === 0) wt = _stripBgLead(wt);
+            if (bwi === gItem.words.length - 1) wt = _stripBgTrail(wt);
+            bgWords.push({ start: gw.start, end: gw.end, text: wt });
+            if (gw.ruby) bgWords[bgWords.length - 1].ruby = gw.ruby;
+          }
+          nestedBg.words = bgWords;
+        }
+        if (gItem.translation) nestedBg.translation = gItem.translation;
+        if (gItem.romaji) nestedBg.romaji = gItem.romaji;
+        if (gItem.singer) nestedBg.singer = gItem.singer;
+        if (!parentLine.bgLines) parentLine.bgLines = [];
+        parentLine.bgLines.push(nestedBg);
+      }
+      var regrouped = [];
+      for (var cg = 0; cg < cleaned.length; cg++) regrouped.push(cleaned[cg].item);
+      grouped = regrouped;
+    }
+    if (kanaContent) {
+      if (sourceText && typeof sourceText === 'string' && sourceText !== lrcText) {
+        _copyRubyFromSource(grouped, utils.parseLRC(sourceText));
+      } else {
+        _applyKanaToLyrics(grouped, kanaContent);
+      }
     }
     return grouped;
   };
@@ -1445,8 +1927,8 @@
     if (iconEl._squeezeAnim) iconEl._squeezeAnim.cancel();
     if (iconEl._squeezeTimer) clearTimeout(iconEl._squeezeTimer);
 
-    var DURATION = 320;
-    var SWAP_MS  = 110;
+    var DURATION = 220;
+    var SWAP_MS  = 80;
 
     var anim = iconEl.animate([
       { transform: 'scaleX(1)'    },
@@ -1455,7 +1937,7 @@
       { transform: 'scaleX(1)'    }
     ], {
       duration: DURATION,
-      easing: 'cubic-bezier(0.2, 0, 0, 1)'
+      easing: 'cubic-bezier(0.38, 1.21, 0.22, 1)'
     });
 
     iconEl._squeezeTimer = setTimeout(function () {
@@ -1480,8 +1962,8 @@
     k2[prop] = base + 'px';
 
     btnEl._bloomAnim = btnEl.animate([k0, k1, k2], {
-      duration: 320,
-      easing: 'cubic-bezier(0.2, 0, 0, 1)'
+      duration: 220,
+      easing: 'cubic-bezier(0.38, 1.21, 0.22, 1)'
     });
   };
 
@@ -1501,6 +1983,23 @@
     return new Promise(function (resolve) {
       App.backend[method](...args, resolve);
     });
+  };
+
+  // 当前最上层是否盖着对话框类浮层（不含右键菜单 / 弹层菜单 / 引导页）。
+  // ESC 分层收起、全局快捷键让位都靠它判断「还有东西压在下面」。
+  utils.hasOpenDialog = function () {
+    return !!document.querySelector(
+      '.cmd-dialog-overlay.open, .mf-dialog-overlay.open, .sync-overlay.open, ' +
+      '.artwork-viewer-layer.open, .settings-modal-overlay.open'
+    );
+  };
+
+  utils.hasOpenModal = function () {
+    if (utils.hasOpenDialog()) return true;
+    if (document.querySelector('.context-menu-layer.open, .nav-submenu:not([hidden])')) return true;
+    // 年度回顾的故事回放 / 新手引导：整块界面接管了输入，快捷键不该在背后动播放器
+    return !!(document.body && (document.body.classList.contains('onboarding-active') ||
+      document.body.classList.contains('yr-story-open')));
   };
 
   utils.confirmDialog = function (opts) {
@@ -1538,22 +2037,30 @@
         if (done) return;
         done = true;
         overlay.classList.remove('open');
-        document.removeEventListener('keydown', onKey);
+        document.removeEventListener('keydown', onKey, true);
         setTimeout(function () {
           if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
           resolve(result);
         }, 180);
       }
+      // 捕获阶段收键：Enter / Esc 只关最上层这个对话框，不再穿透底下的页面布局或播放视图
       function onKey(e) {
-        if (e.key === 'Escape') close(false);
-        else if (e.key === 'Enter') close(true);
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          close(false);
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          close(true);
+        }
       }
       cancelBtn.addEventListener('click', function () { close(false); });
       confirmBtn.addEventListener('click', function () { close(true); });
       overlay.addEventListener('click', function (e) {
         if (e.target === overlay) close(false);
       });
-      document.addEventListener('keydown', onKey);
+      document.addEventListener('keydown', onKey, true);
       setTimeout(function () { confirmBtn.focus(); }, 50);
     });
   };
@@ -1635,21 +2142,28 @@
         if (done) return;
         done = true;
         overlay.classList.remove('open');
-        document.removeEventListener('keydown', onKey);
+        document.removeEventListener('keydown', onKey, true);
         setTimeout(function () {
           if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
           resolve(result);
         }, 180);
       }
       function onKey(e) {
-        if (e.key === 'Escape') close(false);
-        else if (e.key === 'Enter') close(true);
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          close(false);
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          close(true);
+        }
       }
       confirmBtn.addEventListener('click', function () { close(true); });
       overlay.addEventListener('click', function (e) {
         if (e.target === overlay) close(false);
       });
-      document.addEventListener('keydown', onKey);
+      document.addEventListener('keydown', onKey, true);
       // 只读内容不抢焦点：焦点落容器而非按钮，避免 focus ring 抢视线
       setTimeout(function () { dlg.focus(); }, 50);
     });
@@ -1735,6 +2249,9 @@
   }
 
   function _lyricReducedMotion() {
+    if (window.Motion && typeof window.Motion.isReduced === 'function') {
+      return !!window.Motion.isReduced();
+    }
     return !!(window.matchMedia &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   }
@@ -2134,20 +2651,48 @@
     var shape = (opts.shape && utils.MATERIAL_SHAPES[opts.shape])
       ? opts.shape : shapeNames[_strHash(seed + '|shape') % shapeNames.length];
     var color = opts.color || 'var(--md-primary-container)';
-    // 只用一张代表封面（圆形），不做拼图
-    var cover = (opts.covers || []).filter(Boolean)[0] || '';
+    var covers = [];
+    var seen = {};
+    (opts.covers || []).forEach(function (url) {
+      if (!url || seen[url]) return;
+      seen[url] = true;
+      covers.push(url);
+    });
 
-    var coverHtml;
-    if (!cover) {
+    // 普通歌单仍沿用单圆封面；发现页传 layout:'auto' 时使用规整的 M3E 分格。
+    // 所有分格都收在同一个大圆角容器里，不旋转、不叠放，减少视觉噪声。
+    var layoutNames = ['quad', 'feature', 'banner'];
+    var requested = String(opts.layout || '');
+    var layout = '';
+    if (covers.length === 2 && requested) {
+      layout = 'duo';
+    } else if (covers.length === 3 && requested) {
+      layout = 'triad';
+    } else if (covers.length > 3 && requested) {
+      layout = requested === 'auto'
+        ? layoutNames[_strHash(seed + '|layout') % layoutNames.length]
+        : (['duo', 'triad', 'quad', 'feature', 'banner'].indexOf(requested) >= 0 ? requested : '');
+    }
+    var coverLimit = { duo: 2, triad: 3, quad: 4, feature: 4, banner: 4 };
+    covers = covers.slice(0, layout ? (coverLimit[layout] || 4) : 1);
+
+    var coverHtml = '';
+    if (!covers.length) {
       coverHtml = '<span class="pl-art-cover pl-art-cover--empty">' +
         '<span class="material-symbols-rounded pl-art-glyph">queue_music</span></span>';
     } else {
-      coverHtml = '<span class="pl-art-cover"><img src="' + utils.esc(cover) +
-        '" alt="" loading="lazy" onerror="this.style.visibility=\'hidden\'"></span>';
+      covers.forEach(function (cover, i) {
+        coverHtml += '<span class="pl-art-cover' + (layout ? ' pl-art-cover--' + (i + 1) : '') + '">' +
+          '<img src="' + utils.esc(cover) + '" alt="" loading="lazy" ' +
+          'onerror="this.style.visibility=\'hidden\'"></span>';
+      });
+      if (layout) coverHtml = '<span class="pl-art-covers">' + coverHtml + '</span>';
     }
 
-    return '<span class="pl-art" data-art-cover="' + utils.esc(cover) +
-      '" style="color:' + color + '" aria-hidden="true">' +
+    return '<span class="pl-art' + (layout ? ' pl-art--' + layout : '') + '"' +
+      ' data-art-cover="' + utils.esc(covers[0] || '') + '"' +
+      (layout ? ' data-art-layout="' + layout + '"' : '') +
+      ' style="color:' + color + '" aria-hidden="true">' +
       '<span class="pl-art-stage">' +
         _playlistArtSvg(shape) +
         coverHtml +

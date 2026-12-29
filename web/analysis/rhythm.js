@@ -161,6 +161,39 @@
     return out;
   }
 
+  /* 在 DP 整数帧附近找局部 onset 峰并做抛物线亚帧插值，返回 0.1ms 精度的浮点毫秒。
+   * 避免 Int32 毫秒取整与 11.6ms hop 网格量化叠加后造成的固定相位偏移。 */
+  function refineBeatTimesMs(onset, beatFrames, hopMs) {
+    var n = onset ? onset.length : 0;
+    var out = new Array(beatFrames.length);
+    var prev = -1;
+    for (var i = 0; i < beatFrames.length; i++) {
+      var f = Math.round(beatFrames[i]);
+      var p = Math.max(1, Math.min(n - 2, f));
+      if (n > 4) {
+        var best = -1, bestV = -1;
+        for (var d = -2; d <= 2; d++) {
+          var q = Math.max(1, Math.min(n - 2, f + d));
+          var v = onset[q] || 0;
+          if (v > bestV) { bestV = v; best = q; }
+        }
+        if (best >= 0) p = best;
+      }
+      var y0 = n > 2 ? (onset[p - 1] || 0) : 0;
+      var y1 = n > 1 ? (onset[p] || 0) : 0;
+      var y2 = n > 2 ? (onset[p + 1] || 0) : 0;
+      var den = y0 - 2 * y1 + y2;
+      var shift = den < -1e-9 ? clampNum(0.5 * (y0 - y2) / den, -0.5, 0.5) : 0;
+      var ms = Math.round((p + shift) * hopMs * 10) / 10;
+      if (ms <= prev) ms = Math.round((prev + 0.5) * 10) / 10;
+      out[i] = ms;
+      prev = ms;
+    }
+    return out;
+  }
+
+  function clampNum(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
   /* --------------- 八度判定：拍点 vs 拍间中点 --------------- */
   function beatContrast(env, frames) {
     if (frames.length < 8) return 0;
@@ -286,7 +319,8 @@
 
   /* --------------- 乐句长度（拍） --------------- */
   function estimatePhrase(frames, beatFrames, beatsPerBar) {
-    if (beatFrames.length < 16) return { beats: beatsPerBar * 2, confidence: 0 };
+    var bpbSafe = Math.max(1, beatsPerBar || 4);
+    if (beatFrames.length < 16) return { beats: bpbSafe * 4, confidence: 0 };
     var rows = [];
     for (var i = 0; i < beatFrames.length; i++) {
       var f = Math.round(beatFrames[i]);
@@ -303,17 +337,17 @@
       var cos = num / Math.sqrt((da || 1) * (db || 1));
       return 1 - cos;
     }
-    var best = { lag: beatsPerBar * 2, score: -1 };
+    var best = { lag: bpbSafe * 4, score: -1 };
     var scores = {};
-    for (var lag = 2; lag <= 32; lag++) {
+    for (var lag = bpbSafe * 2; lag <= Math.max(32, bpbSafe * 8); lag += bpbSafe) {
       var s = 0, c2 = 0;
       for (var q = 0; q + lag < rows.length; q++) { s += 1 - dist(rows[q], rows[q + lag]); c2++; }
       var sc = c2 ? s / c2 : 0;
       scores[lag] = sc;
       if (sc > best.score) best = { lag: lag, score: sc };
     }
-    // 优先落在 2 的幂（4/8/16/32 拍），差 15% 以内就吸附
-    var snap = [4, 8, 16, 32].filter(function (v) { return v >= beatsPerBar * 2; });
+    // 乐句必须是整数小节：4/4 取 8/16/32 拍，3/4 取 6/12/24 拍
+    var snap = [bpbSafe * 2, bpbSafe * 4, bpbSafe * 8];
     for (var s2 = 0; s2 < snap.length; s2++) {
       var v2 = snap[s2];
       if (scores[v2] && scores[v2] >= best.score * 0.85) { best = { lag: v2, score: scores[v2] }; break; }
@@ -456,6 +490,7 @@
     tempoCandidates: tempoCandidates,
     trackBeats: trackBeats,
     framesToMs: framesToMs,
+    refineBeatTimesMs: refineBeatTimesMs,
     beatContrast: beatContrast,
     estimateMeter: estimateMeter,
     estimatePhrase: estimatePhrase,

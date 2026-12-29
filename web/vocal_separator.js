@@ -19,6 +19,7 @@
   var _streamTokenSeq = 0;
   var _activeJob = null;
   var _modelUrlPromise = null;
+  var _modelInfoPromises = {};
   var _ipcInstalled = false;
 
   function probe() {
@@ -36,17 +37,23 @@
     };
   }
 
-  function _ensureModelUrl() {
-    if (_modelUrlPromise) return _modelUrlPromise;
+  function _ensureModelInfo(quality) {
+    var q = (quality === 'performance' || quality === 'quality') ? quality : 'balanced';
+    if (_modelInfoPromises[q]) return _modelInfoPromises[q];
     var api = window.__electronAPI;
-    if (!api || typeof api.invoke !== 'function') return Promise.resolve('');
-    var p = api.invoke('get_vocal_model_url').then(function (url) {
-      return typeof url === 'string' ? url : '';
-    }, function (err) {
-      _modelUrlPromise = null;
+    if (!api || typeof api.invoke !== 'function') return Promise.resolve({ url: '', model: '' });
+    var p = api.invoke('get_vocal_model_info', q).then(function (res) {
+      var info = null;
+      try { info = typeof res === 'string' ? JSON.parse(res) : res; } catch (_) { info = null; }
+      if (info && info.url) return info;
+      return api.invoke('get_vocal_model_url', q).then(function (url) {
+        return { url: typeof url === 'string' ? url : '', model: '' };
+      });
+    }).catch(function (err) {
+      delete _modelInfoPromises[q];
       throw err;
     });
-    _modelUrlPromise = p;
+    _modelInfoPromises[q] = p;
     return p;
   }
 
@@ -253,7 +260,7 @@
   }
 
   function _kickJob(job) {
-    _ensureModelUrl().then(function (modelUrl) {
+    _ensureModelInfo(job.quality).then(function (info) {
       if (job.cancelled || job.failed) return;
       var w = _ensureWorker();
       if (!w) throw new Error('vocal worker unavailable');
@@ -263,7 +270,9 @@
         sampleRate: job.sampleRate,
         startFrame: job.startFrame,
         totalFrames: job.totalFrames,
-        modelUrl: modelUrl || undefined,
+        modelUrl: (info && info.url) || undefined,
+        modelName: (info && info.model) || undefined,
+        quality: job.quality,
       });
       job.workerStarted = true;
       _postRun(job);
@@ -334,6 +343,7 @@
         break;
       }
       case 'error': {
+        if (m.stack) console.warn('[vocal] worker error stack:\n' + m.stack);
         _failJob(job, new Error(m.message || 'vocal worker error'));
         break;
       }
@@ -366,6 +376,7 @@
       untilFrame: startFrame,
       audioBuffer: opts.audioBuffer || null,
       stream: null,
+      quality: (opts.quality === 'performance' || opts.quality === 'quality') ? opts.quality : 'balanced',
       callbacks: opts.callbacks || {},
       workerStarted: false,
       ready: false,
@@ -403,6 +414,7 @@
     _worker = null;
     _workerBroken = false;
     _modelUrlPromise = null;
+    _modelInfoPromises = {};
     if (w) {
       try { w.postMessage({ type: 'release' }); } catch (_) { }
       try { w.terminate(); } catch (_) { }

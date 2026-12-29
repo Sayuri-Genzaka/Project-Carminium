@@ -6,10 +6,13 @@
   var MIN_SCROLL = 600;
   var MIN_OVERFLOW = 2;
 
-  var reduce = false;
-  try {
-    reduce = !!(global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  } catch (e) {  }
+  // 系统级 prefers-reduced-motion 或设置里的「减弱动画效果」任一开启都停掉跑马灯。
+  function isReduced() {
+    try {
+      if (global.Motion && typeof global.Motion.isReduced === 'function') return !!global.Motion.isReduced();
+      return !!(global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) { return false; }
+  }
 
   var states = new Map();
   var mo = null;
@@ -114,7 +117,7 @@
     if (!st.inner) return;
     var el = st.el;
 
-    if (reduce) {
+    if (isReduced()) {
       stop(st);
       el.classList.remove('mq-rolling');
       st.sig = null;
@@ -184,6 +187,12 @@
     },
     refreshAll: function () { states.forEach(measure); }
   };
+
+  if (global.Motion && typeof global.Motion.onChange === 'function') {
+    global.Motion.onChange(function () {
+      states.forEach(function (st) { measure(st); });
+    });
+  }
 
   if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
     document.fonts.ready.then(function () {
