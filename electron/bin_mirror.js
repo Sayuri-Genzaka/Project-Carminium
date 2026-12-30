@@ -80,10 +80,14 @@ function ensureMirror() {
         try { size = (await fs.promises.stat(from)).size; } catch { continue; }
         if (size <= 1024 * 1024) continue;
         try {
-          if ((await fs.promises.stat(to)).size === size) continue;
+          if ((await fs.promises.stat(to)).size === size) {
+            if (!IS_WIN) { try { await fs.promises.chmod(to, 0o755); } catch { /* 忽略 */ } }
+            continue;
+          }
         } catch { /* missing */ }
         const tmp = to + '.part-' + process.pid;
         await fs.promises.copyFile(from, tmp);
+        if (!IS_WIN) { try { await fs.promises.chmod(tmp, 0o755); } catch { /* 忽略 */ } }
         await fs.promises.rename(tmp, to);
         console.log('[bin_mirror] mirrored', name, Math.round(size / 1048576) + 'MB');
       }
