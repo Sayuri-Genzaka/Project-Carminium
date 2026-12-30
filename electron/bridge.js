@@ -37,6 +37,12 @@ try {
 } catch (e) {
   console.warn('[bridge] AutomixPlanService not available:', e.message);
 }
+let AppleAutoMixSource = null;
+try {
+  ({ AppleAutoMixSource } = require('./apple_autmix_source'));
+} catch (e) {
+  console.warn('[bridge] AppleAutoMixSource not available:', e.message);
+}
 try {
   ({ ThemeService } = require('./theme_service'));
 } catch (e) {
@@ -771,6 +777,59 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     } catch (e) {
       console.warn('[bridge] AutoMix plan service init failed:', e.message);
     }
+    try {
+      if (AppleAutoMixSource) {
+        // Apple 在线分析（audio-analysis + flexml-analysis + 流派树）缓存目录（随 userData 持久化）
+        const cacheDir = path.join(app.getPath('userData'), 'automix-apple');
+        this._appleAutmix = new AppleAutoMixSource({
+          cacheDir,
+          log: (m) => console.log(m),
+        });
+      }
+    } catch (e) {
+      console.warn('[bridge] Apple AutoMix source init failed:', e.message);
+    }
+  }
+
+  /** 预取一首曲目的 Apple 在线分析（严格匹配后抓取；离线/未匹配返回 null，不影响后续规划） */
+  _appleAutmixPrefetch(meta) {
+    this._ensureAutoMixInfra();
+    if (!this._appleAutmix || !meta || !meta.title) return Promise.resolve(null);
+    try { return Promise.resolve(this._appleAutmix.resolve(meta)).catch(() => null); }
+    catch (_) { return Promise.resolve(null); }
+  }
+
+  /**
+   * 规划前把两侧曲目的 Apple 真实分析挂到 options.appleA / appleB 上：
+   * 命中缓存立即带上；否则等待 resolve（带超时，超时后本次用本地合成分析兜底，
+   * 抓取仍在后台继续，下次规划即可命中缓存）。
+   */
+  async _resolveAppleAutmixForPlan(options, timeoutMs) {
+    this._ensureAutoMixInfra();
+    const src = this._appleAutmix;
+    if (!src) return options;
+    const pick = (meta) => {
+      if (!meta || !meta.title) return Promise.resolve(null);
+      try {
+        const hit = typeof src.peek === 'function' ? src.peek(meta) : null;
+        if (hit) return Promise.resolve(hit);
+        return Promise.resolve(src.resolve(meta)).catch(() => null);
+      } catch (_) { return Promise.resolve(null); }
+    };
+    const metaA = options.trackA || null;
+    const metaB = options.trackB || null;
+    const aP = pick(metaA);
+    const bP = pick(metaB);
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve([null, null]), timeoutMs || 3500);
+      if (timer.unref) timer.unref();
+    });
+    const [a, b] = await Promise.race([Promise.all([aP, bP]), timeout]);
+    if (timer) clearTimeout(timer);
+    if (a) options.appleA = a;
+    if (b) options.appleB = b;
+    return options;
   }
 
   _startBusyMonitor() {
@@ -1974,11 +2033,20 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       try { return this._automixRender.cancel(renderId); } catch (_) { return false; }
     });
 
+    ipcMain.handle('prefetch_apple_autmix', (_e, meta) => {
+      this._appleAutmixPrefetch(meta || {}).catch(() => null);
+      return true;
+    });
+
     ipcMain.handle('plan_automix_transition', async (_e, payload) => { this._ensureAutoMixInfra();
       if (!this._automixPlan) return null;
       const p = payload || {};
+      const options = Object.assign({}, p.options || {});
       try {
-        return await this._automixPlan.plan(p.profileA || null, p.profileB || null, p.options || {}, p.requestKey);
+        await this._resolveAppleAutmixForPlan(options, 5000);
+      } catch (_) {}
+      try {
+        return await this._automixPlan.plan(p.profileA || null, p.profileB || null, options, p.requestKey);
       } catch (e) {
         if (!e || (e.message !== 'plan cancelled' && e.message !== 'plan superseded')) {
           console.warn('[bridge] plan_automix_transition failed:', e && e.message);

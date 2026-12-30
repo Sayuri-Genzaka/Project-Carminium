@@ -2,10 +2,11 @@
 const { parentPort } = require('worker_threads');
 const path = require('path');
 
-const Planner = require(path.join(__dirname, '..', 'web', 'automix_planner.js'));
+// AM++ AutoMix 规划（原 web/automix_planner.js 已移除）
+const Planner = require(path.join(__dirname, '..', 'automix', 'index.js'));
 
 function _plan(profileA, profileB, options) {
-  return Planner.plan(profileA || null, profileB || null, options || {}) || null;
+  return Planner.planPair(profileA || null, profileB || null, options || {}) || null;
 }
 
 parentPort.on('message', (msg) => {

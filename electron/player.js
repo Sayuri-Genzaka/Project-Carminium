@@ -259,6 +259,10 @@ class MusicPlayer extends EventEmitter {
     if (!this._renderer || !this._renderer._decoder) return false;
     if (this._radicalTransitions) return false;
     if (this._tempoPitchActive()) return true;
+    // AutoMix（AM++ 引擎）的过渡 = 节拍对齐的时间拉伸交叠（TimePitch + 滤波/延迟/混响），
+    // 必须把当前曲与下一首都解码成完整 AudioBuffer 才能离线渲染整段过渡并按音频时钟排程。
+    // 因此开启 AutoMix 时本地曲目改走整曲缓冲（关闭 AutoMix 后恢复流式以省内存）。
+    if (this._automixEnabled && !(track && track.external)) return false;
     if (!this._settings) return false;
     if (this._settings.get('stream_local_decode', true) !== true) return false;
     return true;
@@ -968,6 +972,7 @@ class MusicPlayer extends EventEmitter {
         suffix: track.suffix || '',
         source: track.source || 'local',
         external: !!track.external,
+        genre: track.genre || '',
       }));
 
       // 恢复上次会话时不自动开播：渲染侧的 AudioEngine 也必须从暂停态起，
@@ -997,6 +1002,7 @@ class MusicPlayer extends EventEmitter {
           suffix: track.suffix || '',
           source: track.source || 'local',
           external: !!track.external,
+          genre: track.genre || '',
         }));
       }
 
@@ -1116,6 +1122,7 @@ class MusicPlayer extends EventEmitter {
       fileSize: nextTrack.file_size || 0,
       suffix: nextTrack.suffix || '',
       source: nextTrack.source || 'local',
+      genre: nextTrack.genre || '',
       nextStartOffsetMs: nextStartOffsetMs,
     }));
     this._lastAppliedNextEntryMs = nextStartOffsetMs;
@@ -1189,6 +1196,7 @@ class MusicPlayer extends EventEmitter {
         fileSize: nextTrack.file_size || 0,
         suffix: nextTrack.suffix || '',
         source: nextTrack.source || 'local',
+        genre: nextTrack.genre || '',
         nextStartOffsetMs: entryMs,
       }));
       this._maybeStartNextDecoder();
@@ -1278,8 +1286,11 @@ class MusicPlayer extends EventEmitter {
       } catch (_) {}
       this._emitAudioControl('clear_next');
     } else if (this._fe_state === 'playing') {
-      // 流式与整曲缓冲都支持预载下一首；流式路径在预载时按规划入轨位置 seek。
-      this._preloadNextTrack();
+      // 当前若正以流式链路播放本地曲目，AutoMix 过渡（时间拉伸交叠）需要完整 AudioBuffer：
+      // 切回整曲缓冲后重新起播（起播流程会自己预载下一首）；否则直接预载下一首。
+      let restarted = false;
+      try { restarted = this._restartForBufferMode(this._fe_position) === true; } catch (_) {}
+      if (!restarted) this._preloadNextTrack();
     }
   }
 

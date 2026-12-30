@@ -795,17 +795,8 @@
    * 这正是播放器进度条上标记的「过渡点」，比按段落猜更贴近用户预期。
    */
   function _bgmComputePlans(slides) {
-    const planner = window.AutoMixPlanner;
-    if (!planner) {
-      // AutoMix 关闭时 planner 脚本按需加载；故事回放需要它来算过渡点
-      if (window.App && typeof window.App.loadAutoMixScripts === 'function' && _bgm && !_bgm.plannerWait) {
-        _bgm.plannerWait = window.App.loadAutoMixScripts().then(function () {
-          if (_bgm) { _bgm.plannerWait = null; _bgmComputePlans(slides); }
-        }).catch(function () { if (_bgm) _bgm.plannerWait = null; });
-      }
-      return;
-    }
-    if (!planner.plan || !slides || !_bgm) return;
+    // AM++ AutoMix：规划在主进程 worker 里完成（plan_automix_transitions），渲染侧不再有规划脚本
+    if (!slides || !_bgm) return;
     const items = [];
     const meta = [];
     const options = {
@@ -845,12 +836,7 @@
     };
 
     const invoke = window.__electronAPI && window.__electronAPI.invoke;
-    if (!invoke) {
-      apply(items.map(function (item) {
-        try { return planner.plan(item.profileA, item.profileB, item.options); } catch (_) { return null; }
-      }));
-      return;
-    }
+    if (!invoke) return;
 
     const token = _bgmCancelPlan();
     const key = 'bgmplan-' + (_bgm.planSeq = (_bgm.planSeq || 0) + 1);

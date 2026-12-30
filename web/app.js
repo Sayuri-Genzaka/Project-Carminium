@@ -2917,7 +2917,6 @@
 
   /* ================= AutoMix 分析/规划 ================= */
 
-  var _planner = null;
   var _profileClient = null;
   var _currentProfile = null;
   var _nextProfile = null;
@@ -2935,13 +2934,11 @@
   var _nextTrackMeta = null;
 
   function _initAutoMixAnalysis() {
-    _planner = window.AutoMixPlanner || null;
+    // AM++ AutoMix：规划与渲染都在主进程 worker 完成（automix/index.js / automix/render.js），
+    // 渲染进程不再加载旧的 automix_planner.js / automix_render.js。
     _profileClient = (window.App && window.App.profileClient) || _profileClient || null;
-    if (_planner) {
-      console.log('[app] AutoMix initialized',
-        'planner=' + !!_planner,
-        'profileClient=' + !!_profileClient);
-    }
+    console.log('[app] AutoMix initialized (AM++ engine)',
+      'profileClient=' + !!_profileClient);
   }
 
   // ── AutoMix 按需加载与启停 ───────────────────────────────────────────
@@ -2964,15 +2961,8 @@
   }
 
   function _loadAutoMixScripts() {
-    if (window.AutoMixPlanner && window.AutoMixRender) return Promise.resolve();
-    if (_autoMixScriptsPromise) return _autoMixScriptsPromise;
-    _autoMixScriptsPromise = _loadScriptOnce('automix_render.js')
-      .then(function () { return _loadScriptOnce('automix_planner.js'); })
-      .catch(function (e) {
-        _autoMixScriptsPromise = null;
-        throw e;
-      });
-    return _autoMixScriptsPromise;
+    // AM++ AutoMix 不需要渲染侧脚本
+    return Promise.resolve();
   }
   App.loadAutoMixScripts = _loadAutoMixScripts;
 
@@ -3043,18 +3033,37 @@
       suffix: cmd.suffix || '',
       source: cmd.source || 'local',
       external: !!cmd.external,
+      genre: cmd.genre || '',
     };
   }
 
   function _trackMetaOf(track) {
     return {
+      title: String(track.title || '').trim(),
+      artist: String(track.artist || track.albumArtist || '').trim(),
       album: String(track.album || '').trim(),
       albumArtist: String(track.albumArtist || '').trim(),
       trackNumber: Number(track.trackNumber) || 0,
       discNumber: Number(track.discNumber) || 0,
       external: !!track.external,
+      genre: String(track.genre || '').trim(),
       durationMs: Number(track.durationMs || track.duration_ms) || 0,
     };
+  }
+
+  /** 触发主进程预取该曲目的 Apple 在线分析（严格匹配后缓存；离线/未匹配静默失败） */
+  function _prefetchAppleAutmix(track) {
+    try {
+      if (!track || !track.title) return;
+      if (!window.__electronAPI || !window.__electronAPI.invoke) return;
+      Promise.resolve(window.__electronAPI.invoke('prefetch_apple_autmix', {
+        title: track.title || '',
+        artist: track.artist || track.albumArtist || '',
+        album: track.album || '',
+        albumArtist: track.albumArtist || '',
+        durationMs: Number(track.durationMs || track.duration_ms) || 0,
+      })).catch(function () {});
+    } catch (_) {}
   }
 
   // 临时文件（打开方式/拖拽）与短音频一律不走 AutoMix 分析/过渡规划：
@@ -3098,18 +3107,19 @@
       suffix: suffix,
       source: track.source || 'local',
       external: !!track.external,
+      genre: track.genre || '',
     };
   }
 
-  /** 同专辑、同碟（或紧邻下一碟）、轨号紧接：才考虑「保留原文件过渡」。 */
+  /** AM++ 过渡规划自行判断 BeatMatched / Smart / DeadAir / Fallback，不再有专辑连号特判。 */
   function _isAlbumSequence(cur, next) {
-    return !!(_planner && _planner.isAlbumSequence && _planner.isAlbumSequence(cur, next));
+    return false;
   }
 
   /** 取（或重取）当前曲档案；token 变化即作废更早的请求 */
   function _ensureCurrentProfile(track) {
     if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled) return;
-    if (!_planner || !_profileClient) return;
+    if (!_profileClient) return;
     _currentProfile = null;
     var token = ++_currentProfileToken;
     _profileClient.ensure(track, { priority: 2 }).then(function (profile) {
@@ -3127,9 +3137,10 @@
 
   function _analyzeCurrentTrack(cmd) {
     if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled) return;
-    if (!_planner || !_profileClient) return;
+    if (!_profileClient) return;
     var track = _profileTrack(cmd);
     if (!track.id) return;
+    _prefetchAppleAutmix(track);
     if (track.id !== _currentProfileId) {
       // 换歌了：上一对（A,B）的方案必须立即作废，
       // 否则在旧 plan 的 exitMs 上会按上一首的时间轴触发淡变。
@@ -3162,7 +3173,7 @@
    */
   function _syncAutoMixCurrent(track) {
     if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled) return;
-    if (!_planner || !_profileClient || !track) return;
+    if (!_profileClient || !track) return;
     var t = _profileTrackFromQueue(track);
     if (!t.id) return;
     if (_isShortOrExternalMeta(_trackMetaOf(t))) {
@@ -3201,9 +3212,10 @@
 
   function _analyzeNextTrack(cmd) {
     if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled) return;
-    if (!_planner || !_profileClient) return;
+    if (!_profileClient) return;
     var track = _profileTrack(cmd);
     if (!track.id) return;
+    _prefetchAppleAutmix(track);
     if (track.id !== _nextProfileId) {
       // 下一首换了：旧计划（尤其 gaplessFallback）必须立刻失效，
       // 不能等新档案回来才覆盖，否则新 buffer 会按旧计划切换。
@@ -3260,11 +3272,19 @@
   }
 
   function _applyTransitionPlan(plan, retained) {
-    if (!plan || !_audioEngine) return;
-    _lastPlan = plan;
-    _audioEngine.setTransitionPlan(plan);
-    console.log('[app] AutoMix plan ' + (retained ? 'retained: ' : 'selected: ') + _planner.describe(plan),
-      'conf=' + plan.confidence, 'resolved=' + !!(_currentProfile && _nextProfile));
+    if (!_audioEngine) return;
+    _lastPlan = plan || null;
+    _audioEngine.setTransitionPlan(plan || null);
+    if (!plan) {
+      if (App.nowPlaying && App.nowPlaying.clearTransitionPoint) App.nowPlaying.clearTransitionPoint();
+      if (window.__electronAPI && window.__electronAPI.invoke) {
+        try { Promise.resolve(window.__electronAPI.invoke('set_transition_plan', null)).catch(function () { }); } catch (_) {}
+      }
+      return;
+    }
+    console.log('[app] AutoMix plan ' + (retained ? 'retained: ' : 'selected: ') +
+      (plan.summary || plan.styleName || ''), 'conf=' + plan.confidence,
+      'resolved=' + !!(_currentProfile && _nextProfile));
 
     var curDuration = _audioEngine._currentDurationMs ||
       (_currentProfile && _currentProfile.durationMs) || 0;
@@ -3279,7 +3299,7 @@
   }
 
   function _maybeComputePlan() {
-    if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled || !_planner) return;
+    if (!_autoMixEnabled || !_audioEngine || !_audioEngine._crossfadeEnabled) return;
     // 任一侧是临时文件/短音频：不规划交叠过渡（见 _isShortOrExternalMeta）。
     if (_isShortOrExternalMeta(_currentTrackMeta) || _isShortOrExternalMeta(_nextTrackMeta)) {
       _clearAutoMixTransition();
@@ -3289,19 +3309,32 @@
     if (_lastPlan && (_audioEngine._crossfadeActive || _audioEngine._renderedTransition)) return;
 
     var options = {
-      fallbackDurationMs: _audioEngine._crossfadeDurationMs,
-      radical: !!_audioEngine._radicalTransitions,
-      // 下一首是流式时没有 playbackRate/resample，只能规划 ratio=1。
-      nextStreaming: !!_audioEngine._nextIsStreaming,
-      // 新建计划时退出点必须位于当前播放位置之后的可达未来。
+      // AM++ Core27：过渡点必须至少比当前播放位置晚 10.5 秒
       currentPositionMs: _audioEngine.getRenderPositionMs ? _audioEngine.getRenderPositionMs() : 0,
-      // 同专辑按原顺序播放（专辑同名 + 碟/轨连号）＝作者设计好的连续曲，
-      // 直接让位给自然结束的无缝切换，不做任何重叠。不看边界留白。
-      albumSequence: _isAlbumSequence(_currentTrackMeta, _nextTrackMeta),
+      durationAMs: (_currentTrackMeta && _currentTrackMeta.durationMs) || 0,
+      durationBMs: (_nextTrackMeta && _nextTrackMeta.durationMs) || 0,
+      genreA: (_currentTrackMeta && _currentTrackMeta.genre) || '',
+      genreB: (_nextTrackMeta && _nextTrackMeta.genre) || '',
+      // Apple 在线分析严格匹配用的曲目信息（主进程搜 Apple 目录 → audio-analysis / flexml-analysis）
+      trackA: _currentTrackMeta ? {
+        title: _currentTrackMeta.title || '', artist: _currentTrackMeta.artist || '',
+        album: _currentTrackMeta.album || '', albumArtist: _currentTrackMeta.albumArtist || '',
+        durationMs: _currentTrackMeta.durationMs || 0,
+      } : null,
+      trackB: _nextTrackMeta ? {
+        title: _nextTrackMeta.title || '', artist: _nextTrackMeta.artist || '',
+        album: _nextTrackMeta.album || '', albumArtist: _nextTrackMeta.albumArtist || '',
+        durationMs: _nextTrackMeta.durationMs || 0,
+      } : null,
+      a: _currentProfileId || '',
+      b: _nextProfileId || '',
     };
-    var retained = !!(_lastPlan && _planner.canRetainPlan &&
-      _planner.canRetainPlan(_lastPlan, _currentProfile, _nextProfile, options));
-    // 引擎里仍是同一份计划时，连 IPC 和 UI 标记都不重复刷新。
+
+    var profileA = _currentProfile;
+    var profileB = _nextProfile;
+    // 同一对档案（含 id）已算出过的计划直接复用
+    var retained = !!(_lastPlan && _lastPlan.__pairKey &&
+      _lastPlan.__pairKey === ((_currentProfileId || '') + '|' + (_nextProfileId || '')));
     if (retained && _audioEngine._transitionPlan === _lastPlan) return;
     if (retained) {
       _cancelPlanRequest();
@@ -3309,13 +3342,10 @@
       return;
     }
 
-    var profileA = _currentProfile;
-    var profileB = _nextProfile;
     var invoke = window.__electronAPI && window.__electronAPI.invoke;
-    // 只有两侧档案齐全的非专辑连续曲才需要重算；其余都是常量级廉价计划。
-    if (!invoke || !profileA || !profileB || options.albumSequence) {
+    if (!invoke) {
       _cancelPlanRequest();
-      _applyTransitionPlan(_planner.plan(profileA, profileB, options), false);
+      _applyTransitionPlan(null, false);
       return;
     }
 
@@ -3333,7 +3363,8 @@
       if (_currentProfile !== profileA || _nextProfile !== profileB) return;
       if (!_audioEngine || !_audioEngine._crossfadeEnabled) return;
       if (_audioEngine._crossfadeActive || _audioEngine._renderedTransition) return;
-      _applyTransitionPlan(plan || _planner.plan(null, null, options), false);
+      if (plan) plan.__pairKey = (_currentProfileId || '') + '|' + (_nextProfileId || '');
+      _applyTransitionPlan(plan || null, false);
     }, function (err) {
       if (token !== _planRequestToken) return;
       if (_pendingPlanKey === key) _pendingPlanKey = '';
@@ -3341,7 +3372,7 @@
       if (_currentProfile !== profileA || _nextProfile !== profileB) return;
       if (!_audioEngine || !_audioEngine._crossfadeEnabled) return;
       if (_audioEngine._crossfadeActive || _audioEngine._renderedTransition) return;
-      _applyTransitionPlan(_planner.plan(null, null, options), false);
+      _applyTransitionPlan(null, false);
     });
   }
 
@@ -3350,7 +3381,7 @@
     lastPlan: function () { return _lastPlan; },
     profiles: function () { return { current: _currentProfile, next: _nextProfile }; },
     stats: function () { return _profileClient ? _profileClient.profileStats() : Promise.resolve(null); },
-    describe: function () { return (_planner && _lastPlan) ? _planner.describe(_lastPlan) : ''; },
+    describe: function () { return _lastPlan ? (_lastPlan.summary || '') : ''; },
   };
 
   function _promptImportSubsonicPlaylists() {

@@ -208,6 +208,7 @@
       this._preRender = null;
       this._preRenderToken = 0;
       this._renderedTransition = null;
+    this._liveTransition = null;
       this._renderedTail = null;
       this._lastTransitionRendered = false;
 
@@ -1061,13 +1062,8 @@
           if (this._currentSource !== source) return;
 
           if (this._crossfadeActive) return;
-
-          if (this._gaplessScheduledSource) {
-            this._promoteGaplessScheduled();
-          } else {
-            this._isPlaying = false;
-            if (this.onEnded) this.onEnded();
-          }
+          this._isPlaying = false;
+          if (this.onEnded) this.onEnded();
         }
       };
 
@@ -1620,43 +1616,26 @@
         this._washSend.send.gain.value = effectiveVol;
       }
 
-      // 离线过渡：渲染缓冲整体经 rendGain 缩放；续播源还处在淡入斜坡里时
-      // 按当前位置重排剩余斜坡，避免改音量把下一首开头顶出跳变。
+      // AutoMix 离线过渡进行中：直接缩放渲染缓冲/续播源的增益
       var rstate = this._renderedTransition;
       if (rstate) {
         var rnow = this._ctx ? this._ctx.currentTime : 0;
-        var oldVol = (typeof rstate.vol === 'number') ? rstate.vol : effectiveVol;
-        try { rstate.rendGain.gain.value = effectiveVol; } catch (_) {}
-        try {
-          var ng = rstate.nextGain.gain;
-          if (rnow < rstate.contStartCtx) {
-            ng.cancelScheduledValues(rnow);
-            ng.setValueAtTime(0, rstate.contStartCtx);
-            ng.linearRampToValueAtTime(effectiveVol, rstate.endCtx);
-          } else if (rnow < rstate.endCtx) {
-            var frac = rstate.endFadeSec > 0 ? (rnow - rstate.contStartCtx) / rstate.endFadeSec : 1;
-            var cur = oldVol * Math.max(0, Math.min(1, frac));
-            ng.cancelScheduledValues(rnow);
-            ng.setValueAtTime(cur, rnow);
-            ng.linearRampToValueAtTime(effectiveVol, rstate.endCtx);
-          } else {
-            ng.value = effectiveVol;
-          }
-        } catch (_) {}
+        try { if (rstate.rendGain) rstate.rendGain.gain.value = effectiveVol; } catch (_) {}
+        try { if (rstate.nextGain) rstate.nextGain.gain.value = effectiveVol; } catch (_) {}
+        try { if (rstate.tailGain) rstate.tailGain.gain.value = effectiveVol; } catch (_) {}
         try {
           if (rnow < rstate.when && this._currentGain) {
             var cg = this._currentGain.gain;
             cg.cancelScheduledValues(rnow);
             cg.setValueAtTime(effectiveVol, rnow);
             cg.setValueAtTime(effectiveVol, rstate.when);
-            cg.linearRampToValueAtTime(0, rstate.when + rstate.leadFadeSec);
+            cg.linearRampToValueAtTime(0, rstate.when + (rstate.leadFadeSec || 0.006));
           }
         } catch (_) {}
         rstate.vol = effectiveVol;
         if (this._renderedTail && this._renderedTail.gain) {
           try { this._renderedTail.gain.gain.value = effectiveVol; } catch (_) {}
         }
-        this._cachedCrossfadeCurves = null;
         return;
       }
       if (this._renderedTail && this._renderedTail.gain) {
@@ -1760,47 +1739,12 @@
       return linear;
     }
 
-    _rescaleActiveCrossfade(amplitude) {
-      if (!this._ctx) return;
-      var t0 = this._crossfadeStartCtxTime;
-      var duration = this._crossfadeDurationSec;
-      if (!(duration > 0) || !(t0 >= 0)) return;
-
-      var now = this._ctx.currentTime;
-      var schedStart = Math.max(now, t0);
-      var elapsed = Math.max(0, Math.min(duration, schedStart - t0));
-      var progress = duration > 0 ? elapsed / duration : 1;
-      var tail = Math.max(0.01, duration - elapsed);
-
-      var full = this._getCrossfadeCurves(Math.max(2, Math.round(duration * this._ctx.sampleRate)));
-      var outTail = this._subCurve(full.fadeOut, progress);
-      var inTail = this._subCurve(full.fadeIn, progress);
-
-      var outNode = this._crossfadeOutNode;
-      var inNode = this._crossfadeInNode;
-      try {
-        if (outNode) {
-          outNode.gain.cancelScheduledValues(schedStart);
-          outNode.gain.setValueCurveAtTime(outTail, schedStart, tail);
-        }
-        if (inNode) {
-          inNode.gain.cancelScheduledValues(schedStart);
-          inNode.gain.setValueCurveAtTime(inTail, schedStart, tail);
-        }
-      } catch (e) {
-        // 排程冲突时保持当前瞬时增益，不把淡出中的 A 突然拉回满音量
-      }
-    }
-
-    _subCurve(curve, fromProgress) {
-      var n = curve.length;
-      if (n < 2) return new Float32Array([curve[0] || 0, curve[0] || 0]);
-      var p = Math.max(0, Math.min(1, fromProgress));
-      var startIdx = Math.min(n - 2, Math.floor(p * (n - 1)));
-      var out = new Float32Array(n - startIdx);
-      for (var i = 0; i < out.length; i++) out[i] = curve[startIdx + i];
-      return out;
-    }
+    /* ================= AutoMix（AM++ 引擎）过渡执行 =================
+     * 旧的自研 AutoMix（节拍/情绪打分 → EQ 交换 → 水洗 → 变速预滚 → 无缝预排）已整体移除。
+     * 规划来自 AM++ 27.2.1 决策链（automix/index.js），音频由 automix/render.js 离线渲染成
+     * 一整段过渡缓冲后按音频时钟排程；渲染来不及或下一首是流式时落到这里的现场等功率交叉淡化
+     * （AM++ fallback style 1 的曲线）。
+     */
 
     async setNextInfo(filePath, durationMs, forceStreaming, nextStartOffsetMs, streamId) {
       // 预载路解码流 id：PCM 到达时只接受这一路
@@ -1914,69 +1858,53 @@
       this._checkCrossfadeTrigger();
     }
 
-    startCrossfade(whenCtx) {
-      this._cancelGaplessSchedule();
-      this._cancelPreRender();
-      this._lastTransitionRendered = false;
-      this._tempoPreRollAdvanceMs = 0;
-      this._tempoAdjustActive = 0;
-      var t0 = (typeof whenCtx === 'number' && isFinite(whenCtx) && this._ctx)
-        ? Math.max(this._ctx.currentTime, whenCtx) : (this._ctx ? this._ctx.currentTime : 0);
-      this._liveCrossfadeStartCtxTime = t0;
-      this._lastTransitionExecution = this._transitionPlan
-        ? (this._transitionPlan.strategy || 'crossfade') : 'crossfade';
-      // 离线预渲染未完成时不再瞬时拉伸，但仍保留计划好的完整交叠；
-      // 只在源音频确实不够时按剩余长度收敛，绝不暗中压回 2.2–4.2 秒。
-      this._liveFallbackActive = !!(this._transitionPlan && this._transitionPlan.tempoPlan &&
-        this._transitionPlan.pitchPreservingRequested && !this._seamlessMicroFade);
-      var currentIsBuffer = !!this._currentBuffer;
-      var nextIsBuffer = !!this._nextBuffer;
-      var nextIsStreaming = this._nextIsStreaming || this._nextStreamingNode != null;
-
-      if (currentIsBuffer && nextIsBuffer && !nextIsStreaming) {
-        this._startBufferCrossfade(t0);
-      } else if (currentIsBuffer && nextIsStreaming) {
-        if (this._nextStreamingPrimed) {
-          this._startBufferToStreamingCrossfade(t0);
-        } else {
-          this._pendingBufferToStreamingCrossfade = true;
-          this._pendingBufferToStreamingSince = Date.now();
-          this._scheduledCrossfadeStartCtxTime = t0;
-          console.log('[AudioEngine] Deferred crossfade: waiting for next streaming PCM');
-        }
-      } else if (!currentIsBuffer && nextIsStreaming) {
-        this._startStreamingCrossfade(t0);
-      } else if (!currentIsBuffer && nextIsBuffer && !nextIsStreaming) {
-        this._startStreamingToBufferCrossfade(t0);
-      } else {
-        console.warn('[AudioEngine] startCrossfade: unsupported mode combination',
-          'currentBuffer:', currentIsBuffer, 'nextBuffer:', nextIsBuffer,
-          'nextStreaming:', nextIsStreaming);
+    _rescaleActiveCrossfade(amplitude) {
+      var st = this._renderedTransition;
+      if (st) {
+        try { if (st.rendGain) st.rendGain.gain.value = amplitude; } catch (_) {}
+        try { if (st.nextGain) st.nextGain.gain.value = amplitude; } catch (_) {}
+        return;
+      }
+      var lv = this._liveTransition;
+      if (lv && this._ctx) {
+        try {
+          var now = this._ctx.currentTime;
+          var p = lv.cfSec > 0 ? Math.max(0, Math.min(1, (now - lv.t0) / lv.cfSec)) : 1;
+          if (p < 1) {
+            var outCurve = this._subFadeCurve(lv.fadeOut, p);
+            var inCurve = this._subFadeCurve(lv.fadeIn, p);
+            var remain = Math.max(0.03, lv.cfSec * (1 - p));
+            var k = amplitude / (lv.amp || 1);
+            for (var i = 0; i < outCurve.length; i++) outCurve[i] *= k;
+            for (var j = 0; j < inCurve.length; j++) inCurve[j] *= k;
+            if (lv.curGain) lv.curGain.gain.setValueCurveAtTime(outCurve, now + 0.01, remain);
+            if (lv.nextGain) lv.nextGain.gain.setValueCurveAtTime(inCurve, now + 0.01, remain);
+            lv.fadeOut = outCurve; lv.fadeIn = inCurve; lv.t0 = now + 0.01; lv.cfSec = remain;
+            lv.amp = amplitude;
+          }
+        } catch (_) {}
       }
     }
 
-    _getLiveCrossfadeMs() {
-      if (this._seamlessMicroFade) return 50;
-      var plannedMs = this._getEffectiveCrossfadeMs();
-      if (!this._liveFallbackActive || !(plannedMs > 0)) return plannedMs;
+    _subFadeCurve(arr, fromProgress) {
+      if (!arr || !arr.length) return new Float32Array([0, 0]);
+      var idx = Math.max(0, Math.min(arr.length - 1, Math.floor(fromProgress * (arr.length - 1))));
+      var out = arr.slice(idx);
+      return out.length >= 2 ? out : new Float32Array([arr[arr.length - 1], arr[arr.length - 1]]);
+    }
 
-      // 现场兜底不执行 tempoPlan 的源映射，因此只能按原速可消耗的剩余音频
-      // 做安全收敛。正常情况下两轨长度充足，返回值就是完整的长交叠计划。
-      var plan = this._transitionPlan || {};
-      var exitMs = Number(plan.exitMs != null ? plan.exitMs : plan.transitionStartMs);
-      var renderPos = (typeof this.getRenderPositionMs === 'function') ? this.getRenderPositionMs() : exitMs;
-      if (!isFinite(renderPos)) renderPos = 0;
-      var startMs = (isFinite(exitMs) && exitMs >= 0) ? Math.max(exitMs, renderPos) : renderPos;
-      var userRate = (this._userRate > 0) ? this._userRate : 1;
-      var safeMs = plannedMs;
-      if (this._currentBuffer && isFinite(this._currentBuffer.duration)) {
-        safeMs = Math.min(safeMs, (this._currentBuffer.duration * 1000 - startMs - 80) / userRate);
-      }
-      if (this._nextBuffer && isFinite(this._nextBuffer.duration)) {
-        var entryMs = Number(plan.nextStartOffsetMs) || 0;
-        safeMs = Math.min(safeMs, (this._nextBuffer.duration * 1000 - entryMs - 80) / userRate);
-      }
-      return Math.max(250, Math.min(plannedMs, safeMs));
+    _trackCrossfade(outNode, inNode, t0, cfSec) {
+      this._crossfadeOutNode = outNode || null;
+      this._crossfadeInNode = inNode || null;
+      this._crossfadeStartCtxTime = (typeof t0 === 'number' && isFinite(t0)) ? t0 : -1;
+      this._crossfadeDurationSec = (typeof cfSec === 'number' && isFinite(cfSec) && cfSec > 0) ? cfSec : 0;
+    }
+
+    _clearCrossfadeTracking() {
+      this._crossfadeOutNode = null;
+      this._crossfadeInNode = null;
+      this._crossfadeStartCtxTime = -1;
+      this._crossfadeDurationSec = 0;
     }
 
     _scheduleCrossfadeEndTimer(t0, cfMs) {
@@ -1987,627 +1915,93 @@
       this._crossfadeTimer = setTimeout(function () { self._finishTransition(); }, waitMs);
     }
 
-    _startStreamingToBufferCrossfade(startAt) {
-      if (!this._nextBuffer) {
-        console.warn('[AudioEngine] _startStreamingToBufferCrossfade: no next buffer');
-        return;
-      }
-
-      const cfMs = this._getLiveCrossfadeMs();
-      const cfSec = cfMs / 1000;
-      const cfFrames = Math.round(cfSec * this._ctx.sampleRate);
-      if (cfFrames <= 0) return;
-
-      this._crossfadeActive = true;
-      const now = (typeof startAt === 'number' && isFinite(startAt)) ? startAt : this._ctx.currentTime;
-
-      this._attachOutgoingDeck(this._currentStreamingGain, now, cfSec);
-      var curves = this._getCrossfadeCurves(cfFrames);
-      if (this._currentStreamingGain) {
-        this._currentStreamingGain.gain.cancelScheduledValues(now);
-        this._currentStreamingGain.gain.setValueCurveAtTime(curves.fadeOut, now, cfSec);
-      }
-
-      var nextSrc = new AudioBufferSourceNode(this._ctx, { buffer: this._nextBuffer });
-      var nextGain = this._ctx.createGain();
-      nextGain.gain.value = 0;
-      this._connectDeckSource(nextSrc, nextGain, this._nextBuffer);
-
-      if (!this._attachIncomingDeck(nextGain, now, cfSec)) {
-        nextGain.connect(this._effectsInput || this._outputNode);
-      }
-
-      var nextOffsetSec = 0;
-      if (this._transitionPlan && this._transitionPlan.nextStartOffsetMs > 0) {
-        nextOffsetSec = Math.min(this._transitionPlan.nextStartOffsetMs / 1000, this._nextBuffer.duration - 0.1);
-      }
-      nextSrc.playbackRate.value = this._userRate;
-      nextSrc.start(now, nextOffsetSec);
-      nextGain.gain.setValueCurveAtTime(curves.fadeIn, now, cfSec);
-
-      this._xfadeAnchor = { ctxTime: now, baseMs: Math.round(nextOffsetSec * 1000), rate: this._userRate, streaming: false };
-      this._nextSource = nextSrc;
-      this._nextGain = nextGain;
-      this._trackCrossfade(this._currentStreamingGain, nextGain, now, cfSec);
-      this._scheduleCrossfadeStartCallback(now);
-      this._scheduleCrossfadeEndTimer(now, cfMs);
-      console.log('[AudioEngine] Streaming→Buffer crossfade scheduled:', cfMs, 'ms');
-    }
-
-    _startBufferCrossfade(startAt) {
-      if (!this._currentSource || !this._currentGain || !this._nextBuffer) {
-        console.warn('[AudioEngine] _startBufferCrossfade: missing source or buffer');
-        return;
-      }
-
-      const cfMs = this._getLiveCrossfadeMs();
-      const cfSec = cfMs / 1000;
-      const cfFrames = Math.round(cfSec * this._ctx.sampleRate);
-      if (cfFrames <= 0) return;
-
-      this._crossfadeActive = true;
-      const now = (typeof startAt === 'number' && isFinite(startAt)) ? startAt : this._ctx.currentTime;
-
-      this._attachOutgoingDeck(this._currentGain, now, cfSec);
-      var curves = this._getCrossfadeCurves(cfFrames);
-
-      const nextSrc = new AudioBufferSourceNode(this._ctx, { buffer: this._nextBuffer });
-      const nextGain = this._ctx.createGain();
-      nextGain.gain.value = 0;
-      this._connectDeckSource(nextSrc, nextGain, this._nextBuffer);
-
-      if (!this._attachIncomingDeck(nextGain, now, cfSec)) {
-        nextGain.connect(this._effectsInput || this._outputNode);
-      }
-
-      var nextOffsetSec = 0;
-      if (this._transitionPlan && this._transitionPlan.nextStartOffsetMs > 0) {
-        nextOffsetSec = Math.min(this._transitionPlan.nextStartOffsetMs / 1000, this._nextBuffer.duration - 0.1);
-      }
-      nextSrc.playbackRate.value = this._userRate;
-      nextSrc.start(now, nextOffsetSec);
-
-      this._xfadeAnchor = { ctxTime: now, baseMs: Math.round(nextOffsetSec * 1000), rate: this._userRate, streaming: false };
-      this._nextSource = nextSrc;
-      this._nextGain = nextGain;
-
-      this._currentGain.gain.cancelScheduledValues(now);
-      this._currentGain.gain.setValueCurveAtTime(curves.fadeOut, now, cfSec);
-      nextGain.gain.setValueCurveAtTime(curves.fadeIn, now, cfSec);
-      this._trackCrossfade(this._currentGain, nextGain, now, cfSec);
-
-      console.log('[AudioEngine] Buffer crossfade scheduled:', cfMs, 'ms');
-      this._scheduleCrossfadeStartCallback(now);
-      this._scheduleCrossfadeEndTimer(now, cfMs);
-    }
-
-    _startStreamingCrossfade(startAt) {
-      if (!this._currentStreamingNode) {
-        console.warn('[AudioEngine] _startStreamingCrossfade: no current streaming node');
-        return;
-      }
-
-      this._ensureNextStreamingNode({ paused: true });
-      if (!this._nextStreamingNode) {
-        console.warn('[AudioEngine] _startStreamingCrossfade: cannot create next streaming node');
-        return;
-      }
-
-      const cfMs = this._getLiveCrossfadeMs();
-      const cfSec = cfMs / 1000;
-      const cfFrames = Math.round(cfSec * this._ctx.sampleRate);
-      if (cfFrames <= 0) return;
-
-      this._crossfadeActive = true;
-      const now = (typeof startAt === 'number' && isFinite(startAt)) ? startAt : this._ctx.currentTime;
-      this._resumeNextStreamingWorklet(now);
-
-      var curves = this._getCrossfadeCurves(cfFrames);
-      this._attachOutgoingDeck(this._currentStreamingGain, now, cfSec);
-      this._attachIncomingDeck(this._nextStreamingGain, now, cfSec);
-      if (this._currentStreamingGain) {
-        this._currentStreamingGain.gain.cancelScheduledValues(now);
-        this._currentStreamingGain.gain.setValueCurveAtTime(curves.fadeOut, now, cfSec);
-      }
-      this._nextStreamingGain.gain.cancelScheduledValues(now);
-      this._nextStreamingGain.gain.setValueCurveAtTime(curves.fadeIn, now, cfSec);
-      this._trackCrossfade(this._currentStreamingGain, this._nextStreamingGain, now, cfSec);
-
-      this._xfadeAnchor = { ctxTime: now, baseMs: this._nextStartOffsetMs || 0, rate: 1, streaming: true };
-      this._scheduleCrossfadeStartCallback(now);
-      this._scheduleCrossfadeEndTimer(now, cfMs);
-      console.log('[AudioEngine] Streaming crossfade scheduled:', cfMs, 'ms', 'entry=' + (this._nextStartOffsetMs || 0) + 'ms');
-    }
-
-    _startBufferToStreamingCrossfade(startAt) {
-      this._pendingBufferToStreamingCrossfade = false;
-      this._pendingBufferToStreamingSince = 0;
-
-      this._ensureNextStreamingNode({ paused: true });
-
-      const cfMs = this._getLiveCrossfadeMs();
-      const cfSec = cfMs / 1000;
-      const cfFrames = Math.round(cfSec * this._ctx.sampleRate);
-      if (cfFrames <= 0) return;
-
-      this._crossfadeActive = true;
-      var scheduled = (typeof startAt === 'number' && isFinite(startAt)) ? startAt : this._scheduledCrossfadeStartCtxTime;
-      const now = (typeof scheduled === 'number' && scheduled > this._ctx.currentTime + 0.005)
-        ? scheduled : this._ctx.currentTime;
-      this._resumeNextStreamingWorklet(now);
-
-      var curves = this._getCrossfadeCurves(cfFrames);
-      this._attachOutgoingDeck(this._currentGain, now, cfSec);
-      this._attachIncomingDeck(this._nextStreamingGain, now, cfSec);
-
-      if (this._currentGain) {
-        this._currentGain.gain.cancelScheduledValues(now);
-        this._currentGain.gain.setValueCurveAtTime(curves.fadeOut, now, cfSec);
-      }
-      if (this._nextStreamingGain) {
-        this._nextStreamingGain.gain.cancelScheduledValues(now);
-        this._nextStreamingGain.gain.setValueCurveAtTime(curves.fadeIn, now, cfSec);
-      }
-      this._trackCrossfade(this._currentGain, this._nextStreamingGain, now, cfSec);
-
-      this._xfadeAnchor = { ctxTime: now, baseMs: this._nextStartOffsetMs || 0, rate: 1, streaming: true };
-      this._scheduleCrossfadeStartCallback(now);
-      this._scheduleCrossfadeEndTimer(now, cfMs);
-      console.log('[AudioEngine] Buffer→Streaming crossfade scheduled:', cfMs, 'ms', 'entry=' + (this._nextStartOffsetMs || 0) + 'ms');
-    }
-
-    /* ---------- EQ 交换链（AutoMix） ----------
-     * 比 wash 更可控的过渡手法：A 逐步收掉低频、B 从中高频进入，在中点完成"低音交接"。
-     * 不使用压缩器（wash 的压缩器会在过渡里改变动态，听感像"被压扁"）。
-     */
-    _createEqSwapChain(role, deckGain, eq) {
-      var input = this._ctx.createGain();
-      var filter = this._ctx.createBiquadFilter();
-      filter.type = role === 'out' ? 'highpass' : 'lowpass';
-      filter.Q.value = 0.707;
-      filter.frequency.value = role === 'out' ? 22 : 20000;
-
-      var bass = this._ctx.createBiquadFilter();
-      bass.type = 'lowshelf';
-      bass.frequency.value = 180;
-      bass.gain.value = 0;
-
-      var mid = this._ctx.createBiquadFilter();
-      mid.type = 'peaking';
-      mid.frequency.value = 1250;
-      mid.Q.value = 1.0;
-      mid.gain.value = 0;
-
-      input.connect(filter);
-      filter.connect(bass);
-      bass.connect(mid);
-      return {
-        kind: 'eq',
-        role: role,
-        deckGain: deckGain || null,
-        input: input,
-        filter: filter,
-        bass: bass,
-        mid: mid,
-        output: mid,
-        nodes: [input, filter, bass, mid],
-        restoreTimer: null,
-      };
-    }
-
-    _setParamCurve(param, arr, t0, durSec) {
-      if (!param || !arr || !arr.length) return;
-      try {
-        if (typeof param.cancelScheduledValues === 'function') param.cancelScheduledValues(t0);
-        if (typeof param.setValueCurveAtTime === 'function') {
-          param.setValueCurveAtTime(arr, t0, durSec);
-        } else {
-          param.setValueAtTime(arr[0], t0);
-          param.linearRampToValueAtTime(arr[arr.length - 1], t0 + durSec);
-        }
-      } catch (_) {
-        try { param.value = arr[arr.length - 1]; } catch (__) {}
-      }
-    }
-
-    _sampleCurveArray(srcArr, n, fallback, lo, hi) {
-      var out = new Float32Array(n), R = window.AutoMixRender;
-      for (var i = 0; i < n; i++) {
-        var v = R && R.sampleCurve ? R.sampleCurve(srcArr, i / (n - 1), fallback)
-          : (srcArr && srcArr.length ? srcArr[Math.min(srcArr.length - 1, Math.round(i / (n - 1) * (srcArr.length - 1)))] : fallback);
-        out[i] = (lo != null && hi != null) ? Math.max(lo, Math.min(hi, v)) : v;
-      }
-      return out;
-    }
-
-    _engageOutgoingEq(deckGain, t0, cfSec, eq) {
-      if (!this._ctx || !deckGain) return null;
-      this._disposeWash(this._currentWash, deckGain);
-      var chain = this._createEqSwapChain('out', deckGain, eq);
-      try {
-        deckGain.disconnect();
-        deckGain.connect(chain.input);
-        chain.output.connect(this._effectsInput || this._outputNode);
-      } catch (e) {
-        this._disposeWash(chain, null);
-        return null;
-      }
-      var R = window.AutoMixRender, c = R && R.resolveEqCurves ? R.resolveEqCurves(this._transitionPlan) : null;
-      var n = 64, maxHz = Math.min(19500, this._ctx.sampleRate * 0.45);
-      this._setParamCurve(chain.filter.frequency,
-        c ? this._sampleCurveArray(c.aHpHz, n, 22, 20, maxHz) : this._sampleCurveArray(null, n, 22, 20, maxHz), t0, cfSec);
-      this._setParamCurve(chain.bass.gain,
-        c ? this._sampleCurveArray(c.aBassDb, n, 0, -18, 6) : this._sampleCurveArray(null, n, 0, -18, 6), t0, cfSec);
-      if (c && c.aMidDb) {
-        this._setParamCurve(chain.mid.gain, this._sampleCurveArray(c.aMidDb, n, 0, -12, 6), t0, cfSec);
-      }
-      this._currentWash = chain;
-      return chain;
-    }
-
-    _routeIncomingEq(deckGain, t0, cfSec, eq) {
-      if (!this._ctx || !deckGain) return null;
-      this._disposeWash(this._nextWash, null);
-      var chain = this._createEqSwapChain('in', deckGain, eq);
-      try {
-        deckGain.disconnect();
-        deckGain.connect(chain.input);
-        chain.output.connect(this._effectsInput || this._outputNode);
-      } catch (e) {
-        this._disposeWash(chain, null);
-        return null;
-      }
-      var R = window.AutoMixRender, c = R && R.resolveEqCurves ? R.resolveEqCurves(this._transitionPlan) : null;
-      var n = 64, maxHz = Math.min(19500, this._ctx.sampleRate * 0.45);
-      this._setParamCurve(chain.filter.frequency,
-        c ? this._sampleCurveArray(c.bLpHz, n, maxHz, 80, maxHz) : this._sampleCurveArray(null, n, maxHz, 80, maxHz), t0, cfSec);
-      this._setParamCurve(chain.bass.gain,
-        c ? this._sampleCurveArray(c.bBassDb, n, 0, -18, 6) : this._sampleCurveArray(null, n, 0, -18, 6), t0, cfSec);
-      if (c && c.bMidDb) {
-        this._setParamCurve(chain.mid.gain, this._sampleCurveArray(c.bMidDb, n, 0, -12, 6), t0, cfSec);
-      }
-
-      // 曲线在 t0+cfSec 已收回到中性频率/增益，之后拆除节点不会改变音色。
-      var self = this;
-      var leadSec = Math.max(0, t0 - this._ctx.currentTime);
-      chain.restoreTimer = setTimeout(function () {
-        chain.restoreTimer = null;
-        var live = chain.deckGain &&
-          (chain.deckGain === self._currentGain || chain.deckGain === self._currentStreamingGain);
-        self._disposeWash(chain, live ? chain.deckGain : null);
-        if (self._currentWash === chain) self._currentWash = null;
-        if (self._nextWash === chain) self._nextWash = null;
-      }, Math.ceil((leadSec + cfSec + 0.15) * 1000));
-      this._nextWash = chain;
-      return chain;
-    }
-
-    _planEq() {
+    /** 现场等功率交叉淡化：离线渲染未就绪、下一首流式、采样率不匹配时的兜底。 */
+    _startLiveFallbackTransition(t0) {
       var plan = this._transitionPlan;
-      if (!plan || !plan.eq || !plan.eq.enabled) return null;
-      if (this._liveFallbackActive || this._seamlessMicroFade) return null;
-      if (plan.strategy === 'hard-cut' || plan.strategy === 'fixed-crossfade') return null;
-      return plan.eq;
-    }
+      var ctx = this._ctx;
+      if (!ctx) return false;
+      var curIsBuffer = !!this._currentBuffer;
+      var curGain = curIsBuffer ? this._currentGain : this._currentStreamingGain;
+      var nextIsBuffer = !!this._nextBuffer && !this._nextIsStreaming;
+      var nextIsStreaming = !nextIsBuffer && (this._nextIsStreaming || this._nextStreamingNode != null);
+      if (!curGain || (!nextIsBuffer && !nextIsStreaming)) {
+        console.warn('[AudioEngine] AutoMix live fallback: decks not ready');
+        return false;
+      }
+      var durMs = plan && plan.durationMs > 0 ? plan.durationMs : this._crossfadeDurationMs;
+      var userRate = (this._userRate > 0) ? this._userRate : 1;
+      var renderPos = this.getRenderPositionMs();
+      var anchorMs = plan && plan.outgoingStartMs >= 0 ? plan.outgoingStartMs
+        : Math.max(0, this._currentDurationMs - durMs);
+      var startMs = Math.max(anchorMs, renderPos);
+      var availCurMs = curIsBuffer
+        ? (this._currentBuffer.duration * 1000 - startMs) / userRate
+        : Math.max(0, this._currentDurationMs - startMs);
+      var entryMs = plan && plan.incomingStartMs > 0 ? plan.incomingStartMs : 0;
+      var availNextMs = nextIsBuffer
+        ? (this._nextBuffer.duration * 1000 - entryMs) / userRate
+        : Math.max(0, this._nextDurationMs - entryMs);
+      var cfMs = Math.max(250, Math.min(durMs, availCurMs, availNextMs));
+      var cfSec = cfMs / 1000;
+      var cfFrames = Math.max(2, Math.round(cfSec * ctx.sampleRate));
+      var now = (typeof t0 === 'number' && isFinite(t0)) ? Math.max(ctx.currentTime, t0) : ctx.currentTime;
+      if (!(cfSec > 0.05)) return false;
 
-    _attachOutgoingDeck(deckGain, t0, cfSec) {
-      var eq = this._planEq();
-      var chain = null;
-      if (eq) chain = this._engageOutgoingEq(deckGain, t0, cfSec, eq);
-      // v2+ 规划器明确给出 eq:null（普通淡化/结构过渡/安全淡化）时必须走
-      // deck gain 自身曲线，不能回退到旧 wash，否则声明与听感不一致。
-      else if (!this._isModelPlan()) chain = this._engageOutgoingWash(deckGain, t0, cfSec);
-      // AutoMix 计划在干声之外再并联一层水洗湿声；旧 wash 链本身已带滤波/压缩，不重复叠加。
-      if (this._isModelPlan()) this._startWashSend(deckGain, t0, cfSec);
-      return chain;
-    }
+      this._crossfadeActive = true;
+      this._lastTransitionExecution = plan ? (plan.strategy || 'am') : 'fallback';
+      this._lastTransitionRendered = false;
 
-    _attachIncomingDeck(deckGain, t0, cfSec) {
-      var eq = this._planEq();
-      if (eq) return this._routeIncomingEq(deckGain, t0, cfSec, eq);
-      if (this._isModelPlan()) return null;
-      return this._routeIncomingWash(deckGain, t0, cfSec);
-    }
+      var curves = computeEqualPowerCurves(cfFrames, this._effectiveVolume());
+      var nextGain = null, nextSrc = null, nextNode = null;
+      var nextOffsetSec = entryMs / 1000;
 
-    _isModelPlan() {
-      var plan = this._transitionPlan;
-      return !!(plan && Number(plan.v) >= 2);
-    }
-
-    /* ---------- 过渡水洗（AutoMix 并联湿声） ----------
-     * 从退出曲淡出增益之前抽头，干声怎么淡都不影响湿声。
-     * 带通 → 压缩 + 补偿增益 → 直达 / 卷积混响 / 延迟回声三路汇入湿声总线。
-     * 湿声随淡化推进越来越响，淡化结束时干声归零，只剩这层被冲淡的糊声，
-     * 再在 1.2 秒内收掉，听感是整首歌被冲走而不是原样淡出。
-     * 用压扁的糊声盖住退出曲最后的尾巴，而不是把整段声音原样压平。
-     */
-    _startWashSend(deckGain, t0, cfSec) {
-      if (!this._ctx || !deckGain) return null;
-      var R = window.AutoMixRender;
-      if (!R || !R.resolveWash) return null;
-      if (this._seamlessMicroFade) return null;
-      var w = R.resolveWash(this._transitionPlan || {}, cfSec);
-      if (!w) return null;
-      this._disposeWashSend();
-
-      var ctx = this._ctx, sr = ctx.sampleRate;
-      var tap = this._resolveWashTap(deckGain);
-      var preFade = tap !== deckGain;
-      var send = ctx.createGain();
-      send.gain.value = preFade ? this._effectiveVolume() : 1;
-
-      var highpass = ctx.createBiquadFilter();
-      highpass.type = 'highpass';
-      highpass.frequency.value = w.hp0;
-      highpass.Q.value = 0.7;
-
-      var lowpass = ctx.createBiquadFilter();
-      lowpass.type = 'lowpass';
-      lowpass.frequency.value = w.lp0;
-      lowpass.Q.value = 0.6;
-
-      var convolver = ctx.createConvolver();
-      convolver.normalize = false;
-      var ir = R._internals && R._internals.makeWashImpulse
-        ? R._internals.makeWashImpulse(Math.round(w.irSec * sr), w.seed) : null;
-      if (ir) {
-        var irBuf = ctx.createBuffer(2, ir.left.length, sr);
-        irBuf.getChannelData(0).set(ir.left);
-        irBuf.getChannelData(1).set(ir.right);
-        convolver.buffer = irBuf;
+      if (nextIsBuffer) {
+        nextSrc = new AudioBufferSourceNode(ctx, { buffer: this._nextBuffer });
+        nextGain = ctx.createGain();
+        nextGain.gain.value = 0;
+        this._connectDeckSource(nextSrc, nextGain, this._nextBuffer);
+        nextGain.connect(this._effectsInput || this._outputNode);
+        var maxOff = Math.max(0, this._nextBuffer.duration - 0.05);
+        nextSrc.playbackRate.value = userRate;
+        nextSrc.start(now, Math.min(nextOffsetSec, maxOff));
+        this._nextSource = nextSrc;
+        this._nextGain = nextGain;
       } else {
-        convolver.buffer = this._makeExpansionImpulse(w.irSec, sr);
+        this._ensureNextStreamingNode({ paused: true });
+        nextNode = this._nextStreamingNode;
+        nextGain = this._nextStreamingGain;
+        if (!nextNode || !nextGain) { this._crossfadeActive = false; return false; }
+        this._resumeNextStreamingWorklet(now);
       }
-      var verb = ctx.createGain();
-      verb.gain.value = w.verb;
-
-      var delay = ctx.createDelay(1.0);
-      delay.delayTime.value = w.delaySec;
-      var feedback = ctx.createGain();
-      feedback.gain.value = w.feedback;
-
-      var body = ctx.createGain();
-      body.gain.value = w.body;
-      var echo = ctx.createGain();
-      echo.gain.value = w.echo;
-      var bus = ctx.createGain();
-      bus.gain.value = 0;
-
-      var comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = w.comp.threshold;
-      comp.knee.value = w.comp.knee;
-      comp.ratio.value = w.comp.ratio;
-      comp.attack.value = w.comp.attack;
-      comp.release.value = w.comp.release;
-
-      var makeup = ctx.createGain();
-      makeup.gain.value = w.comp.makeup;
-
-      var nodes = [send, highpass, lowpass, comp, makeup, body, verb,
-        convolver, delay, feedback, echo, bus];
       try {
-        tap.connect(send);
-        send.connect(highpass);
-        highpass.connect(lowpass);
-        lowpass.connect(comp);
-        comp.connect(makeup);
-        makeup.connect(body);
-        makeup.connect(convolver);
-        convolver.connect(verb);
-        makeup.connect(delay);
-        delay.connect(echo);
-        delay.connect(feedback);
-        feedback.connect(delay);
-        body.connect(bus);
-        verb.connect(bus);
-        echo.connect(bus);
-        bus.connect(this._effectsInput || this._outputNode);
+        curGain.gain.cancelScheduledValues(now);
+        curGain.gain.setValueCurveAtTime(curves.fadeOut, now, cfSec);
+        nextGain.gain.cancelScheduledValues(now);
+        nextGain.gain.setValueCurveAtTime(curves.fadeIn, now, cfSec);
       } catch (e) {
-        for (var i = 0; i < nodes.length; i++) this._safeDisconnect(nodes[i]);
-        return null;
+        console.warn('[AudioEngine] AutoMix live fallback curve failed:', e && e.message);
       }
-
-      var tailSec = w.tailSec, totalSec = cfSec + tailSec;
-      var sweepEnd = t0 + cfSec * 0.92;
-      lowpass.frequency.setValueAtTime(w.lp0, t0);
-      lowpass.frequency.exponentialRampToValueAtTime(w.lp1, sweepEnd);
-      highpass.frequency.setValueAtTime(w.hp0, t0);
-      highpass.frequency.exponentialRampToValueAtTime(w.hp1, sweepEnd);
-
-      var steps = Math.max(96, Math.ceil(totalSec * 40));
-      var curve = new Float32Array(steps);
-      var mixArr = this._transitionPlan && this._transitionPlan.mix
-        ? this._transitionPlan.mix.aGain : null;
-      for (var s = 0; s < steps; s++) {
-        var t = totalSec * s / (steps - 1);
-        var aGain = mixArr ? R.sampleCurve(mixArr, Math.min(1, t / cfSec), 1 - t / cfSec) : undefined;
-        curve[s] = Math.max(0, R.washEnvelopeAt(w, t, cfSec, preFade, aGain));
-      }
-      bus.gain.setValueCurveAtTime(curve, t0, totalSec);
-
-      var self = this;
-      var leadSec = Math.max(0, t0 - ctx.currentTime);
-      var handle = {
-        tap: tap,
-        send: send,
-        preFade: preFade,
-        nodes: nodes,
-        timer: setTimeout(function () {
-          self._disposeWashSendHandle(handle);
-        }, Math.ceil((leadSec + totalSec + 0.3) * 1000)),
+      this._trackCrossfade(curGain, nextGain, now, cfSec);
+      this._crossfadeEndCtxTime = now + cfSec;
+      this._xfadeAnchor = {
+        ctxTime: now,
+        baseMs: nextOffsetSec * 1000,
+        rate: nextIsBuffer ? userRate : 1,
+        streaming: nextIsStreaming,
       };
-      this._washSend = handle;
-      console.log('[AudioEngine] Transition wash send engaged:', Math.round(cfSec * 1000) + 'ms',
-        'peak=' + w.peak.toFixed(2), 'tap=' + (preFade ? 'pre-fade' : 'deck-gain'));
-      return handle;
-    }
-
-    // 退出曲在淡出增益之前的源节点；拿不到就退回 deck gain 本身。
-    _resolveWashTap(deckGain) {
-      if (deckGain === this._currentStreamingGain && this._currentStreamingNode) {
-        return this._currentStreamingNode;
-      }
-      if (this._currentSource) return this._currentSource;
-      return deckGain;
-    }
-
-    // 退出曲被 WSOLA 尾段替换后，湿声抽头要跟着换到新源上。
-    _retapWashSend(node) {
-      var handle = this._washSend;
-      if (!handle || !node || handle.tap === node) return;
-      try { handle.tap.disconnect(handle.send); } catch (_) {}
-      try {
-        node.connect(handle.send);
-        handle.tap = node;
-      } catch (_) {}
-    }
-
-    _disposeWashSend() {
-      var handle = this._washSend;
-      if (!handle) return;
-      this._washSend = null;
-      this._disposeWashSendHandle(handle);
-    }
-
-    _disposeWashSendHandle(handle) {
-      if (!handle) return;
-      if (handle.timer) {
-        clearTimeout(handle.timer);
-        handle.timer = null;
-      }
-      for (var i = 0; i < handle.nodes.length; i++) this._safeDisconnect(handle.nodes[i]);
-      if (handle.tap && handle.send) {
-        try { handle.tap.disconnect(handle.send); } catch (_) {}
-      }
-      if (this._washSend === handle) this._washSend = null;
-    }
-
-    _createWashChain(role, deckGain) {
-      var input = this._ctx.createGain();
-      var highpass = this._ctx.createBiquadFilter();
-      highpass.type = 'highpass';
-      highpass.Q.value = 0.6;
-      highpass.frequency.value = WASH_NEUTRAL.highpass;
-      var lowpass = this._ctx.createBiquadFilter();
-      lowpass.type = 'lowpass';
-      lowpass.Q.value = 0.55;
-      lowpass.frequency.value = WASH_NEUTRAL.lowpass;
-      var comp = this._ctx.createDynamicsCompressor();
-      comp.knee.value = role === 'out' ? 14 : 10;
-
-      comp.attack.value = role === 'out' ? 0.004 : 0.008;
-      comp.release.value = role === 'out' ? 0.35 : 0.28;
-      comp.threshold.value = WASH_NEUTRAL.threshold;
-      comp.ratio.value = WASH_NEUTRAL.ratio;
-      var makeup = this._ctx.createGain();
-      makeup.gain.value = WASH_NEUTRAL.makeup;
-      input.connect(highpass);
-      highpass.connect(lowpass);
-      lowpass.connect(comp);
-      comp.connect(makeup);
-      return {
-        role: role,
-        deckGain: deckGain || null,
-        input: input,
-        highpass: highpass,
-        lowpass: lowpass,
-        comp: comp,
-        makeup: makeup,
-        output: makeup,
-        restoreTimer: null,
+      this._liveTransition = {
+        t0: now, cfSec: cfSec, cfFrames: cfFrames, curGain: curGain, nextGain: nextGain,
+        fadeOut: curves.fadeOut, fadeIn: curves.fadeIn, amp: this._effectiveVolume(),
       };
-    }
-
-    _engageOutgoingWash(deckGain, t0, cfSec) {
-      if (!this._ctx || !deckGain) return null;
-
-      this._disposeWash(this._currentWash, deckGain);
-      var wash = this._createWashChain('out', deckGain);
-      try {
-        deckGain.disconnect();
-        deckGain.connect(wash.input);
-        wash.output.connect(this._effectsInput || this._outputNode);
-      } catch (e) {
-        this._disposeWash(wash, null);
-        return null;
-      }
-      var deepenSec = Math.max(0.35, cfSec * 0.7);
-      wash.lowpass.frequency.setValueAtTime(WASH_NEUTRAL.lowpass, t0);
-      wash.lowpass.frequency.exponentialRampToValueAtTime(WASH_OUT_DEEP.lowpass, t0 + deepenSec);
-      wash.highpass.frequency.setValueAtTime(WASH_NEUTRAL.highpass, t0);
-      wash.highpass.frequency.exponentialRampToValueAtTime(WASH_OUT_DEEP.highpass, t0 + deepenSec);
-      wash.comp.threshold.setValueAtTime(WASH_NEUTRAL.threshold, t0);
-      wash.comp.threshold.linearRampToValueAtTime(WASH_OUT_DEEP.threshold, t0 + deepenSec);
-      wash.comp.ratio.setValueAtTime(WASH_NEUTRAL.ratio, t0);
-      wash.comp.ratio.linearRampToValueAtTime(WASH_OUT_DEEP.ratio, t0 + deepenSec);
-      wash.makeup.gain.setValueAtTime(WASH_NEUTRAL.makeup, t0);
-      wash.makeup.gain.linearRampToValueAtTime(WASH_OUT_DEEP.makeup, t0 + deepenSec);
-      this._currentWash = wash;
-      return wash;
-    }
-
-    _routeIncomingWash(deckGain, t0, cfSec) {
-      if (!this._ctx || !deckGain) return null;
-      this._disposeWash(this._nextWash, null);
-      var wash = this._createWashChain('in', deckGain);
-      try {
-
-        deckGain.disconnect();
-        deckGain.connect(wash.input);
-        wash.output.connect(this._effectsInput || this._outputNode);
-      } catch (e) {
-        this._disposeWash(wash, null);
-        return null;
-      }
-
-      wash.lowpass.frequency.setValueAtTime(WASH_IN_START.lowpass, t0);
-      wash.highpass.frequency.setValueAtTime(WASH_IN_START.highpass, t0);
-      wash.comp.threshold.setValueAtTime(WASH_IN_START.threshold, t0);
-      wash.comp.ratio.setValueAtTime(WASH_IN_START.ratio, t0);
-      wash.makeup.gain.setValueAtTime(WASH_IN_START.makeup, t0);
-
-      var settleSec = Math.max(2.2, Math.min(5.0, cfSec * 0.75));
-      var t1 = t0 + cfSec;
-      wash.lowpass.frequency.setValueAtTime(WASH_IN_START.lowpass, t1);
-      wash.lowpass.frequency.exponentialRampToValueAtTime(WASH_NEUTRAL.lowpass, t1 + settleSec);
-      wash.highpass.frequency.setValueAtTime(WASH_IN_START.highpass, t1);
-      wash.highpass.frequency.exponentialRampToValueAtTime(WASH_NEUTRAL.highpass, t1 + settleSec);
-      wash.comp.threshold.setValueAtTime(WASH_IN_START.threshold, t1);
-      wash.comp.threshold.linearRampToValueAtTime(WASH_NEUTRAL.threshold, t1 + settleSec);
-      wash.comp.ratio.setValueAtTime(WASH_IN_START.ratio, t1);
-      wash.comp.ratio.linearRampToValueAtTime(WASH_NEUTRAL.ratio, t1 + settleSec);
-      wash.makeup.gain.setValueAtTime(WASH_IN_START.makeup, t1);
-      wash.makeup.gain.linearRampToValueAtTime(WASH_NEUTRAL.makeup, t1 + settleSec);
-
-      var self = this;
-      wash.restoreTimer = setTimeout(function () {
-        wash.restoreTimer = null;
-        var live = wash.deckGain &&
-          (wash.deckGain === self._currentGain || wash.deckGain === self._currentStreamingGain);
-        self._disposeWash(wash, live ? wash.deckGain : null);
-        if (self._currentWash === wash) self._currentWash = null;
-        if (self._nextWash === wash) self._nextWash = null;
-      }, Math.ceil((cfSec + settleSec + 0.3) * 1000));
-      this._nextWash = wash;
-      return wash;
-    }
-
-    _disposeWash(wash, liveDeckGain) {
-      if (!wash) return;
-      if (wash.restoreTimer) {
-        clearTimeout(wash.restoreTimer);
-        wash.restoreTimer = null;
-      }
-      if (liveDeckGain) {
-        try { liveDeckGain.disconnect(); } catch (_) {}
-        try { liveDeckGain.connect(this._effectsInput || this._outputNode); } catch (_) {}
-      }
-      var nodes = wash.nodes || [wash.input, wash.highpass, wash.lowpass, wash.comp, wash.makeup];
-      for (var i = 0; i < nodes.length; i++) this._safeDisconnect(nodes[i]);
+      console.log('[AudioEngine] AutoMix live fallback: ' + Math.round(cfMs) + 'ms, entry=' +
+        Math.round(nextOffsetSec * 1000) + 'ms, streaming=' + nextIsStreaming);
+      this._scheduleCrossfadeStartCallback(now);
+      this._scheduleCrossfadeEndTimer(now, cfMs);
+      return true;
     }
 
     _finishTransition() {
-      // 定时器可能早于音频时钟触发：未走到排程结束时刻时继续等待，不提前拉满 B 音量
+      // 定时器可能早于音频时钟触发：未走到排程结束时刻时继续等待
       if (this._crossfadeActive && this._crossfadeEndCtxTime && this._ctx &&
           this._ctx.currentTime < this._crossfadeEndCtxTime - 0.012) {
         var selfW = this;
@@ -2615,32 +2009,24 @@
           Math.max(10, (this._crossfadeEndCtxTime - this._ctx.currentTime) * 1000));
         return;
       }
-      this._stopExpansionEffect();
       this._stopCrossfadeStartTimer();
       this._crossfadeActive = false;
       this._crossfadeTimer = null;
       this._crossfadeEndCtxTime = 0;
-      this._liveFallbackActive = false;
-      this._seamlessMicroFade = false;
+      this._liveTransition = null;
       this._pendingBufferToStreamingCrossfade = false;
       this._crossfadePending = false;
       this._crossfadePendingSince = 0;
-
       this._clearCrossfadeTracking();
 
-      this._disposeWash(this._currentWash, null);
-      this._currentWash = this._nextWash;
-      this._nextWash = null;
-
       var hadNextStreaming = !!this._nextStreamingNode;
-      var hadNextBuffer = !!this._nextSource || !!this._nextBuffer;
+      var hadNextBuffer = !!this._nextSource || (!!this._nextBuffer && !this._nextIsStreaming);
 
       this._safeStopSource(this._currentSource);
       this._safeDisconnect(this._currentGain);
       this._currentSource = null;
       this._currentGain = null;
       this._currentBuffer = null;
-      this._tempoStretchedSource = null;
 
       if (this._currentStreamingNode) {
         this._disposeStreamingNode(this._currentStreamingNode, this._currentStreamingGain);
@@ -2651,43 +2037,33 @@
       if (hadNextStreaming) {
         this._promoteNextStreamingToCurrent();
       } else if (hadNextBuffer) {
-
         this._currentSource = this._nextSource;
         this._currentGain = this._nextGain;
         this._currentBuffer = this._nextBuffer;
-
         this._sourceStartCtxTime = (this._xfadeAnchor && this._xfadeAnchor.ctxTime != null)
-          ? this._xfadeAnchor.ctxTime
-          : this._ctx.currentTime;
-
+          ? this._xfadeAnchor.ctxTime : this._ctx.currentTime;
         if (this._currentGain) {
-          try {
-            this._currentGain.gain.cancelScheduledValues(this._ctx.currentTime);
-          } catch (_) {}
+          try { this._currentGain.gain.cancelScheduledValues(this._ctx.currentTime); } catch (_) {}
           this._currentGain.gain.value = this._effectiveVolume();
         }
       }
 
       var cfMs = this._getEffectiveCrossfadeMs();
-      var nextOffset = (this._transitionPlan && this._transitionPlan.nextStartOffsetMs > 0)
-        ? this._transitionPlan.nextStartOffsetMs : 0;
-      var tempoAdj = this._tempoAdjustActive;
+      var nextOffset = (this._transitionPlan && this._transitionPlan.incomingStartMs > 0)
+        ? this._transitionPlan.incomingStartMs : ((this._transitionPlan && this._transitionPlan.nextStartOffsetMs) || 0);
       var anchor = this._xfadeAnchor;
       this._xfadeAnchor = null;
 
       if (hadNextStreaming) {
-
         this._seekOffsetMs = anchor ? anchor.baseMs : nextOffset;
         this._tlSeed(this._ctx.currentTime, this._seekOffsetMs, 1);
       } else if (hadNextBuffer) {
-
         var anchorT, anchorBase, anchorRate;
         if (anchor) {
           anchorT = anchor.ctxTime;
           anchorBase = anchor.baseMs;
           anchorRate = anchor.rate > 0 ? anchor.rate : this._userRate;
         } else {
-
           anchorRate = this._userRate;
           anchorBase = nextOffset + Math.round(cfMs * anchorRate);
           anchorT = this._ctx.currentTime;
@@ -2695,9 +2071,8 @@
         this._seekOffsetMs = anchorBase;
         this._tlSeed(anchorT, anchorBase, anchorRate);
       } else {
-
         this._seekOffsetMs = cfMs;
-        this._posHighWater = -1;   // 重锚
+        this._posHighWater = -1;
       }
 
       this._currentDurationMs = this._nextDurationMs;
@@ -2717,32 +2092,11 @@
       this._pendingNextStreamingPcm = [];
       this._nextStreamingPrimed = false;
 
-      var transitionPlan = this._transitionPlan;
-      var tempoRampMs = transitionPlan && transitionPlan.tempoRampMs > 0
-        ? transitionPlan.tempoRampMs : 3000;
-
       this._transitionPlan = null;
       this._cachedCrossfadeCurves = null;
 
-      if (tempoAdj > 0 && tempoAdj !== 1.0 && this._currentSource && this._currentSource.playbackRate) {
-        var rampSec = Math.max(1.8, Math.min(4.0, tempoRampMs / 1000));
-        var pr = this._currentSource.playbackRate;
-        var rampStart = this._ctx.currentTime;
-        pr.cancelScheduledValues(rampStart);
-        pr.setValueAtTime(this._userRate * tempoAdj, rampStart);
-        pr.linearRampToValueAtTime(this._userRate, rampStart + rampSec);
-        if (hadNextBuffer) {
-          this._tlPushRamp(rampStart, this._userRate * tempoAdj, this._userRate, rampSec);
-        }
-        console.log('[AudioEngine] Tempo ramp-back:', tempoAdj.toFixed(4), '→ user rate over', rampSec, 's');
-      }
-      this._tempoAdjustActive = 0;
-      this._tempoStretchedSource = null;
-      this._tempoPreRollAdvanceMs = 0;
-
-      console.log('[AudioEngine] Crossfade complete, seekOffset:', this._seekOffsetMs,
+      console.log('[AudioEngine] AutoMix live transition complete, seekOffset:', this._seekOffsetMs,
         'pos:', Math.round(this.getCurrentPositionMs()));
-      // 时长一起交给主进程：解码器的时长记录可能还没交接，引擎这份才是权威
       if (this.onCrossfadeComplete) {
         this.onCrossfadeComplete(this.getCurrentPositionMs(), this._currentDurationMs);
       }
@@ -2811,118 +2165,12 @@
     }
 
     _autoGaplessEligible() {
-      var plan = this._transitionPlan;
-      // 人声控制开着时不预排下一首：预排源直接连总输入，会绕过人声 stem 图
-      if (this._vocalControlEnabled) return false;
-      return !!(plan && plan.seamless && this._crossfadeEnabled &&
-        this._currentBuffer && this._nextBuffer && !this._nextIsStreaming &&
-        Math.abs((this._userRate || 1) - 1) < 1e-6 &&
-        Math.abs((this._userPitch || 1) - 1) < 1e-6 &&
-        !this._crossfadeActive && !this._pendingBufferToStreamingCrossfade &&
-        this._isPlaying && !this._isPaused);
+      return false;
     }
 
-    _scheduleGaplessSwitch() {
-      if (!this._autoGaplessEligible()) return;
-      if (this._gaplessScheduledSource) return;
+    _scheduleGaplessSwitch() {}
 
-      var posMs = this._tlPositionNow();
-      var gRate = (this._userRate > 0) ? this._userRate : 1;
-      var remainingSec = (this._currentBuffer.duration * 1000 - posMs) / (1000 * gRate);
-      if (remainingSec <= 0.1) return;
-
-      var endTime = this._ctx.currentTime + remainingSec;
-      if (endTime <= this._ctx.currentTime + 0.05) return;
-
-      var nextSrc = new AudioBufferSourceNode(this._ctx, { buffer: this._nextBuffer });
-      var nextGain = this._ctx.createGain();
-      nextGain.gain.value = this._effectiveVolume();
-      this._connectDeckSource(nextSrc, nextGain, this._nextBuffer);
-      nextGain.connect(this._effectsInput || this._outputNode);
-
-      nextSrc.start(endTime, 0);
-
-      this._gaplessScheduledSource = nextSrc;
-      this._gaplessScheduledGain = nextGain;
-      this._gaplessScheduledEndTime = endTime;
-      this._lastTransitionExecution =
-        (this._transitionPlan && this._transitionPlan.seamless) ? 'seamless' : 'gapless';
-
-      console.log('[AudioEngine] AutoMix ' +
-        (this._transitionPlan.seamless ? 'seamless' : 'gapless') + ' scheduled: next starts in',
-        Math.round((endTime - this._ctx.currentTime) * 1000) + 'ms');
-    }
-
-    _cancelGaplessSchedule() {
-      if (this._gaplessScheduledSource) {
-        this._safeStopSource(this._gaplessScheduledSource);
-        this._gaplessScheduledSource = null;
-      }
-      if (this._gaplessScheduledGain) {
-        this._safeDisconnect(this._gaplessScheduledGain);
-        this._gaplessScheduledGain = null;
-      }
-      this._gaplessScheduledEndTime = 0;
-    }
-
-    _promoteGaplessScheduled() {
-      if (!this._gaplessScheduledSource) return;
-
-      if (this._currentSource) {
-        this._safeStopSource(this._currentSource);
-      }
-      if (this._currentGain) {
-        this._safeDisconnect(this._currentGain);
-      }
-
-      this._currentSource = this._gaplessScheduledSource;
-      this._currentGain = this._gaplessScheduledGain;
-      this._currentBuffer = this._nextBuffer;
-      this._sourceStartCtxTime = this._gaplessScheduledEndTime;
-      this._seekOffsetMs = 0;
-
-      this._tlSeed(this._gaplessScheduledEndTime, 0, this._userRate);
-
-      this._currentFilePath = this._nextFilePath;
-      this._currentDurationMs = this._nextDurationMs;
-
-      var source = this._currentSource;
-      var gen = this._generation;
-      var self = this;
-
-      this._gaplessScheduledSource = null;
-      this._gaplessScheduledGain = null;
-      this._gaplessScheduledEndTime = 0;
-      this._transitionPlan = null;
-      this._cachedCrossfadeCurves = null;
-
-      this._nextSource = null;
-      this._nextGain = null;
-      this._nextBuffer = null;
-      this._nextFilePath = '';
-      this._nextDurationMs = 0;
-      this._nextStartOffsetMs = 0;
-      this._nextIsStreaming = false;
-
-      source.onended = function () {
-        if (self._generation !== gen) return;
-        if (self._currentSource !== source) return;
-        if (self._gaplessScheduledSource) {
-          self._promoteGaplessScheduled();
-        } else {
-          self._isPlaying = false;
-          if (self.onEnded) self.onEnded();
-        }
-      };
-
-      console.log('[AudioEngine] AutoMix gapless switch (pre-scheduled buffer)');
-
-      var cb = this.onGaplessSwitch;
-      if (cb) {
-        var selfG = this;
-        setTimeout(function () { cb(selfG.getCurrentPositionMs(), selfG._currentDurationMs); }, 0);
-      }
-    }
+    _cancelGaplessSchedule() {}
 
     switchToNext() {
       var nextIsBuffer = !!this._nextBuffer && !this._nextIsStreaming;
@@ -4256,37 +3504,32 @@
       this._effectsInput.gain.value = Math.max(gainLin, 0.1);
     }
 
-    /* ================= AutoMix 离线过渡（预渲染 / 精确排程） =================
-     * 现场交叉淡化依赖 100ms 位置轮询触发，启动时刻有几十~几百毫秒误差，
-     * 变速/滤波/水洗也只能在主线程临时堆节点。离线路径提前把整段交叠渲染成
-     * 一段连续缓冲（不变调变速 → 电平匹配 → EQ/低音交接 → DJ 水洗模糊 + 尾音），
-     * 再按音频时钟精确排程；任何条件不满足或渲染失败都会回落到现场路径。
+    /* ================= AutoMix 离线过渡（AM++ 引擎） =================
+     * AM++ 的过渡（BeatMatched / Smart / DeadAir / Fallback）由主进程 worker 里的
+     * automix/render.js 渲染成一段连续缓冲（TimePitch + Core27StereoDsp / EffectEngine +
+     * Smart 尾音 + 双 lane 混合），这里只负责切片取干声、调度渲染任务，并把结果按音频时钟
+     * 精确排程（渲染未就绪/下一首流式时落到现场等功率兜底）。
      */
     _planRenderKey(plan) {
       if (!plan) return '';
-      var wash = plan.wash || null;
+      var d = plan.decision && plan.decision.plan;
       return [
-        plan.a || '', plan.b || '', this._currentFilePath || '', this._nextFilePath || '',
-        plan.strategy || '', plan.exitMs, plan.entryMs, plan.durationMs,
-        plan.crossfadeDurationMs, plan.nextStartOffsetMs, plan.ratio,
-        plan.bpmCurrent, plan.bpmNext, plan.bpmMatchRatio, plan.bpmMatchKnown ? 1 : 0,
-        plan.bpmTempoAdjust, plan.tempoProcessor || '',
-        plan.pitchPreservingRequested ? 1 : 0, plan.bpmConfidenceCurrent,
-        plan.bpmConfidenceNext, plan.stretchQualityCeiling,
-        plan.tempoPlan ? JSON.stringify(plan.tempoPlan) : 'tp0',
-        plan.mix ? JSON.stringify(plan.mix) : 'mx0',
-        plan.eq && plan.eq.enabled ? JSON.stringify(plan.eq) : 'eq0',
-        wash ? JSON.stringify(wash) : 'w0',
-        plan.radical ? 1 : 0,
+        plan.a || '', plan.b || '', plan.styleId, plan.source, plan.core || '',
+        plan.outgoingStartMs, plan.incomingStartMs, plan.durationMs,
+        plan.outgoingSpanMs, plan.incomingSpanMs,
+        plan.summary || '',
+        d && d.styleGains ? (d.styleGains.points ? d.styleGains.points.length : 0) : 0,
+        d && d.styleFilters ? 1 : 0,
+        d && d.styleEffects ? 1 : 0,
+        d && d.outgoingRateLane ? 1 : 0,
+        d && d.incomingRateLane ? 1 : 0,
       ].join('|');
     }
 
     _renderedEligible() {
       var plan = this._transitionPlan;
-      if (!plan || !this._crossfadeEnabled) return false;
-      if (!window.AutoMixRender || typeof window.AutoMixRender.extractStereoRegion !== 'function') return false;
-      if (plan.seamless || plan.gaplessFallback) return false;
-      if (!(plan.transitionStartMs >= 0) || !(plan.crossfadeDurationMs >= 500)) return false;
+      if (!plan || !this._crossfadeEnabled || !plan.decision) return false;
+      if (!(plan.outgoingStartMs >= 0) || !(plan.durationMs >= 40)) return false;
       if (!this._currentBuffer || !this._nextBuffer || this._nextIsStreaming) return false;
       if (this._currentStreamingNode || this._nextStreamingNode) return false;
       if (this._vocalControlEnabled || this._vocalStream || this._vocalJob) return false;
@@ -4296,7 +3539,8 @@
       var chA = this._currentBuffer.numberOfChannels || 0;
       var chB = this._nextBuffer.numberOfChannels || 0;
       if (chA < 1 || chA > 2 || chB < 1 || chB > 2) return false;
-      if (plan.transitionStartMs / 1000 >= this._currentBuffer.duration) return false;
+      if (plan.outgoingStartMs / 1000 >= this._currentBuffer.duration) return false;
+      if (!window.__electronAPI || !window.__electronAPI.invoke) return false;
       return true;
     }
 
@@ -4322,6 +3566,8 @@
         this._safeDisconnect(st.rendGain);
         this._safeStopSource(st.nextSrc);
         this._safeDisconnect(st.nextGain);
+        if (st.tailSrc) this._safeStopSource(st.tailSrc);
+        if (st.tailGain) this._safeDisconnect(st.tailGain);
       }
       var tail = this._renderedTail;
       if (tail) {
@@ -4329,6 +3575,8 @@
         if (tail.timer) clearTimeout(tail.timer);
         this._safeStopSource(tail.src);
         this._safeDisconnect(tail.gain);
+        if (tail.src2) this._safeStopSource(tail.src2);
+        if (tail.gain2) this._safeDisconnect(tail.gain2);
       }
     }
 
@@ -4343,19 +3591,9 @@
         return;
       }
       var pos = this._tlPositionNow();
-      var toExitMs = plan.exitMs - pos;
-      // 渐加速预滚从退出点之前 rampSrcMs 就开始，预渲染触发与排程都按预滚起点算。
-      var rampSrcMs = 0;
-      var AMR = window.AutoMixRender;
-      if (AMR && typeof AMR.resolveRamp === 'function') {
-        try {
-          var srNow = (this._ctx && this._ctx.sampleRate) || 44100;
-          var rInfo = AMR.resolveRamp(plan, srNow, Math.round(Math.max(0, plan.exitMs) / 1000 * srNow));
-          rampSrcMs = (rInfo.rampSrcFrames || 0) / srNow * 1000;
-        } catch (_) { rampSrcMs = 0; }
-      }
-      if (!(toExitMs - rampSrcMs > 500)) return;
-      var leadMs = Math.max(18000, plan.crossfadeDurationMs + 12000) + rampSrcMs;
+      var toExitMs = plan.outgoingStartMs - pos;
+      if (!(toExitMs > 500)) return;
+      var leadMs = Math.max(18000, plan.durationMs + 12000);
       if (toExitMs > leadMs) return;
       this._cancelPreRender();
       this._renderJobSeq = (this._renderJobSeq || 0) + 1;
@@ -4363,7 +3601,6 @@
         key: key, token: this._preRenderToken, status: 'rendering',
         renderId: 'amr-' + Date.now().toString(36) + '-' + this._renderJobSeq,
         plan: plan, timer: null, buffer: null, meta: null,
-        currentFile: this._currentFilePath, nextFile: this._nextFilePath,
         currentBuffer: this._currentBuffer, nextBuffer: this._nextBuffer,
       };
       this._preRender = job;
@@ -4371,24 +3608,38 @@
       job.timer = setTimeout(function () { self._runPreRender(job); }, 0);
     }
 
-    /* 只抽取交叠附近的干声区域（几 MB），交给主进程 worker_thread 渲染；
-     * 没有 IPC 的纯浏览器调试环境退回渲染进程内同步渲染。 */
+    _sliceStereo(buffer, startFrame, frames) {
+      var len = Math.max(0, Math.min(frames, buffer.length - startFrame));
+      var left = new Float32Array(len), right = new Float32Array(len);
+      if (len > 0) {
+        left.set(buffer.getChannelData(0).subarray(startFrame, startFrame + len));
+        if ((buffer.numberOfChannels || 0) > 1) {
+          right.set(buffer.getChannelData(1).subarray(startFrame, startFrame + len));
+        } else {
+          right.set(left);
+        }
+      }
+      return { left: left, right: right, frames: len };
+    }
+
     _buildRenderPayload(job, sr) {
-      var R = window.AutoMixRender;
-      if (!R || typeof R.extractStereoRegion !== 'function' || typeof R.planRenderSpec !== 'function') return null;
       var plan = job.plan;
       var a = job.currentBuffer, b = job.nextBuffer;
-      if (!a || !b) return null;
-      var lenA = a.length || Math.round((a.duration || 0) * sr);
-      var lenB = b.length || Math.round((b.duration || 0) * sr);
-      var spec = R.planRenderSpec(plan, sr, lenA, lenB);
-      if (!spec || !spec.ok) return null;
-      var regA = R.extractStereoRegion(a, spec.startA, Math.min(spec.needA, Math.max(0, lenA - spec.startA)));
-      var regB = R.extractStereoRegion(b, spec.entryFrame, Math.min(spec.needB, Math.max(0, lenB - spec.entryFrame)));
+      if (!a || !b || !plan || !plan.decision) return null;
+      if ((a.sampleRate || sr) !== sr || (b.sampleRate || sr) !== sr) return null;
+      var outSpanMs = plan.outgoingSpanMs > 0 ? plan.outgoingSpanMs : plan.durationMs;
+      var inSpanMs = plan.incomingSpanMs > 0 ? plan.incomingSpanMs : plan.durationMs;
+      var startA = Math.max(0, Math.round(plan.outgoingStartMs / 1000 * sr));
+      var framesA = Math.max(0, Math.round(outSpanMs / 1000 * sr));
+      var startB = Math.max(0, Math.round(plan.incomingStartMs / 1000 * sr));
+      var framesB = Math.max(0, Math.round(inSpanMs / 1000 * sr));
+      var regA = this._sliceStereo(a, startA, Math.min(framesA, Math.max(0, a.length - startA)));
+      var regB = this._sliceStereo(b, startB, Math.min(framesB, Math.max(0, b.length - startB)));
+      if (regA.frames <= 0) return null;
       return {
-        a: regA, b: regB, sampleRate: sr, plan: plan,
-        ramp: spec.ramp, exitFrame: spec.exitFrame, overlapFrames: spec.overlapFrames,
-        renderId: job.renderId || '', radical: !!this._radicalTransitions,
+        decision: plan.decision, sampleRate: sr,
+        a: regA, b: regB,
+        renderId: job.renderId || '',
       };
     }
 
@@ -4409,54 +3660,66 @@
       } catch (e) {
         job.status = 'failed';
         job.error = (e && e.message) || String(e);
-        console.warn('[AudioEngine] Rendered transition payload failed:', job.error);
+        console.warn('[AudioEngine] AutoMix render payload failed:', job.error);
         return;
       }
-      if (!payload) { if (this._preRender === job) this._preRender = null; return; }
+      if (!payload) { job.status = 'failed'; job.error = 'payload unavailable'; return; }
       var t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
       var invoke = window.__electronAPI && window.__electronAPI.invoke;
-      var finish = function (result, viaWorker) {
+      var finish = function (result) {
         if (self._preRender !== job || job.token !== self._preRenderToken) return;
         if (!result || !result.left || !result.right || !(result.frames > 0)) {
           job.status = 'failed';
           job.error = 'empty result';
-          console.warn('[AudioEngine] Rendered transition failed (empty result)');
+          console.warn('[AudioEngine] AutoMix render failed (empty result)');
           return;
         }
         try {
-          var buf = self._ctx.createBuffer(2, result.frames, result.sampleRate || sr);
-          buf.getChannelData(0).set(result.left);
-          buf.getChannelData(1).set(result.right);
+          var srOut = result.sampleRate || sr;
+          var meta = result.meta || {};
+          var totalFrames = result.frames;
+          var mainFrames = totalFrames;
+          if (meta.nominalFrames > 0 && meta.nominalFrames < totalFrames) mainFrames = meta.nominalFrames;
+          function sliceArr(arr, a, b) {
+            if (arr && typeof arr.subarray === 'function') return arr.subarray(a, b);
+            var outA = new Float32Array(Math.max(0, b - a));
+            for (var ia = a; ia < b && ia < arr.length; ia++) outA[ia - a] = arr[ia];
+            return outA;
+          }
+          var buf = self._ctx.createBuffer(2, mainFrames, srOut);
+          buf.getChannelData(0).set(sliceArr(result.left, 0, mainFrames));
+          buf.getChannelData(1).set(sliceArr(result.right, 0, mainFrames));
           job.buffer = buf;
-          job.meta = result.meta;
+          job.tail = null;
+          if (totalFrames > mainFrames) {
+            // Smart 33/44：过渡结束后的回响尾音（AM++ 在混音完成后继续叠在下一首上）
+            var tailBuf = self._ctx.createBuffer(2, totalFrames - mainFrames, srOut);
+            tailBuf.getChannelData(0).set(sliceArr(result.left, mainFrames, totalFrames));
+            tailBuf.getChannelData(1).set(sliceArr(result.right, mainFrames, totalFrames));
+            job.tail = tailBuf;
+          }
+          job.meta = meta;
           job.status = 'ready';
           var t1 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-          var meta = job.meta || {};
-          console.log('[AudioEngine] Rendered transition ready (' + (viaWorker ? 'worker' : 'inline') +
-            '): ' + Math.round(t1 - t0) + 'ms, ramp=' + Math.round((meta.rampSec || 0) * 1000) +
-            'ms/' + (meta.rampBeats || 0) + 'beats, overlap=' + Math.round((meta.overlapSec || 0) * 1000) +
-            'ms, tempo=' + (meta.tempo || 1).toFixed(4) +
-            ', trim=' + (meta.trimDb || 0).toFixed(1) + 'dB' +
-            ', wash=' + (meta.washActive ? 'on(' + (meta.washPeak || 0).toFixed(2) + ')' : 'off'));
+          console.log('[AudioEngine] AutoMix transition rendered: ' + Math.round(t1 - t0) + 'ms, ' +
+            (job.meta.styleName || '') + ' (' + (job.meta.source || '') + '), ' +
+            result.frames + ' frames @' + srOut + (job.tail ? ' (+' + job.tail.length + ' tail frames)' : ''));
         } catch (e) {
           job.status = 'failed';
           job.error = (e && e.message) || String(e);
-          console.warn('[AudioEngine] Rendered transition buffer create failed:', job.error);
+          console.warn('[AudioEngine] AutoMix render buffer create failed:', job.error);
         }
       };
       var fail = function (e) {
         if (self._preRender !== job || job.token !== self._preRenderToken) return;
         job.status = 'failed';
         job.error = (e && e.message) || String(e);
-        console.warn('[AudioEngine] Rendered transition failed:', job.error);
+        console.warn('[AudioEngine] AutoMix render failed:', job.error);
       };
-      if (!invoke) {
-        fail(new Error('render service unavailable'));
-        return;
-      }
+      if (!invoke) { fail(new Error('render service unavailable')); return; }
       try {
         Promise.resolve(invoke('render_automix_transition', payload)).then(function (res) {
-          if (res) finish(res, true); else fail(new Error('render service unavailable'));
+          if (res) finish(res); else fail(new Error('render service unavailable'));
         }, fail);
       } catch (e) {
         fail(e);
@@ -4470,37 +3733,27 @@
       if (!plan || job.key !== this._planRenderKey(plan)) return false;
       if (job.currentBuffer !== this._currentBuffer || job.nextBuffer !== this._nextBuffer) return false;
       if (!this._renderedEligible() || this._renderedTransition) return false;
-      if (this._autoGaplessEligible()) return false;
       if (!this._ctx || !this._currentSource || !this._currentGain) return false;
       var now = this._ctx.currentTime;
       var renderPos = this._tlPositionNow();
-      var meta = job.meta;
-      var srMeta = meta.sampleRate || this._ctx.sampleRate || 44100;
-      var rampFrames = meta.rampFrames || 0;
-      var rampSec = rampFrames / srMeta;
-      var rampSrcMs = (meta.rampSrcFrames || 0) / srMeta * 1000;
-      // 有渐加速预滚时，缓冲第 0 帧对应退出曲时间轴上的「退出点 - 预滚源时长」。
-      var anchorMs = plan.exitMs - rampSrcMs;
+      var anchorMs = plan.outgoingStartMs;
       var deltaMs = anchorMs - renderPos;
-      if (!(deltaMs >= 60) || deltaMs > 1600) return false;
-      var cfSec = meta.overlapFrames / meta.sampleRate;
-      if (!(cfSec >= 0.25)) return false;
-      var when = now + deltaMs / 1000;
-      var endCtx = when + rampSec + cfSec;
-      var endFadeSec = meta.endFadeFrames / meta.sampleRate;
-      var contStartCtx = endCtx - endFadeSec;
-      if (contStartCtx < when) return false;
-      var contOffsetSec = (meta.entryFrame + meta.overlapFrames - meta.endFadeFrames) / meta.sampleRate;
-      if (contOffsetSec < 0) contOffsetSec = 0;
+      if (!(deltaMs >= 15) || deltaMs > 1600) return false;
+      var totalSec = job.buffer.duration;
+      if (!(totalSec >= 0.02)) return false;
+      var when = now + Math.max(0.02, deltaMs / 1000);
+      var endCtx = when + totalSec;
       var vol = this._effectiveVolume();
       var ctx = this._ctx;
-      var rendSrc = null, rendGain = null, nextSrc = null, nextGain = null;
+      var rendSrc = null, rendGain = null, nextSrc = null, nextGain = null, tailSrc = null, tailGain = null;
       var self = this;
       var cleanup = function () {
         self._safeStopSource(rendSrc);
         self._safeDisconnect(rendGain);
         self._safeStopSource(nextSrc);
         self._safeDisconnect(nextGain);
+        self._safeStopSource(tailSrc);
+        self._safeDisconnect(tailGain);
       };
       try {
         rendSrc = new AudioBufferSourceNode(ctx, { buffer: job.buffer });
@@ -4511,17 +3764,28 @@
 
         nextSrc = new AudioBufferSourceNode(ctx, { buffer: this._nextBuffer });
         nextGain = ctx.createGain();
-        nextGain.gain.value = 0;
+        nextGain.gain.value = vol;
         this._connectDeckSource(nextSrc, nextGain, this._nextBuffer);
         nextGain.connect(this._effectsInput || this._outputNode);
 
         rendSrc.start(when, 0);
-        nextSrc.start(contStartCtx, contOffsetSec);
-        nextGain.gain.setValueAtTime(0, contStartCtx);
-        nextGain.gain.linearRampToValueAtTime(vol, endCtx);
+        var rawEnd = plan.incomingEndMs != null ? plan.incomingEndMs
+          : (plan.incomingStartMs + (plan.incomingSpanMs > 0 ? plan.incomingSpanMs : plan.durationMs));
+        var nextDurMs = (this._nextBuffer.duration || 0) * 1000;
+        var contOffsetSec = Math.max(0, Math.min((Number(rawEnd) || 0) / 1000, nextDurMs / 1000 - 0.02));
+        nextSrc.start(endCtx, contOffsetSec);
+        if (job.tail && job.tail.duration > 0.005) {
+          // Smart 33/44 回响尾音：AM++ 在过渡完成后继续把出曲尾音叠在下一首上
+          tailSrc = new AudioBufferSourceNode(ctx, { buffer: job.tail });
+          tailGain = ctx.createGain();
+          tailGain.gain.value = vol;
+          tailSrc.connect(tailGain);
+          tailGain.connect(this._effectsInput || this._outputNode);
+          tailSrc.start(endCtx, 0);
+        }
 
-        // 退出曲：6ms 线性淡出，与离线缓冲开头的等长淡入互补
-        var leadFadeSec = meta.leadFadeFrames / meta.sampleRate;
+        // 退出曲：过渡缓冲已完整包含 A 的过渡段，原 source 在排程时刻静音并停掉
+        var leadFadeSec = 0.006;
         var curGain = this._currentGain;
         curGain.gain.setValueAtTime(vol, when);
         curGain.gain.linearRampToValueAtTime(0, when + leadFadeSec);
@@ -4530,51 +3794,41 @@
         }
       } catch (e) {
         cleanup();
-        console.warn('[AudioEngine] Rendered transition schedule failed:', e && e.message);
+        console.warn('[AudioEngine] AutoMix transition schedule failed:', e && e.message);
         return false;
       }
 
       this._crossfadeActive = true;
-      this._lastTransitionExecution = plan.strategy || 'crossfade';
+      this._lastTransitionExecution = plan.strategy || 'am';
       this._lastTransitionRendered = true;
-      this._tempoPreRollAdvanceMs = 0;
-      this._tempoAdjustActive = 0;
+      this._liveTransition = null;
       var state = {
         key: job.key, plan: plan, job: job, vol: vol,
-        when: when, endCtx: endCtx, endFadeSec: endFadeSec,
-        rampSec: rampSec, anchorMs: anchorMs,
-        leadFadeSec: meta.leadFadeFrames / meta.sampleRate,
-        contStartCtx: contStartCtx,
-        rendSrc: rendSrc, rendGain: rendGain,
-        nextSrc: nextSrc, nextGain: nextGain,
-        endPosMs: meta.endPosMs, gen: this._generation,
-        startTimer: null, finishTimer: null, started: false,
+        when: when, endCtx: endCtx, leadFadeSec: 0.006,
+        rendSrc: rendSrc, rendGain: rendGain, nextSrc: nextSrc, nextGain: nextGain,
+        tailSrc: tailSrc, tailGain: tailGain,
+        endPosMs: contOffsetSec * 1000, gen: this._generation,
+        startTimer: null, finishTimer: null, started: false, nextEndedEarly: false,
       };
       this._renderedTransition = state;
-      // 过渡开始 = 预滚滚完、进入曲真正进来的时刻（不是预滚起点）。
-      var startCtx = when + rampSec;
-      var startDelay = Math.max(0, (startCtx - now) * 1000);
+      var startDelay = Math.max(0, (when - now) * 1000);
       var endDelay = Math.max(0, (endCtx - now) * 1000);
       state.startTimer = setTimeout(function () { self._onRenderedTransitionStart(state); }, startDelay);
       state.finishTimer = setTimeout(function () { self._finishRenderedTransition(state); }, endDelay);
-      // 极短曲目可能在晋升前就播完：先记下来，晋升时立刻补发结束事件。
       nextSrc.onended = function () {
         if (self._renderedTransition === state) state.nextEndedEarly = true;
       };
-      console.log('[AudioEngine] Rendered transition scheduled: start in ' + Math.round(deltaMs) +
-        'ms, ramp=' + Math.round(rampSec * 1000) + 'ms, overlap=' + Math.round(cfSec * 1000) +
-        'ms, strategy=' + (plan.strategy || '?') +
-        ', tempo=' + (meta.tempo || 1).toFixed(4) + ', trim=' + (meta.trimDb || 0).toFixed(1) + 'dB' +
-        ', wash=' + (meta.washActive ? 'on' : 'off'));
+      console.log('[AudioEngine] AutoMix transition scheduled: start in ' + Math.round(deltaMs) +
+        'ms, ' + totalSec.toFixed(2) + 's, style=' + plan.styleId + ' ' + (plan.styleName || '') +
+        ', next continues at ' + Math.round(state.endPosMs) + 'ms');
       return true;
     }
 
     _onRenderedTransitionStart(state) {
       if (this._renderedTransition !== state) return;
       var ctx = this._ctx;
-      var startCtx = state.when + (state.rampSec || 0);
-      if (ctx && ctx.currentTime < startCtx - 0.03) {
-        var wait = Math.max(10, (startCtx - ctx.currentTime) * 1000);
+      if (ctx && ctx.currentTime < state.when - 0.03) {
+        var wait = Math.max(10, (state.when - ctx.currentTime) * 1000);
         var self = this;
         state.startTimer = setTimeout(function () { self._onRenderedTransitionStart(state); }, wait);
         return;
@@ -4621,18 +3875,16 @@
         if (self._generation !== gen) return;
         if (self._currentSource !== nextSrc) return;
         if (self._crossfadeActive) return;
-        if (self._gaplessScheduledSource) self._promoteGaplessScheduled();
-        else {
-          self._isPlaying = false;
-          if (self.onEnded) self.onEnded();
-        }
+        self._isPlaying = false;
+        if (self.onEnded) self.onEnded();
       };
 
-      // 水洗尾音继续叠在下一首开头，播完再释放节点
-      var meta = (state.job && state.job.meta) || {};
-      var tailLeftSec = Math.max(0,
-        ((meta.totalFrames || 0) - (meta.rampFrames || 0) - (meta.overlapFrames || 0)) / (meta.sampleRate || 44100));
-      var tail = { src: state.rendSrc, gain: state.rendGain, timer: null };
+      // 过渡缓冲已播完：稍后释放渲染源（含 Smart 33/44 尾音源）
+      var tailDurMs = state.tailSrc ? Math.max(120, ((state.job && state.job.tail ? state.job.tail.duration : 0) || 0) * 1000 + 200) : 120;
+      var tail = {
+        src: state.rendSrc, gain: state.rendGain,
+        src2: state.tailSrc || null, gain2: state.tailGain || null, timer: null,
+      };
       this._renderedTail = tail;
       tail.timer = setTimeout(function () {
         if (self._renderedTail === tail) self._renderedTail = null;
@@ -4640,7 +3892,9 @@
         tail.timer = null;
         self._safeStopSource(tail.src);
         self._safeDisconnect(tail.gain);
-      }, Math.max(60, tailLeftSec * 1000 + 150));
+        if (tail.src2) self._safeStopSource(tail.src2);
+        if (tail.gain2) self._safeDisconnect(tail.gain2);
+      }, tailDurMs);
 
       this._nextSource = null;
       this._nextGain = null;
@@ -4657,12 +3911,9 @@
       this._nextStreamingPrimed = false;
       this._transitionPlan = null;
       this._cachedCrossfadeCurves = null;
-      this._tempoStretchedSource = null;
-      this._tempoPreRollAdvanceMs = 0;
-      this._tempoAdjustActive = 0;
       if (this._preRender === state.job) this._preRender = null;
 
-      console.log('[AudioEngine] Rendered transition complete, seekOffset:', Math.round(state.endPosMs),
+      console.log('[AudioEngine] AutoMix transition complete, seekOffset:', Math.round(state.endPosMs),
         'pos:', Math.round(this.getCurrentPositionMs()));
       if (this.onCrossfadeComplete) {
         this.onCrossfadeComplete(this.getCurrentPositionMs(), this._currentDurationMs);
@@ -4680,270 +3931,44 @@
       var newKey = this._planRenderKey(plan);
       if (this._preRender && this._preRender.key !== newKey) this._cancelPreRender();
       this._transitionPlan = plan || null;
-      if (!plan) this._tempoPreRollAdvanceMs = 0;
-      this._tempoDiagLogged = false;
-      // 旧计划可能已经排好无缝衔接；计划变化时一律先撤销，再按新计划决定。
-      // 已经排进音频时钟的离线过渡继续走完（与现场交叉淡化一致，不打断正在响的声音）。
-      this._cancelGaplessSchedule();
       this._lastTransitionExecution = '';
       this._lastTransitionRendered = !!this._renderedTransition;
-      if (this._autoGaplessEligible()) this._scheduleGaplessSwitch();
-
-      this._cachedCrossfadeCurves = null;
+      this._cancelGaplessSchedule();
       if (plan) {
-        console.log('[AudioEngine] Transition plan set: start=' + plan.transitionStartMs +
-          'ms, duration=' + plan.crossfadeDurationMs + 'ms, nextOffset=' + plan.nextStartOffsetMs +
-          'ms, source=' + plan.source + ', confidence=' + plan.confidence +
-          ', bpmMatch=' + (plan.bpmMatchKnown ? plan.bpmMatchRatio : 'n/a') +
-          ', tempoAdjust=' + plan.bpmTempoAdjust + ', curves=lazy');
+        console.log('[AudioEngine] AutoMix plan set: ' + (plan.summary ||
+          ('style ' + plan.styleId + ' ' + (plan.styleName || ''))) +
+          ' | start=' + plan.outgoingStartMs + 'ms duration=' + plan.durationMs +
+          'ms nextOffset=' + plan.incomingStartMs);
       } else {
-        console.log('[AudioEngine] Transition plan cleared (fallback to fixed duration), curves=lazy');
+        console.log('[AudioEngine] AutoMix plan cleared');
       }
     }
 
-    _startExpansionEffect() {
-      this._stopExpansionEffect();
-      var plan = this._transitionPlan;
-      var fx = plan && plan.expansionEffect;
-      if (!fx || !fx.enabled || !this._ctx || !this._currentBuffer) return;
+    _stopExpansionEffect() {}
 
-      var sr = this._ctx.sampleRate;
-      var now = this._ctx.currentTime;
-      var fragmentSec = Math.max(0.03, fx.fragmentDurationMs / 1000);
-      var spacingSec = Math.max(fragmentSec, fx.spacingMs / 1000);
-      var fragmentOffset = Math.max(0, Math.min(
-        this._currentBuffer.duration - fragmentSec,
-        fx.fragmentOffsetMs / 1000
-      ));
-      if (!isFinite(fragmentOffset) || fragmentOffset < 0) return;
+    _startExpansionEffect() {}
 
-      var repeatBus = this._ctx.createGain();
-      repeatBus.gain.value = 0.72;
-      var air = this._ctx.createBiquadFilter();
-      air.type = 'highshelf';
-      air.frequency.value = 7000;
-      air.gain.value = 0;
+    _disposeWash() {}
 
-      var convolver = this._ctx.createConvolver();
-      convolver.buffer = this._makeExpansionImpulse(Math.min(1.8, 0.65 + fx.reverbWet * 2.2), sr);
-      var reverbGain = this._ctx.createGain();
-      reverbGain.gain.value = 0;
-
-      var delay = this._ctx.createDelay(2.0);
-      delay.delayTime.value = Math.min(0.8, Math.max(0.06, spacingSec * 0.75));
-      var feedback = this._ctx.createGain();
-      feedback.gain.value = 0.18;
-      var delayGain = this._ctx.createGain();
-      delayGain.gain.value = 0;
-
-      repeatBus.connect(air);
-      air.connect(this._effectsInput || this._outputNode);
-      air.connect(convolver);
-      convolver.connect(reverbGain);
-      reverbGain.connect(this._effectsInput || this._outputNode);
-      air.connect(delay);
-      delay.connect(delayGain);
-      delayGain.connect(this._effectsInput || this._outputNode);
-      delay.connect(feedback);
-      feedback.connect(delay);
-
-      var totalSec = Math.max(spacingSec, (fx.durationMs || spacingSec * fx.repeatCount) / 1000);
-      var peakSec = totalSec * 0.58;
-      var endSec = totalSec;
-      air.gain.setValueAtTime(0, now);
-      air.gain.linearRampToValueAtTime(fx.airGainDb, now + peakSec);
-      air.gain.linearRampToValueAtTime(0, now + endSec);
-      reverbGain.gain.setValueAtTime(0, now);
-      reverbGain.gain.linearRampToValueAtTime(fx.reverbWet, now + peakSec);
-      reverbGain.gain.linearRampToValueAtTime(0, now + endSec);
-      delayGain.gain.setValueAtTime(0, now);
-      delayGain.gain.linearRampToValueAtTime(fx.delayWet, now + peakSec);
-      delayGain.gain.linearRampToValueAtTime(0, now + endSec);
-
-      var sources = [];
-      var nodes = [repeatBus, air, convolver, reverbGain, delay, feedback, delayGain];
-      var count = Math.max(1, Math.min(10, Math.round(fx.repeatCount || 4)));
-      var rateRise = Math.max(0, Math.min(0.9, fx.rateRise || 0));
-      var lastRate = 1;
-      for (var i = 0; i < count; i++) {
-        var when = now + i * spacingSec;
-        if (when >= now + endSec) break;
-        var source = new AudioBufferSourceNode(this._ctx, { buffer: this._currentBuffer });
-        var gain = this._ctx.createGain();
-        var pan = this._ctx.createStereoPanner();
-        var progress = count <= 1 ? 1 : i / (count - 1);
-
-        var rate = 1 + progress * rateRise;
-        lastRate = rate;
-        source.playbackRate.value = rate;
-
-        var hitSec = fragmentSec / rate;
-
-        var envelope = fx.intensity * (0.55 + 0.45 * progress);
-        gain.gain.setValueAtTime(0, when);
-        gain.gain.linearRampToValueAtTime(envelope, when + Math.min(0.02, hitSec * 0.15));
-        gain.gain.linearRampToValueAtTime(envelope * 0.85, when + hitSec * 0.6);
-        gain.gain.linearRampToValueAtTime(0, when + hitSec);
-
-        pan.pan.value = (i % 2 === 0 ? -1 : 1) * Math.min(0.7, fx.width || 0.2);
-        source.connect(gain);
-        gain.connect(pan);
-        pan.connect(repeatBus);
-        source.start(when, fragmentOffset, fragmentSec);
-        sources.push(source);
-        nodes.push(gain, pan);
-      }
-
-      if (fx.spinback && sources.length) {
-        var spinDur = Math.max(0.15, fragmentSec * 0.7);
-        var spinWhen = now + count * spacingSec;
-        if (spinWhen + spinDur <= now + endSec + 0.25) {
-          var revBuf = this._makeReversedFragment(this._currentBuffer, fragmentOffset, fragmentSec, sr);
-          var spin = new AudioBufferSourceNode(this._ctx, { buffer: revBuf });
-          var spinGain = this._ctx.createGain();
-          var spinPan = this._ctx.createStereoPanner();
-          var spinPeak = fx.intensity * 1.35;
-          spin.playbackRate.setValueAtTime(Math.max(1, lastRate * 0.9), spinWhen);
-          spin.playbackRate.exponentialRampToValueAtTime(2.6, spinWhen + spinDur);
-          spinGain.gain.setValueAtTime(0, spinWhen);
-          spinGain.gain.linearRampToValueAtTime(spinPeak, spinWhen + 0.02);
-          spinGain.gain.setValueAtTime(spinPeak, spinWhen + spinDur * 0.55);
-          spinGain.gain.linearRampToValueAtTime(0, spinWhen + spinDur);
-          spinPan.pan.setValueAtTime(-0.2, spinWhen);
-          spinPan.pan.linearRampToValueAtTime(0.25, spinWhen + spinDur);
-          spin.connect(spinGain);
-          spinGain.connect(spinPan);
-          spinPan.connect(repeatBus);
-          spin.start(spinWhen, 0, fragmentSec);
-          sources.push(spin);
-          nodes.push(spinGain, spinPan);
-        }
-      }
-
-      if (!sources.length) {
-        nodes.forEach((n) => this._safeDisconnect(n));
-        return;
-      }
-      var self = this;
-      var cleanupTimer = setTimeout(function () { self._stopExpansionEffect(); }, Math.ceil((endSec + 1.0) * 1000));
-      this._expansionEffect = { sources: sources, nodes: nodes, cleanupTimer: cleanupTimer };
-      console.log('[AudioEngine] Expansion effect scheduled:', fx.reason,
-        'repeats=' + count, 'spacing=' + fx.spacingMs + 'ms', 'rateRise=' + rateRise,
-        'spinback=' + !!fx.spinback, 'duration=' + fx.durationMs + 'ms');
-    }
-
-    _makeReversedFragment(buffer, offsetSec, lengthSec, sampleRate) {
-      var length = Math.max(1, Math.min(buffer.length, Math.round(lengthSec * sampleRate)));
-      var start = Math.max(0, Math.min(buffer.length - length, Math.round(offsetSec * sampleRate)));
-      var rev = this._ctx.createBuffer(buffer.numberOfChannels, length, sampleRate);
-      for (var ch = 0; ch < buffer.numberOfChannels; ch++) {
-        var src = buffer.getChannelData(ch);
-        var dst = rev.getChannelData(ch);
-        for (var i = 0; i < length; i++) {
-          dst[i] = src[start + length - 1 - i];
-        }
-      }
-      return rev;
-    }
-
-    _makeExpansionImpulse(seconds, sampleRate) {
-      var length = Math.max(1, Math.floor(seconds * sampleRate));
-      var impulse = this._ctx.createBuffer(2, length, sampleRate);
-      for (var ch = 0; ch < 2; ch++) {
-        var data = impulse.getChannelData(ch);
-        for (var i = 0; i < length; i++) {
-          var decay = Math.pow(1 - i / length, 2.4);
-          data[i] = (Math.random() * 2 - 1) * decay * (ch === 0 ? 0.72 : 0.66);
-        }
-      }
-      return impulse;
-    }
-
-    _stopExpansionEffect() {
-      var fx = this._expansionEffect;
-      if (!fx) return;
-      if (fx.cleanupTimer) clearTimeout(fx.cleanupTimer);
-      for (var i = 0; i < fx.sources.length; i++) {
-        try { fx.sources[i].stop(); } catch (_) {}
-        this._safeDisconnect(fx.sources[i]);
-      }
-      for (var j = 0; j < fx.nodes.length; j++) this._safeDisconnect(fx.nodes[j]);
-      this._expansionEffect = null;
-    }
+    _disposeWashSend() {}
 
     _getEffectiveCrossfadeMs() {
-      if (this._transitionPlan && this._transitionPlan.crossfadeDurationMs > 0) {
-        return this._transitionPlan.crossfadeDurationMs;
+      if (this._transitionPlan && this._transitionPlan.durationMs > 0) {
+        return this._transitionPlan.durationMs;
       }
       return this._crossfadeDurationMs;
     }
 
-    _getCrossfadeCurves(cfFrames) {
-      var amp = this._effectiveVolume();
-      var plan = this._transitionPlan;
-      var useMix = !this._liveFallbackActive && !this._seamlessMicroFade &&
-        plan && plan.mix && Array.isArray(plan.mix.aGain) &&
-        window.AutoMixRender && typeof window.AutoMixRender.computeMixAt === 'function';
-      var mixRef = useMix ? plan.mix : null;
-      var points = Math.max(2, Math.min(cfFrames > 0 ? Math.floor(cfFrames) : 2, 4096));
-      var cached = this._cachedCrossfadeCurves;
-      if (cached && cached.points === points &&
-          Math.abs((cached.amplitude === undefined ? 1 : cached.amplitude) - amp) < 1e-6 &&
-          cached.mixRef === mixRef) {
-        return cached;
-      }
-      if (useMix) {
-        var R = window.AutoMixRender, fadeOut = new Float32Array(points), fadeIn = new Float32Array(points);
-        var trimDb = typeof plan.mix.trimDb === 'number' ? plan.mix.trimDb : 0;
-        for (var i = 0; i < points; i++) {
-          var g = R.computeMixAt(plan, points > 1 ? i / (points - 1) : 0, trimDb);
-          fadeOut[i] = g.a * amp;
-          fadeIn[i] = g.b * amp;
-        }
-        this._cachedCrossfadeCurves = { fadeOut: fadeOut, fadeIn: fadeIn, amplitude: amp, mixRef: mixRef, points: points };
-        return this._cachedCrossfadeCurves;
-      }
-      this._cachedCrossfadeCurves = computeEqualPowerCurves(points, amp);
-      this._cachedCrossfadeCurves.mixRef = null;
-      this._cachedCrossfadeCurves.points = points;
-      return this._cachedCrossfadeCurves;
-    }
-
-    _trackCrossfade(outNode, inNode, t0, cfSec) {
-      this._crossfadeOutNode = outNode || null;
-      this._crossfadeInNode = inNode || null;
-      this._crossfadeStartCtxTime = (typeof t0 === 'number' && isFinite(t0)) ? t0 : -1;
-      this._crossfadeDurationSec = (typeof cfSec === 'number' && isFinite(cfSec) && cfSec > 0) ? cfSec : 0;
-    }
-
-    _clearCrossfadeTracking() {
-      this._crossfadeOutNode = null;
-      this._crossfadeInNode = null;
-      this._crossfadeStartCtxTime = -1;
-      this._crossfadeDurationSec = 0;
-    }
-
     _getTempoAdjust() {
-      // AutoMix 永不通过 AudioBufferSourceNode.playbackRate 做重采样变速（避免变调）。
       return 1.0;
     }
 
     clearNextState() {
-      this._stopExpansionEffect();
       var hadRenderedTransition = !!this._renderedTransition;
       var wasX = this._crossfadeActive;
       this._disposeRenderedNodes();
       this._cancelPreRender();
       this._lastTransitionRendered = false;
-
-      this._tempoPreRollAdvanceMs = 0;
-
-      this._disposeWash(this._nextWash, null);
-      this._nextWash = null;
-      if (this._crossfadeActive) {
-        this._disposeWash(this._currentWash, this._currentGain || this._currentStreamingGain);
-        this._currentWash = null;
-      }
 
       this._safeStopSource(this._nextSource);
       this._safeDisconnect(this._nextGain);
@@ -4968,15 +3993,13 @@
       this._stopCrossfadeTimer();
       this._stopCrossfadeStartTimer();
       this._crossfadeActive = false;
+      this._liveTransition = null;
       this._pendingBufferToStreamingCrossfade = false;
       this._crossfadePending = false;
       this._crossfadePendingSince = 0;
-      this._tempoAdjustActive = 0;
       this._resetLiveCrossfadeFlags();
-      this._cancelGaplessSchedule();
       this._transitionPlan = null;
       this._cachedCrossfadeCurves = null;
-      this._disposeWashSend();
       if (wasCrossfading) {
         this._resetGainAutomation(this._currentGain, this._effectiveVolume());
         this._resetGainAutomation(this._currentStreamingGain, this._effectiveVolume());
@@ -5075,12 +4098,6 @@
       }
       this._nextStreamingNode.port.postMessage({ type: 'pcm', samples: ab }, [ab]);
       this._nextStreamingPrimed = true;
-      if (this._pendingBufferToStreamingCrossfade) {
-        var self = this;
-        Promise.resolve().then(function () {
-          if (self._pendingBufferToStreamingCrossfade) self._startBufferToStreamingCrossfade();
-        });
-      }
       if (this._crossfadePending) this._checkCrossfadeTrigger();
     }
 
@@ -5286,42 +4303,30 @@
       var plan = this._transitionPlan;
       var durMs = this._currentDurationMs;
       if (!(durMs > 0) || !this._ctx) return;
-      var cfMs = plan && plan.crossfadeDurationMs > 0 ? plan.crossfadeDurationMs : this._crossfadeDurationMs;
-      // 短音频（语音消息、提示音、短录音等）不做交叠淡化：8s 起步的 fixed-crossfade
-      // 会把整段吞完/从 0s 就触发过渡，直接交给自然结束推进下一首。
-      // 专辑连续曲的 seamless 微交叉（50ms）例外，短过渡曲仍保留无缝衔接。
-      if (!(plan && plan.seamless) && durMs < Math.max(6000, cfMs + 1000)) return;
+      var cfMs = plan && plan.durationMs > 0 ? plan.durationMs : this._crossfadeDurationMs;
+      // 短音频（语音消息、提示音、短录音等）不做过渡
+      if (durMs < Math.max(6000, cfMs + 1000)) return;
 
-      // 只有「刻意保留专辑原曲衔接」的 seamless 走自然结束点预排。
-      // fixed-crossfade / hard-cut / 低置信度兜底一律走真正的重叠淡化，不做 0ms 干切。
-      if (plan && plan.seamless) {
-        if (this._autoGaplessEligible()) this._scheduleGaplessSwitch();
-        if (this._gaplessScheduledSource) return;
-      }
-
-      // 离线优先：提前渲染好在音频时钟精确排程；未 ready 时才落到下面同样按音频时钟排程的现场路径。
-      if (plan && !plan.seamless) {
-        this._maybePrepareRenderedTransition();
-        if (this._scheduleRenderedTransition()) return;
-      }
-
-      // 渲染位置（未扣输出延迟）：排声音必须用它，否则把输出缓冲延迟算两遍
       var renderPos = this.getRenderPositionMs();
-      var targetAnchorMs;
-      this._seamlessMicroFade = false;
-      if (plan && plan.seamless) {
-        // 专辑连续曲在流式/非预排条件下也无法预排时，用 50ms 微交叉保护边界，避免清原生 ring 断层
-        targetAnchorMs = Math.max(0, durMs - 50);
-        this._seamlessMicroFade = true;
-      } else if (plan && plan.transitionStartMs >= 0) {
-        targetAnchorMs = plan.transitionStartMs;
-      } else {
-        targetAnchorMs = Math.max(0, durMs - cfMs);
-      }
-
+      var targetAnchorMs = plan && plan.outgoingStartMs >= 0
+        ? plan.outgoingStartMs
+        : Math.max(0, durMs - cfMs);
       var userRate = (this._userRate > 0) ? this._userRate : 1;
       var deltaSec = (targetAnchorMs - renderPos) / (1000 * userRate);
-      // 提前最多 1.2s 排进音频时钟；若已越过锚点（next 迟到就绪）也立即平滑追赶
+
+      // 离线优先：AM++ 过渡缓冲提前渲染好，按音频时钟精确排程。
+      // 渲染还在进行且离过渡点尚有时间时继续等待，不提前落到现场兜底。
+      if (plan && plan.decision) {
+        this._maybePrepareRenderedTransition();
+        if (this._scheduleRenderedTransition()) return;
+        var job = this._preRender;
+        var key = this._planRenderKey(plan);
+        if (this._renderedEligible() && job && job.key === key &&
+            job.status === 'rendering' && deltaSec > 0.03) {
+          return;
+        }
+      }
+
       if (deltaSec > 1.2) return;
 
       var isBufferMode = !!this._currentBuffer;
@@ -5330,22 +4335,12 @@
       if (nextReady) {
         this._crossfadePending = false;
         this._crossfadePendingSince = 0;
-        var remainSourceMs = durMs - renderPos;
-        if (remainSourceMs < 80 && !this._seamlessMicroFade) this._seamlessMicroFade = true;
         var t0 = this._ctx.currentTime + Math.max(0.04, deltaSec);
-        console.log('[AudioEngine] Crossfade scheduled: delta=' + Math.round(deltaSec * 1000) +
-          'ms, dur=' + this._getLiveCrossfadeMs() + 'ms, mode=' + (isBufferMode ? 'buffer' : 'streaming') +
-          (plan ? ', strategy=' + plan.strategy : ', fallback'));
-        this.startCrossfade(t0);
-      } else {
-        if (!this._crossfadePending) {
-          this._crossfadePending = true;
-          this._crossfadePendingSince = Date.now();
-          console.log('[AudioEngine] Crossfade pending: next not ready, toAnchor=' + Math.round(deltaSec * 1000) + 'ms');
-        } else if (Date.now() - this._crossfadePendingSince > 20000 && !this._crossfadeTimeoutWarned) {
-          this._crossfadeTimeoutWarned = true;
-          console.warn('[AudioEngine] Crossfade next still not ready after 20s; keep waiting until stream end');
-        }
+        this._startLiveFallbackTransition(t0);
+      } else if (!this._crossfadePending) {
+        this._crossfadePending = true;
+        this._crossfadePendingSince = Date.now();
+        console.log('[AudioEngine] AutoMix pending: next not ready, toAnchor=' + Math.round(deltaSec * 1000) + 'ms');
       }
     }
 
