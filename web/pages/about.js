@@ -10,6 +10,7 @@
   var GITHUB_RELEASES = 'https://github.com/Seirai-Haraguchi/Project-Carminium/releases';
   var GITLAB_REPO = 'https://gitlab.com/Seirai-Haraguchi/carminium';
   var AMLL_REPO = 'https://github.com/amll-dev/applemusic-like-lyrics';
+  var AMPP_REPO = 'https://github.com/Zennmn/AM-plus-plus';
   var M3_SHAPES_REPO = 'https://github.com/androidx/androidx/tree/androidx-main/graphics/graphics-shapes';
   var FOLIA_REPO = 'https://github.com/chthollyphile/folia-major';
   var PAPER_SHADERS_REPO = 'https://github.com/paper-design/shaders';
@@ -133,6 +134,13 @@
       '<div class="settings-group">' +
         '<div class="settings-group-header" data-i18n="about.licenses">开源许可</div>' +
         '<div class="md-seglist">' +
+          '<a class="settings-row about-action-row about-link-card" href="' + AMPP_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">AM++</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.ampp"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
           '<a class="settings-row about-action-row about-link-card" href="' + AMLL_REPO + '" target="_blank" rel="noopener noreferrer">' +
             '<span class="settings-row-body">' +
               '<span class="settings-row-label">Apple Music-like Lyrics (AMLL)</span>' +
