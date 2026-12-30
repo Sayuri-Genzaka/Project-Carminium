@@ -2,7 +2,13 @@ class OutputCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
 
-    this._accum = new Float32Array(4410 * 2);
+    // 分块时长直接决定「音频渲染完 → 推进原生环形缓冲」的交付延迟：
+    // 这里原本固定攒 4410 帧（100ms），等于整条输出管线的固定延迟里白搭近 100ms，
+    // 视觉律动/圆饼频谱也得按这个延迟回读。改成按采样率算的 25ms 分块后，
+    // IPC 频率升到 40Hz（单条 ~7KB），主进程侧开销可以忽略，延迟却少掉约 75ms。
+    const sr = (typeof sampleRate === 'number' && sampleRate > 0) ? sampleRate : 44100;
+    const chunkFrames = Math.max(128, Math.round(sr * 0.025));
+    this._accum = new Float32Array(chunkFrames * 2);
     this._accumPos = 0;
     this._channels = 2;
 

@@ -22,6 +22,10 @@
   // 正常情况下 worklet 环形缓冲的容量反馈会让 ffmpeg 提前停住，不会走到这里。
   var MAX_PENDING_PCM_BYTES = 2 * 1024 * 1024;
   var MAX_PENDING_PCM_CHUNKS = 120;
+  // output-capture-processor 每块累积的时长（与 worklet 里的分块保持一致）。
+  // 音频渲染完到推进原生环形缓冲之间就要等满这一块，所以它直接计入输出延迟模型；
+  // 原来是 100ms，会让整条管线的固定延迟和视觉补偿量都虚高 ~75ms。
+  var OUT_CAPTURE_CHUNK_MS = 25;
 
   class AudioEngine {
     constructor() {
@@ -1269,7 +1273,7 @@
       // 之后主进程继续上报的水位变化仍会被平滑跟踪。
       this._dllLatencySmoothed = refDll;
       this._dllBufferLatencyMs = refDll;
-      this._latencyCalibrationMs = desired - (refDll + 100 + outLat);
+      this._latencyCalibrationMs = desired - (refDll + OUT_CAPTURE_CHUNK_MS + outLat);
       this._latencyCalibrated = true;
       this._posHighWater = -1;
     }
@@ -1348,7 +1352,7 @@
         return;
       }
       this._rampFade(0, this._FADE_OUT_SEC);
-      // 目标时刻按音频时钟记。真正落地靠 _tickFadeSuspend（音频渲染每 ~100ms 推一块 PCM
+      // 目标时刻按音频时钟记。真正落地靠 _tickFadeSuspend（音频渲染每 ~25ms 推一块 PCM
       // 驱动，最小化/被遮挡照常跑）；下面这个 timer 只在前台窗口里抢精确度。
       this._fadeSuspendAt = ctx.currentTime + this._FADE_OUT_SEC;
       var self = this;
@@ -1363,7 +1367,7 @@
     _tickFadeSuspend() {
       if (this._fadeSuspendAt === null) return;
       if (!this._ctx) return;
-      // 一块 PCM 有 100ms 长，判定放在块尾，避免早挂起吃掉淡出的尾巴
+      // 推来的每一块 PCM 都已渲到该块末尾，块尾过了护岸时刻再挂起就不会吃掉淡出尾巴
       if (this._ctx.currentTime < this._fadeSuspendAt) return;
       this._applyFadeSuspend();
     }
@@ -3094,7 +3098,7 @@
     }
 
     _currentLatencyMs() {
-      var total = this._dllBufferLatencyMs + 100 + this._ctxOutputLatencyMs()
+      var total = this._dllBufferLatencyMs + OUT_CAPTURE_CHUNK_MS + this._ctxOutputLatencyMs()
         + (this._latencyCalibrationMs || 0);
       if (!(total >= 0)) total = 0;
       // 上限保护：设备暂停/独占失败时延迟会异常膨胀，全量扣掉会让进度"冻住"。
@@ -3223,11 +3227,10 @@
         if (this._latencyCalibrated) {
           // 已实测校准：跟 `_currentLatencyMs` 同一套口径（实测值扣到"交给 WASAPI"为止），
           // 再补上设备缓冲到耳朵的那一小段
-          total = dll + 100 + outLat + (this._latencyCalibrationMs || 0) + deviceMs;
+          total = dll + OUT_CAPTURE_CHUNK_MS + outLat + (this._latencyCalibrationMs || 0) + deviceMs;
         } else {
           // 未校准（冷启动）：主进程上报的是「push 这一块之后的环形缓冲水位」，
-          // 水位里已经包含 100ms 分块本身的累积延迟（分块 100ms + 它前面排队的
-          // 水位-100ms = 水位），不能再加 100ms，也不能拿 Chromium 的
+          // 水位里已经包含分块本身的累积延迟，不能再加分块时长，也不能拿 Chromium 的
           // ctx.outputLatency 当设备延迟（那是它自己空跑的输出链路，可能上百毫秒），
           // 只用上面的设备估计。
           total = dll + deviceMs;

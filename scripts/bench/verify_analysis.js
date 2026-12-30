@@ -40,9 +40,12 @@ function decodeMono(file) {
 
 function salience(env, timesMs, hopMs, jitterMs = 25) {
   const j = Math.round(jitterMs / hopMs);
+  // 拍点时间已经修正到真实起音（比 onset 峰晚 ONSET_FRAME_OFFSET_HOPS 个 hop），
+  // 用同一把 onset 包络打分时要减掉这段固定延迟
+  const offsetMs = (RHY.ONSET_FRAME_OFFSET_HOPS || 0) * hopMs;
   let acc = 0, cnt = 0;
   for (const ms of timesMs) {
-    const f = Math.round(ms / hopMs);
+    const f = Math.round((ms - offsetMs) / hopMs);
     if (f < j || f >= env.length - j) continue;
     let best = 0;
     for (let d = -j; d <= j; d++) if (env[f + d] > best) best = env[f + d];

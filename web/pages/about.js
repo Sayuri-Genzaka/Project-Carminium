@@ -596,39 +596,18 @@
     });
   }
 
-  var _logoThemeObserver = null;
-
   function _initLogoTheme(container) {
     var logo = container.querySelector('.about-app-icon');
     if (!logo) return;
-
-    if (_logoThemeObserver) {
-      _logoThemeObserver.disconnect();
-      _logoThemeObserver = null;
-    }
-
-    function apply() {
-      var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-      logo.src = isDark ? 'logo-dark.svg' : 'logo.svg';
-    }
-
-    apply();
-    if (typeof MutationObserver !== 'undefined') {
-      _logoThemeObserver = new MutationObserver(apply);
-      _logoThemeObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['data-theme'],
-      });
+    // Logo 颜色跟随当前 Monet 取色；<img> 由 logo_theme 换成按色板生成的 data URL，
+    // 换色与主题切换都由它的全局刷新统一处理，这里不再挂 per-page 观察器。
+    if (App.logoTheme && App.logoTheme.bindImg) {
+      App.logoTheme.bindImg(logo, 'light');
     }
   }
 
-  // 离开页面时断开主题观察器（它观察 documentElement，回调里捕获着旧页面的 logo 元素，
-  // 不断开会让整页 about DOM 一直被旁观者引用住）；顺手清掉点击计时器与缓存数据。
+  // 离开页面时顺手清掉点击计时器与缓存数据。
   page.releaseMemory = function () {
-    if (_logoThemeObserver) {
-      _logoThemeObserver.disconnect();
-      _logoThemeObserver = null;
-    }
     if (_logoClickTimer) {
       clearTimeout(_logoClickTimer);
       _logoClickTimer = null;

@@ -378,6 +378,10 @@
   // reset=true 表示「内联令牌已全部撤回」：推 vars:null，让独立窗口把上一套
   // 封面取色撤掉，回到自己的 CSS 基线，而不是停在旧颜色上。
   utils.pushThemePalette = function(rgb, reset) {
+    // 令牌变更的总出口：Logo 跟着当前 Monet 色板重新取色（含 2025 异步路径与重置）。
+    if (window.App && window.App.logoTheme && window.App.logoTheme.refresh) {
+      try { window.App.logoTheme.refresh(); } catch (_) { }
+    }
     try {
       var ea = window.__electronAPI;
       if (!ea || !ea.sendThemePalette) return;

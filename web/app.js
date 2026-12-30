@@ -152,6 +152,12 @@
 
   /* ---- AutoMix 节拍档案：给 UI 的节拍类效果（如 Logo 彩蛋的节拍器）取 BPM / 拍点网格 ---- */
 
+  // 装饰性效果（圆饼按拍跳、悬停节拍器）用的最近一份节拍档案。
+  // 与 AutoMix 开关解耦：AutoMix 关闭时 _profileClient/_currentProfile 不存在，
+  // 彩蛋仍然要能按 BPM / 拍点跳，所以这里单独记住当前曲的 tempo（只存拍点，不含 1Hz 特征）。
+  var _decorTempo = null;
+  var _decorTempoPending = null;
+
   function _tempoOf(profile, trackId) {
     if (!profile || !profile.tempo || !profile.beats) return null;
     var bpm = Number(profile.tempo.primary) || 0;
@@ -162,6 +168,8 @@
       bpm: bpm,
       confidence: Number(profile.tempo.confidence) || 0,
       times: times,
+      strengths: profile.beats.strengths || [],
+      downbeats: profile.beats.downbeats || [],
       beatsPerBar: Number(profile.beats.beatsPerBar) || 4,
       meterPhase: Number(profile.beats.meterPhase) || 0,
     };
@@ -171,8 +179,13 @@
   App.getCurrentTempo = function () {
     var track = App.state && App.state.currentTrack;
     var id = (track && track.id) || '';
-    if (!_currentProfile || (_currentProfileId && id && _currentProfileId !== id)) return null;
-    return _tempoOf(_currentProfile, _currentProfileId || id);
+    var fromProfile = null;
+    if (_currentProfile && (!_currentProfileId || _currentProfileId === id)) {
+      fromProfile = _tempoOf(_currentProfile, _currentProfileId || id);
+    }
+    if (fromProfile && (!id || fromProfile.trackId === id)) return fromProfile;
+    if (_decorTempo && _decorTempo.trackId === id) return _decorTempo;
+    return null;
   };
 
   // 当前曲档案里的副歌段，给装饰性效果当 osu 的 Kiai 段用。
@@ -195,15 +208,30 @@
   };
 
   // 当前曲还没有档案时向档案客户端要一份（命中内存 / 数据库缓存时立即返回）。
-  // 只给装饰性效果用，拿不到就当没有，不影响播放。
+  // 只给装饰性效果用，拿不到就当没有，不影响播放；不依赖 AutoMix 开关
+  // （AutoMix 关掉时 _profileClient 为空，直接用全局的 profileClient 按需分析这一首）。
   App.ensureCurrentTempo = function () {
     var track = App.state && App.state.currentTrack;
     var id = (track && track.id) || '';
-    if (_currentProfile && (!id || _currentProfileId === id)) return Promise.resolve(_tempoOf(_currentProfile, id));
-    if (!id || !_profileClient) return Promise.resolve(null);
-    return _profileClient.ensure(_profileTrackFromQueue(track), { priority: 3 }).then(function (profile) {
-      return profile ? _tempoOf(profile, id) : null;
+    var existing = App.getCurrentTempo();
+    if (existing) return Promise.resolve(existing);
+    if (!id) return Promise.resolve(null);
+    if (_decorTempoPending && _decorTempoPending.id === id) return _decorTempoPending.promise;
+    var client = _profileClient || (window.App && window.App.profileClient) || null;
+    if (!client) return Promise.resolve(null);
+    var trackObj = _profileTrackFromQueue(track);
+    if (!trackObj.filePath) return Promise.resolve(null);
+    var promise = client.ensure(trackObj, { priority: 3 }).then(function (profile) {
+      var tempo = profile ? _tempoOf(profile, id) : null;
+      var cur = App.state && App.state.currentTrack;
+      if (tempo && (!cur || cur.id === id)) _decorTempo = tempo;
+      return tempo;
+    }).catch(function () { return null; });
+    _decorTempoPending = { id: id, promise: promise };
+    promise.then(function () {
+      if (_decorTempoPending && _decorTempoPending.promise === promise) _decorTempoPending = null;
     });
+    return promise;
   };
 
   App.prefetchArtistImages = function () {
@@ -767,6 +795,8 @@
           App.state.currentQueueIndex = qstate.current_index;
           App.nowPlaying.updateQueue(App.state.queue, App.state.currentQueueIndex);
           _playerStateReady = true;
+          // 首屏落定后结算一次：启动建库/首屏查询产生的临时对象尽早回收
+          if (window.MemoryManager && window.MemoryManager.settle) window.MemoryManager.settle(2500);
         });
       });
     });
@@ -916,8 +946,7 @@
       var theme = document.documentElement.getAttribute('data-theme');
       if (theme === lastTheme) return;
       lastTheme = theme;
-      var coldLogo = document.getElementById('cold-start-logo');
-      if (coldLogo) coldLogo.src = theme === 'dark' ? 'logo-dark.svg' : 'logo.svg';
+      // 冷启动 Logo 走 logo_theme.js 的动态取色 data URL，随主题观察器自行更新
       try {
         if (window.__electronAPI && window.__electronAPI.invoke) {
           window.__electronAPI.invoke('set_window_icon_theme', theme).catch(function () {});
@@ -1471,6 +1500,8 @@
     }
 
     if (App.titlebar && App.titlebar.updateBackButton) App.titlebar.updateBackButton();
+    // 切页落定后结算一次：旧页快照层/临时节点/缓存回收，新页基线尽早回落
+    if (window.MemoryManager && window.MemoryManager.settle) window.MemoryManager.settle(1400);
   }
 
   App.navigate = navigate;
@@ -3046,19 +3077,25 @@
   /** 队列里的 track（library.db 行，snake_case）→ profile 客户端期望的形状 */
   function _profileTrackFromQueue(track) {
     var path = track.path || track.filePath || '';
+    var suffix = track.suffix || '';
+    if (!suffix && path) {
+      var dot = path.lastIndexOf('.');
+      var slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+      if (dot > slash) suffix = path.slice(dot + 1);
+    }
     return {
       id: track.id || '',
       title: track.title || '',
-      artist: track.artist || track.album_artist || '',
+      artist: track.artist || track.album_artist || track.albumArtist || '',
       album: track.album || '',
-      albumArtist: track.album_artist || '',
-      trackNumber: track.track_number || 0,
-      discNumber: track.disc_number || 0,
-      duration_ms: track.duration_ms || 0,
+      albumArtist: track.album_artist || track.albumArtist || '',
+      trackNumber: track.track_number || track.trackNumber || 0,
+      discNumber: track.disc_number || track.discNumber || 0,
+      duration_ms: track.duration_ms || track.durationMs || 0,
       filePath: path,
       path: path,
-      file_size: track.file_size || 0,
-      suffix: track.suffix || '',
+      file_size: track.file_size || track.fileSize || 0,
+      suffix: suffix,
       source: track.source || 'local',
       external: !!track.external,
     };

@@ -17,7 +17,7 @@
     RHY = require('./rhythm.js');
   }
 
-  var PROFILE_VERSION = 6;
+  var PROFILE_VERSION = 7;
   var MEL = FE.MEL_BANDS;
 
   /* 分析上限：超过 20 分钟只解前 20 分钟（electron/analysis_worker.js 的 -t）。
@@ -446,6 +446,7 @@
     }
     bounds.push(n);
 
+    var beatShiftMs = 3 * (frames.hopMs || 0);  // 与 rhythm.refineBeatTimesMs 的 onset 帧偏移一致
     var segs = [];
     var energies = [];
     for (var s = 0; s < bounds.length - 1; s++) {
@@ -454,8 +455,8 @@
       energies.push(e);
       segs.push({
         startBeat: a, endBeat: b,
-        startMs: Math.round(beatFrames[a] * frames.hopMs),
-        endMs: b < beatFrames.length ? Math.round(beatFrames[b] * frames.hopMs) : Math.round(durationMs),
+        startMs: Math.round(beatFrames[a] * frames.hopMs + beatShiftMs),
+        endMs: b < beatFrames.length ? Math.round(beatFrames[b] * frames.hopMs + beatShiftMs) : Math.round(durationMs),
         energy: Math.round(e * 1000) / 1000,
       });
     }
@@ -524,7 +525,7 @@
     return {
       segments: segs,
       noveltyPeaksMs: peaks.map(function (i2) {
-        return Math.round(beatFrames[Math.min(beatFrames.length - 1, i2)] * frames.hopMs);
+        return Math.round(beatFrames[Math.min(beatFrames.length - 1, i2)] * frames.hopMs + beatShiftMs);
       }),
     };
   }

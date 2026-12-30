@@ -45,7 +45,9 @@ try {
 
 // 必须与 web/analysis/analyzer.js 的 PROFILE_VERSION 保持一致：
 // v6 起 profile 带亚帧拍点、段落角色、相对人声置信度、高频亮度、情绪与响度摘要。
-const PROFILE_VERSION = 6;
+// v7：节奏分析改为显著度*覆盖率打分 + 连续 BPM 回归；拍点时间修正 STFT 帧偏移
+// （旧缓存里的 BPM / 拍点网格有 3:2、4:3、倍速误判且整体早 35ms，必须重算）。
+const PROFILE_VERSION = 7;
 
 let AudioQualityProbe = null;
 let _qualityClassifyFromSuffix = null;
@@ -602,6 +604,7 @@ class Bridge extends EventEmitter {
           sampleRate: entry.sr || 0,
           bitsPerSample: entry.bits || 0,
           bitrate: entry.br || 0,
+          channels: entry.ch || 0,
         });
       });
       console.log('[bridge] AudioQualityProbe initialized');
@@ -779,6 +782,12 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     this._busyMonitorTimer = setInterval(() => {
       const now = Date.now();
       if (this._busySuspended) { this._busyLagLast = now; return; }
+      // 主窗隐藏/最小化时没人看忙指示，没必要 150ms 级轮询主循环延迟
+      const win = this._mainWindow;
+      if (win && !win.isDestroyed() && (!win.isVisible() || win.isMinimized())) {
+        this._busyLagLast = now;
+        return;
+      }
       const lag = now - this._busyLagLast;
       this._busyLagLast = now;
       if (lag >= 350) {
@@ -1858,6 +1867,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     });
 
     ipcMain.handle('get_audio_devices', () => this._player.getAudioDevices());
+    ipcMain.handle('get_audio_output_info', () => this._player.getAudioOutputInfo());
     ipcMain.handle('set_output_device', (_e, deviceId) => {
       this._player.setOutputDevice(deviceId);
       this._settings.set('audio_output_device', deviceId);
@@ -2090,6 +2100,7 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
               sampleRate: cached.sr || 0,
               bitsPerSample: cached.bits || 0,
               bitrate: cached.br || 0,
+              channels: cached.ch || 0,
             };
         }
 

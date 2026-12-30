@@ -1,6 +1,7 @@
 
 const std = @import("std");
 const audio_probe = @import("audio_probe.zig");
+const lyrics_parse = @import("lyrics_parse.zig");
 
 const c = @cImport({
     @cDefine("MA_NO_ENCODING", "");
@@ -436,4 +437,35 @@ export fn ca_free_string(str: ?[*:0]u8) void {
 /// 轻量音频容器探测：直接读头部/尾部返回 JSON（不启动 ffprobe）。
 export fn ca_probe_audio(path: [*:0]const u8, out: [*]u8, out_cap: u32) i32 {
     return audio_probe.probeAudio(path, out, out_cap);
+}
+
+// ── 歌词文档（原生层持有解析结果，JS 只拿窗口） ─────────────────────────
+
+/// 解析 LRC 文本为原生持有的文档，返回句柄（0 = 失败）。
+/// 原文与所有行/时间轴/译音都留在原生堆，JS 不持有解析数组。
+export fn ca_lyrics_open(text: [*]const u8, len: u32) u64 {
+    return lyrics_parse.open(text[0..len]);
+}
+
+export fn ca_lyrics_close(handle: u64) void {
+    lyrics_parse.close(handle);
+}
+
+export fn ca_lyrics_count(handle: u64) u32 {
+    return lyrics_parse.count(handle);
+}
+
+/// bit0 = 整首含假名（与主窗 .np-lyrics.jp 判定同源），bit1 = 存在逐字时间轴
+export fn ca_lyrics_meta(handle: u64) i32 {
+    return lyrics_parse.meta(handle);
+}
+
+/// 当前行下标（二分查找，-1 表示还没到第一句）
+export fn ca_lyrics_index_at(handle: u64, position_ms: i64) i32 {
+    return lyrics_parse.indexAt(handle, position_ms);
+}
+
+/// 只序列化 [start, start+count) 窗口内的行；返回字节数，缓冲区不足返回 -所需字节数，句柄无效返回 -1。
+export fn ca_lyrics_window_json(handle: u64, start: i32, count: i32, out: [*]u8, cap: u32) i32 {
+    return lyrics_parse.windowJson(handle, start, count, out[0..cap]);
 }

@@ -197,7 +197,7 @@
   }
 
   var SYNC_TOKENS = [
-    '--md-primary', '--md-on-primary', '--md-sys-state-hover-state-layer-opacity',
+    '--md-primary', '--md-primary-container', '--md-on-primary', '--md-sys-state-hover-state-layer-opacity',
     '--md-sys-shape-corner-large', '--md-sys-shape-corner-extra-large',
     '--pressed-morph-shape', '--motion-effects-fast', '--motion-spatial-fast',
     '--ui-font', '--jp-ui-font-stack'
@@ -218,6 +218,10 @@
       var v = cs.getPropertyValue(SYNC_TOKENS[i]).trim();
       if (v) root.style.setProperty(SYNC_TOKENS[i], v);
       else root.style.removeProperty(SYNC_TOKENS[i]);
+    }
+    // 迷你窗的 Logo 同样跟随主窗的 Monet 色板
+    if (window.App && window.App.logoTheme && window.App.logoTheme.refresh) {
+      window.App.logoTheme.refresh();
     }
     // 日语 UI 字体开关（字段里出现假名时整段换成日文字体）
     var jpOn = r.classList.contains('jp-ui-font');

@@ -47,14 +47,22 @@ function _loadDll() {
     candidates.push(path.join(process.resourcesPath, 'electron', 'bin', PLATFORM_SUBDIR, LIB_NAME));
   }
 
+  // 多个候选都存在时选最新的那个：`zig build copy`（平台子目录）与 `copy-legacy`（根目录）
+  // 谁没被运行中的实例锁住就会更新谁，按修改时间选可避免加载到旧的 DLL（缺少新导出的能力）。
   let libPath = null;
+  let bestMtime = -1;
+  const searched = [];
   for (const c of candidates) {
     const realPath = _resolveRealPath(c);
-    if (fs.existsSync(realPath)) { libPath = realPath; break; }
+    searched.push(realPath);
+    let st;
+    try { st = fs.statSync(realPath); } catch { continue; }
+    if (!st.isFile()) continue;
+    const mt = st.mtimeMs || 0;
+    if (mt > bestMtime) { bestMtime = mt; libPath = realPath; }
   }
   if (!libPath) {
-    console.error('[wasapi] Native library not found:', LIB_NAME, '. Searched:',
-      candidates.map((candidate) => _resolveRealPath(candidate)));
+    console.error('[wasapi] Native library not found:', LIB_NAME, '. Searched:', searched);
     return false;
   }
 
@@ -97,6 +105,19 @@ function _loadDll() {
     return false;
   }
 
+  // 可选导出（新增能力）：旧版 DLL 没有这些符号时只是不启用对应原生路径，不能影响音频主链路
+  const optionalDecls = [
+    ['ca_lyrics_open',        'uint64 ca_lyrics_open(uint8 *text, uint32 len)'],
+    ['ca_lyrics_close',       'void   ca_lyrics_close(uint64 handle)'],
+    ['ca_lyrics_count',       'uint32 ca_lyrics_count(uint64 handle)'],
+    ['ca_lyrics_meta',        'int32  ca_lyrics_meta(uint64 handle)'],
+    ['ca_lyrics_index_at',    'int32  ca_lyrics_index_at(uint64 handle, int64 position_ms)'],
+    ['ca_lyrics_window_json', 'int32  ca_lyrics_window_json(uint64 handle, int32 start, int32 count, uint8 *out, uint32 cap)'],
+  ];
+  for (const [name, sig] of optionalDecls) {
+    try { _f[name] = _lib.func(sig); } catch { _f[name] = undefined; }
+  }
+
   return true;
 }
 
@@ -112,6 +133,60 @@ function _probeNativeAudio(filePath) {
   } catch (e) {
     return null;
   }
+}
+
+// ── 歌词文档（原生层持有解析结果，JS 只取当前显示窗口） ─────────────────
+function _lyricsNativeReady() {
+  if (!_loadDll()) return false;
+  return typeof _f.ca_lyrics_open === 'function' && typeof _f.ca_lyrics_window_json === 'function';
+}
+
+function openLyricsNative(text) {
+  if (!_lyricsNativeReady()) return 0;
+  try {
+    const buf = Buffer.isBuffer(text) ? text : Buffer.from(String(text), 'utf8');
+    if (!buf.length) return 0;
+    return Number(_f.ca_lyrics_open(buf, buf.length)) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function closeLyricsNative(handle) {
+  if (!_loadDll() || typeof _f.ca_lyrics_close !== 'function') return;
+  try { _f.ca_lyrics_close(handle); } catch { /* 忽略 */ }
+}
+
+function lyricsCountNative(handle) {
+  if (!_loadDll() || typeof _f.ca_lyrics_count !== 'function') return 0;
+  try { return Number(_f.ca_lyrics_count(handle)) || 0; } catch { return 0; }
+}
+
+function lyricsMetaNative(handle) {
+  if (!_loadDll() || typeof _f.ca_lyrics_meta !== 'function') return 0;
+  try { return Number(_f.ca_lyrics_meta(handle)) || 0; } catch { return 0; }
+}
+
+function lyricsIndexAtNative(handle, positionMs) {
+  if (!_loadDll() || typeof _f.ca_lyrics_index_at !== 'function') return -1;
+  try {
+    const n = Number(_f.ca_lyrics_index_at(handle, Math.round(Number(positionMs) || 0)));
+    return Number.isFinite(n) ? n : -1;
+  } catch { return -1; }
+}
+
+function lyricsWindowJsonNative(handle, start, count) {
+  if (!_lyricsNativeReady()) return null;
+  let cap = 2048;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const buf = Buffer.alloc(cap);
+    let n;
+    try { n = Number(_f.ca_lyrics_window_json(handle, start, count, buf, cap)); } catch { return null; }
+    if (n >= 0) return buf.toString('utf8', 0, n);
+    if (n === -1) return null;
+    cap = -n + 64;
+  }
+  return null;
 }
 
 let _ffmpegPath = null, _ffprobePath = null;
@@ -286,8 +361,12 @@ class NativeRenderer extends EventEmitter {
     this.sendPcmToRenderer = null;
     this.sendFfmpegState = null;
 
-    // 硬约束：500ms 目标预滚、2 秒超时
-    this.PREROLL_MS = 500;
+    // 起播 / 恢复 / 拖动进度时预先灌进环形缓冲的水位。稳态水位就是这个值
+    // （推一块 = 播一块，水位不再变化），所以它直接等于「渲染完 → 听到」的固定延迟，
+    // 也是视觉律动 / 圆饼频谱要回读的补偿量。原来 500ms 让整条管线慢半秒以上；
+    // 分块改成 25ms 后缓冲里有 7 块余量（175ms），200ms 既能兜住主线程的瞬时卡顿
+    // 又不会让画面 / 进度肉眼可见地落后。2 秒超时保留：设备异常时照旧兜底起播。
+    this.PREROLL_MS = 200;
     this.PREROLL_TIMEOUT_MS = 2000;
     this._prerollTimer = null;
 
@@ -1338,4 +1417,11 @@ module.exports = {
   findFFmpeg: _findFFmpeg,
   findFFprobe: _findFFprobe,
   probeAudioNative: _probeNativeAudio,
+  lyricsAvailable: _lyricsNativeReady,
+  openLyrics: openLyricsNative,
+  lyricsClose: closeLyricsNative,
+  lyricsCount: lyricsCountNative,
+  lyricsMeta: lyricsMetaNative,
+  lyricsIndexAt: lyricsIndexAtNative,
+  lyricsWindowJson: lyricsWindowJsonNative,
 };

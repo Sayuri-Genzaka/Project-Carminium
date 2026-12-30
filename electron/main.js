@@ -1292,6 +1292,8 @@ async function initializeApp() {
 
       function _updateWindowTitle() {
         if (!mainWindow || mainWindow.isDestroyed()) return;
+        // 隐藏/最小化（托盘常驻）时不每秒改标题；show/restore 时补一次
+        if (!mainWindow.isVisible() || mainWindow.isMinimized()) return;
         const track = player.currentTrack;
         if (!track || player.state === 'stopped') {
           mainWindow.setTitle(APP_TITLE);
@@ -1311,6 +1313,10 @@ async function initializeApp() {
 
       player.on('track_changed', _updateWindowTitle);
       player.on('state_changed', _updateWindowTitle);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.on('show', _updateWindowTitle);
+        mainWindow.on('restore', _updateWindowTitle);
+      }
       if (process.platform !== 'darwin') {
         player.on('position_changed', () => {
           if (_titleTimer) return;
@@ -1355,6 +1361,14 @@ async function initializeApp() {
         }));
       } catch {  }
       _rendererReady = true;
+      // 启动结算：首帧/首屏查询产生的临时对象（建库 JSON、首屏列表等）回收掉，
+      // 让空闲基线在启动后几秒就落到最低，而不是等下一个 20s 周期。分两次：
+      // 3s 抓首帧，10s 补抓首屏数据加载完成后的第二波临时对象。
+      for (const delay of [3000, 10000]) {
+        setTimeout(() => {
+          try { getMemoryManager().settle('startup'); } catch {  }
+        }, delay).unref?.();
+      }
       if (_pendingOpenPaths.length) {
         // 从文件关联启动：优先播放用户双击的文件，不恢复上次会话的进度。
         _flushPendingOpenPaths();
@@ -1426,6 +1440,14 @@ function shutdown() {
   try {
     if (player) player.close();
   } catch {  }
+  // 退出前主动拆掉所有窗口并回收一次，最后一秒不留待销毁的渲染内容
+  try {
+    const { BrowserWindow } = require('electron');
+    for (const w of BrowserWindow.getAllWindows()) {
+      try { if (!w.isDestroyed()) w.destroy(); } catch {  }
+    }
+  } catch {  }
+  try { if (typeof global.gc === 'function') global.gc(); } catch {  }
   if (process.platform === 'win32') {
     try {
       const { execFileSync: _regExec } = require('child_process');

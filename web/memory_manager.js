@@ -176,6 +176,39 @@
   }
 
 
+  var _settleTimer = 0;
+
+  /**
+   * 阶段边界结算（首屏渲染、切页、切歌后）：等渲染与查询落定，主动清缓存并回
+   * 收临时对象，让内存不依赖 20s 周期/水位阈值也能在每个阶段一开始就回落。
+   */
+  function settle(delayMs) {
+    var delay = Math.max(200, Number(delayMs) || 1200);
+    if (_settleTimer) clearTimeout(_settleTimer);
+    _settleTimer = setTimeout(function () {
+      _settleTimer = 0;
+      _cleanupCaches();
+      if (!document.hidden) _requestGC(8000);
+    }, delay);
+    if (_settleTimer.unref) _settleTimer.unref();
+  }
+
+  /**
+   * 退出前（pagehide/beforeunload）最后一次释放：页面回调、封面缓存、blob URL。
+   */
+  function releaseAll() {
+    stop();
+    if (_settleTimer) { clearTimeout(_settleTimer); _settleTimer = 0; }
+    fireNavigationCleanup();
+    if (window.CoverCache && window.CoverCache.clearAll) {
+      try { window.CoverCache.clearAll(); } catch (e) {  }
+    }
+    _blobUrls.forEach(function (entry, url) {
+      try { URL.revokeObjectURL(url); } catch (e) {  }
+    });
+    _blobUrls.clear();
+  }
+
   function _requestGC(minIntervalMs) {
     if (typeof window.gc !== 'function') return false;
     var now = Date.now();
@@ -294,6 +327,7 @@
 
     window.addEventListener('beforeunload', function () {
       _reportToMain();
+      releaseAll();
     });
 
     console.log('[MemoryManager:Renderer] Started — cleanup:', CLEANUP_INTERVAL_MS + 'ms',
@@ -354,6 +388,8 @@
   window.MemoryManager = {
     start: start,
     stop: stop,
+    settle: settle,
+    releaseAll: releaseAll,
     getStats: getStats,
     emergencyCleanup: emergencyCleanup,
     requestGC: _requestGC,

@@ -211,6 +211,14 @@
 
 :root {
 
+  /* Logo 动态取色的原始品牌基线（web/logo_theme.js 会按 Monet 色板写入内联值；
+     取色不可用时回落到这套原版玫红渐变） */
+  --logo-stop-0: rgb(217,139,150);
+  --logo-stop-1: rgb(184,93,112);
+  --logo-stop-2: rgb(128,55,71);
+  --logo-line:   rgb(255,196,209);
+  --logo-shadow: rgb(61,8,26);
+
   --ui-font: 'Google Sans Flex', 'Google Sans', 'Google Sans Flex Rounded', 'MiSans VF', 'MiSans Japanese VF', 'MiSans Korean VF', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable', 'Segoe UI', system-ui, 'Noto Color Emoji Flags', sans-serif;
 
   --md-sys-shape-corner-none:                 0;
@@ -3730,26 +3738,30 @@ padding: 0;
   display: none;
 }
 
-/* 专辑封面铺满全窗口再模糊一点：模糊会把边缘吃掉，所以往外多铺一圈 */
+/* 专辑封面铺满全窗口：背景不压暗，也不默认模糊。
+   分辨率够铺满窗口（原图缩放即可）就直接显示；只有原图需要被放大时才由
+   .np-osu-backdrop--blur 补一层模糊——模糊会把边缘吃掉，这时才往外多铺一圈 */
 .np-osu-backdrop {
   position: absolute;
-  inset: -6%;
+  inset: 0;
   z-index: 0;
   background: var(--egg-cover, none) center / cover no-repeat;
-  filter: blur(16px) saturate(1.05) brightness(0.72);
   opacity: var(--egg-in, 0);
   pointer-events: none;
 }
+.np-osu-backdrop--blur {
+  inset: -6%;
+  filter: blur(16px) saturate(1.05);
+}
 
-/* 暗角 + 圆盘背后的品牌色雾：只压边缘，中间留给圆盘和光束 */
+/* 圆盘背后的品牌色雾：只负责氛围，不再压暗背景 */
 .np-osu-stage::before {
   content: "";
   position: absolute;
   inset: 0;
   z-index: 1;
   pointer-events: none;
-  background:
-    radial-gradient(circle at 50% 50%, rgba(255, 61, 97, 0.12), rgba(255, 61, 97, 0) 46%), radial-gradient(circle at 50% 50%, rgba(0, 0, 0, 0) 34%, rgba(0, 0, 0, 0.46) 100%);
+  background: radial-gradient(circle at 50% 50%, rgba(255, 61, 97, 0.12), rgba(255, 61, 97, 0) 46%);
   opacity: var(--egg-in, 0);
 }
 
@@ -5811,13 +5823,152 @@ body:not(.roam-active) .now-playing-pane.fullscreen.np-layout-fill {
 }
 .np-quality-label.visible {
   opacity: 1;
-  /* 仅在可见时可悬停，用于显示编解码/采样率/码率详情（title） */
+  /* 仅在可见时可悬停/点击，打开音质详情对话框 */
   pointer-events: auto;
-  cursor: default;
+  cursor: pointer;
+}
+.np-quality-label.visible:hover {
+  color: var(--md-on-surface);
 }
 .np-time-row.is-transitioning .np-quality-label {
   opacity: 0;
   pointer-events: none;
+}
+
+/* ── 音质详情对话框（点击音质标识打开）──────────────────────────────
+   复用现有 M3E 件：.cmd-dialog 骨架 + .icon-btn 关闭 + .ym-stat-card 指标；
+   分组标题＝.settings-group-header，只读信息行＝.md-seglist + .settings-row。
+   只补对话框内的密度收紧与行尾取值排版。                                */
+.cmd-dialog.np-info-dialog {
+  position: relative;
+  max-width: 480px;
+  max-height: calc(100vh - 64px);
+  display: flex;
+  flex-direction: column;
+  padding: 24px 24px 0 24px;
+}
+.np-info-close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 2;
+  width: 36px;
+  height: 36px;
+}
+.np-info-dialog .cmd-dialog-title {
+  flex: 0 0 auto;
+  margin-right: 44px;
+}
+.np-info-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-bottom: 0;
+  padding-right: 4px;
+}
+.np-info-body::-webkit-scrollbar { width: 6px; }
+.np-info-body::-webkit-scrollbar-thumb {
+  background: var(--md-outline-variant);
+  border-radius: var(--shape-full);
+}
+/* 四格指标：.ym-stat-card 同一套卡，只在对话框里收紧密度 */
+.ym-stats-overview.np-info-stats {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding-bottom: 2px;
+}
+.np-info-stats .ym-stat-card {
+  min-width: 0;
+  padding: 12px 8px;
+  gap: 0;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-surface-container);
+}
+.np-info-stats .ym-stat-head {
+  gap: 5px;
+  min-width: 0;
+}
+.np-info-stats .ym-stat-icon {
+  flex: 0 0 auto;
+  font-size: 16px;
+  font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+}
+.np-info-stats .ym-stat-label {
+  font-size: 11px;
+  line-height: 14px;
+  overflow-wrap: anywhere;
+}
+.np-info-stats .ym-stat-value {
+  margin-top: 6px;
+  font-size: 16px;
+  line-height: 22px;
+  letter-spacing: -0.2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 分组标题：沿用 .settings-group-header（主色 title-small），去掉页面级缩进 */
+.np-info-dialog .settings-group-header {
+  padding: 18px 0 8px;
+  font-size: var(--md-sys-typescale-title-small-size);
+  line-height: var(--md-sys-typescale-title-small-line);
+  letter-spacing: var(--md-sys-typescale-title-small-tracking);
+  font-weight: var(--md-sys-typescale-emphasized-title-font-weight);
+  color: var(--md-primary);
+}
+/* 列表行：对话框底是 container-low，行容器升到 container-high 才有层级 */
+.np-info-dialog .md-seglist {
+  margin-inline: 0;
+  --md-comp-seglist-item-container: var(--md-surface-container-high);
+}
+.np-info-dialog .settings-row {
+  min-height: 0;
+  padding: 11px var(--md-comp-list-item-padding-inline);
+  gap: 12px;
+  cursor: default;
+}
+/* 只读行不要 hover/active 状态层与形变，但首尾大圆角仍按列表规则收口 */
+.np-info-dialog .md-seglist > .settings-row:hover,
+.np-info-dialog .md-seglist > .settings-row:active {
+  --_seg-top: var(--md-comp-seglist-item-shape);
+  --_seg-bottom: var(--md-comp-seglist-item-shape);
+  background-color: var(--md-comp-seglist-item-container);
+}
+.np-info-dialog .md-seglist > .settings-row:first-child {
+  --_seg-top: var(--md-comp-seglist-container-shape);
+}
+.np-info-dialog .md-seglist > .settings-row:last-child {
+  --_seg-bottom: var(--md-comp-seglist-container-shape);
+}
+.np-info-dialog .settings-row-trailing {
+  min-width: 0;
+  max-width: 68%;
+  justify-content: flex-end;
+}
+.np-info-value {
+  min-width: 0;
+  font-size: var(--md-comp-settings-label-size);
+  line-height: var(--md-comp-settings-label-line);
+  letter-spacing: var(--md-comp-settings-label-tracking);
+  font-weight: 500;
+  color: var(--md-on-surface);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.np-info-value.is-on { color: var(--md-primary); font-weight: 600; }
+.np-info-value.is-off { color: var(--md-on-surface-variant); font-weight: 400; }
+.np-info-dialog .cmd-dialog-actions {
+  flex: 0 0 auto;
+  margin-top: 4px;
+  padding-top: 4px;
+}
+.np-info-dialog .cmd-dialog-btn--confirm {
+  min-width: 76px;
+  padding: 0 22px;
+}
+@media (max-width: 520px) {
+  .ym-stats-overview.np-info-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 .np-main-controls {
@@ -8760,13 +8911,6 @@ select.cmd-text-field__input + .cmd-text-field__label {
   flex-shrink: 0;
   user-select: none;
   -webkit-user-drag: none;
-
-  filter: grayscale(1) brightness(0.85);
-  mix-blend-mode: multiply;
-}
-[data-theme="dark"] .about-app-icon {
-  filter: grayscale(1) brightness(1.2);
-  mix-blend-mode: screen;
 }
 .about-version-card .settings-row-sub {
   white-space: nowrap;
@@ -11048,13 +11192,6 @@ body.settings-active.np-fullscreen .title-bar-center {
   width: 100%;
   height: 100%;
   display: block;
-
-  filter: saturate(0.95) brightness(0.97);
-  transition: filter var(--motion-medium) var(--ease-standard);
-}
-
-[data-theme="dark"] .title-bar-logo svg {
-  filter: saturate(1.1) brightness(1.05);
 }
 
 body.window-fullscreen .title-bar {

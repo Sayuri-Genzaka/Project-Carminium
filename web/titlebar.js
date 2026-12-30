@@ -117,6 +117,12 @@
     var container = document.getElementById('title-bar-logo');
     if (!container) return;
 
+    var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    if (App.logoTheme && App.logoTheme.mount) {
+      App.logoTheme.mount(container, isDark ? 'dark' : 'light');
+      return;
+    }
+
     var src = _getLogoSrc();
 
     fetch(src)

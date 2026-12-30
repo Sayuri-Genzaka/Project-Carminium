@@ -5,6 +5,10 @@ const { SHARE_SHARED, SHARE_EXCLUSIVE } = require('./wasapi');
 
 const IS_WIN = process.platform === 'win32';
 
+// 暂停后解码器只保留一个短暂窗口供「立即续播」；超时未恢复就杀掉 ffmpeg 子进程（
+// 含 conhost ~8MB 以及解码线程/管道缓冲），恢复时由 play() 的 restream 分支重建。
+const PAUSE_DECODER_SUSPEND_MS = 20000;
+
 function _stripLyricsForQueue(track) {
   if (!track || track.lyrics === undefined) return track;
   const out = {};
@@ -1310,7 +1314,30 @@ class MusicPlayer extends EventEmitter {
   }
 
 
+  _cancelPauseSuspend() {
+    if (this._pauseSuspendTimer) {
+      clearTimeout(this._pauseSuspendTimer);
+      this._pauseSuspendTimer = null;
+    }
+  }
+
+  _armPauseSuspend() {
+    this._cancelPauseSuspend();
+    if (!this._renderer || typeof this._renderer.suspendDecoders !== 'function') return;
+    this._pauseSuspendTimer = setTimeout(() => {
+      this._pauseSuspendTimer = null;
+      // 真正暂停着才释放解码子进程；恢复播放 / 停止时定时器已取消。
+      if (this._fe_state !== 'paused' || this._castActive) return;
+      try {
+        this._renderer.suspendDecoders();
+        this.emit('decoders_suspended');
+      } catch { }
+    }, PAUSE_DECODER_SUSPEND_MS);
+    if (this._pauseSuspendTimer.unref) this._pauseSuspendTimer.unref();
+  }
+
   play() {
+    this._cancelPauseSuspend();
     if (this._castActive) {
       if (!this._queue.length || this._current_index < 0) {
         console.warn('[player] play(): nothing to play (empty queue)');
@@ -1396,11 +1423,14 @@ class MusicPlayer extends EventEmitter {
         action: 'pause',
         positionMs: (pausedPos != null && !r.isDummyMode) ? Math.round(pausedPos) : undefined,
       }));
+      // 暂停后 20s 内没恢复，就把 ffmpeg 解码子进程也停掉，避免暂停/挂托盘时白占内存。
+      if (this._fe_state === 'paused') this._armPauseSuspend();
       return;
     }
   }
 
   stop() {
+    this._cancelPauseSuspend();
     this._inCrossfade = false;
     this._cancelScheduledPreload();
     if (this._castActive) {
@@ -1509,6 +1539,7 @@ class MusicPlayer extends EventEmitter {
   }
 
   seek(positionMs) {
+    this._cancelPauseSuspend();
     if (this._castActive) {
       const target = Math.max(0, parseInt(positionMs, 10) || 0);
       this._fe_position = target;
@@ -1528,6 +1559,8 @@ class MusicPlayer extends EventEmitter {
         durationMs: this._fe_duration || 0,
         streamId: this._renderer._currentStreamId || 0,
       }));
+      // 暂停状态下的 seek 会重建解码器，同样给一个延迟挂起窗口。
+      if (this._fe_state === 'paused') this._armPauseSuspend();
       return;
     }
     this._fe_position = Math.max(0, parseInt(positionMs, 10) || 0);
@@ -1669,6 +1702,34 @@ class MusicPlayer extends EventEmitter {
       }
     }
     return JSON.stringify({ devices: [], default_id: '' });
+  }
+
+  // 输出管线实际状态（音质详情对话框用）：采样率/声道/共享或独占/当前输出设备名
+  getAudioOutputInfo() {
+    const r = this._renderer;
+    const devId = this._settings ? this._settings.get('audio_output_device', '') : '';
+    let deviceName = '';
+    const devIndex = parseInt(devId, 10);
+    if (!isNaN(devIndex)) {
+      try {
+        const { NativeRenderer } = require('./wasapi');
+        const devices = NativeRenderer.enumerateDevices();
+        const hit = devices.find((d) => Number(d.index) === devIndex);
+        if (hit) deviceName = hit.name || '';
+      } catch {  }
+    }
+    const shareMode = (r && r.isInitialized && typeof r.shareMode === 'number')
+      ? r.shareMode
+      : (this._exclusive ? SHARE_EXCLUSIVE : SHARE_SHARED);
+    return JSON.stringify({
+      sampleRate: (r && r._sampleRate) || 44100,
+      channels: (r && r._channels) || 2,
+      bitsPerSample: 32,
+      shareMode,
+      exclusive: shareMode === SHARE_EXCLUSIVE,
+      deviceId: devId || '',
+      deviceName,
+    });
   }
 
   setOutputDevice(deviceId) {
@@ -1957,6 +2018,8 @@ class MusicPlayer extends EventEmitter {
     // 外部文件（拖入 / 打开方式）没有曲库行，歌词无法从 getLyricsByIds 回查；
     // 队列里仍只存轻量 Track，歌词暂存在这里（有上限，切走不常驻）。
     this._externalLyrics = new Map();
+    // 暂停后的解码器延迟挂起定时器（见 PAUSE_DECODER_SUSPEND_MS）
+    this._pauseSuspendTimer = null;
     }
     return null;
   }
@@ -2188,6 +2251,7 @@ class MusicPlayer extends EventEmitter {
   }
 
   close() {
+    this._cancelPauseSuspend();
     this._cancelScheduledPreload();
     if (this._queueChangedDelayTimer) {
       clearTimeout(this._queueChangedDelayTimer);

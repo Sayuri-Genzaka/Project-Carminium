@@ -213,6 +213,16 @@ class MemoryManager {
   }
 
 
+  /**
+   * 阶段边界结算（启动首帧、任务结束等）：不等阈值/周期，立即回收临时对象，
+   * 让各阶段的内存基线尽早落到最低。
+   */
+  settle(label) {
+    this._runCleanup();
+    if (this._gc) { try { this._gc(); } catch { } }
+    if (label) console.log('[MemoryManager] settle:', label);
+  }
+
   _runCleanup() {
     for (const cb of this._cleanupCallbacks) {
       try { cb(); } catch (e) { console.warn('[MemoryManager] Cleanup error:', e.message); }

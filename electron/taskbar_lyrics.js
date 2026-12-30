@@ -3,8 +3,9 @@
 const path = require('path');
 const { BrowserWindow, nativeTheme, ipcMain } = require('electron');
 const taskbarUia = require('./taskbar_uia');
-// 解析器与桌面歌词共用（electron/lyrics_parse.js 是唯一实现）。
-const { parseLyricLines, buildLineItems } = require('./lyrics_parse');
+// 解析与「当前行 + 副行」组装：原生层（Zig）持有解析结果，JS 只拿窗口（electron/lyrics_doc.js）
+const { LyricsDocument, buildDisplayItems } = require('./lyrics_doc');
+const { parseLyricLines } = require('./lyrics_parse');
 const { DEFAULT_FONT_STACK_CN } = require('./settings');
 
 const IS_WIN = process.platform === 'win32';
@@ -152,7 +153,7 @@ class TaskbarLyricsController {
     this._ownerHwnd = 0;
     this._taskbarHwnd = 0;
 
-    this._lines = [];
+    this._doc = null;
     this._lineIdx = -1;
     this._region = null;
     this._contentWidth = null;
@@ -337,6 +338,7 @@ class TaskbarLyricsController {
       this._refresh(true);
       return;
     }
+    if (!this._doc) this._rebuildLyrics();
     this._lastEnableAt = Date.now();
     this._resendTries = 0;
     this._contentWidth = null;
@@ -403,6 +405,7 @@ class TaskbarLyricsController {
 
   _disable() {
     this._stopPolling();
+    this._releaseDoc();
     if (this._resendTimer) {
       clearTimeout(this._resendTimer);
       this._resendTimer = null;
@@ -437,20 +440,27 @@ class TaskbarLyricsController {
     }
   }
 
+  _releaseDoc() {
+    if (this._doc) {
+      try { this._doc.release(); } catch { }
+      this._doc = null;
+    }
+    this._lineIdx = -1;
+  }
+
   _rebuildLyrics() {
+    this._releaseDoc();
+    // 窗口未开启时不必持有解析文档
+    if (!this._cfg.enabled) return;
     const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
     const raw = track && track.lyrics ? String(track.lyrics) : '';
-    this._lines = raw ? parseLyricLines(raw) : [];
-    this._lineIdx = this._lines.length > 0 ? this._indexAt(Number(this._player.position) || 0) : -1;
+    if (!raw) return;
+    this._doc = LyricsDocument.load(raw);
+    this._lineIdx = this._doc.count > 0 ? this._doc.indexAt(Number(this._player.position) || 0) : -1;
   }
 
   _indexAt(positionMs) {
-    let idx = -1;
-    for (let i = 0; i < this._lines.length; i++) {
-      if (positionMs >= this._lines[i].time) idx = i;
-      else break;
-    }
-    return idx;
+    return this._doc ? this._doc.indexAt(positionMs) : -1;
   }
 
   _onPosition(pos) {
@@ -459,8 +469,8 @@ class TaskbarLyricsController {
     if (!win || win.isDestroyed() || !win.isVisible()) return;
     const ms = Number(pos) || 0;
 
-    if (this._lines.length > 0) {
-      const idx = this._indexAt(ms);
+    if (this._doc && this._doc.count > 0) {
+      const idx = this._doc.indexAt(ms);
       if (idx !== this._lineIdx) {
         this._lineIdx = idx;
         this._pushState();
@@ -475,14 +485,16 @@ class TaskbarLyricsController {
   }
 
   _buildItems(track) {
-    return buildLineItems(this._lines, this._lineIdx, track, {
+    // 只向窗口发送当前显示需要的主行 + 副行（原生文档按窗口取）
+    return buildDisplayItems(this._doc, this._lineIdx, track, {
       doubleLine: this._cfg.doubleLine,
       showTranslation: this._cfg.showTranslation,
     });
   }
 
   _buildState() {
-    const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
+    // 只需要轻量曲目信息（原生文档已持有解析结果）
+    const track = this._player.currentTrack;
     const cfg = this._cfg;
     const light = _readTaskbarLightTheme();
     const isLight = light === null ? !nativeTheme.shouldUseDarkColors : light;

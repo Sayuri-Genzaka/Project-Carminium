@@ -13,7 +13,7 @@
 
 const path = require('path');
 const { BrowserWindow, ipcMain, screen, nativeTheme } = require('electron');
-const { parseLyricLines, buildLineItems } = require('./lyrics_parse');
+const { LyricsDocument, buildDisplayItems } = require('./lyrics_doc');
 const { DEFAULT_FONT_STACK_CN, DEFAULT_FONT_STACK_JP } = require('./settings');
 
 // 逐字高亮靠窗口内插值，位置事件 300ms 一次即可（任务栏歌词为 400ms）。
@@ -91,7 +91,8 @@ class DesktopLyricsController {
     this._bridge = null;
 
     this._win = null;
-    this._lines = [];
+    // 原生层（Zig）持有歌词解析结果；这里只保留文档句柄，JS 不再存整首歌的行/时间轴数组
+    this._doc = null;
     this._lineIdx = -1;
     this._cfg = this._readConfig();
     this._lastPosPush = 0;
@@ -267,6 +268,7 @@ class DesktopLyricsController {
       this._pushState();
       return;
     }
+    if (!this._doc) this._rebuildLyrics();
 
     const bounds = this._resolveBounds();
     const win = new BrowserWindow({
@@ -353,6 +355,7 @@ class DesktopLyricsController {
       this._saveTimer = null;
     }
     this._stopHoverPolling();
+    this._releaseDoc();
     const win = this._win;
     this._win = null;
     this._lastLocked = null;
@@ -634,20 +637,27 @@ class DesktopLyricsController {
     if (this._broadcastTimer.unref) this._broadcastTimer.unref();
   }
 
+  _releaseDoc() {
+    if (this._doc) {
+      try { this._doc.release(); } catch { }
+      this._doc = null;
+    }
+    this._lineIdx = -1;
+  }
+
   _rebuildLyrics() {
+    this._releaseDoc();
+    // 窗口未开启时不必持有解析文档
+    if (!this._cfg.enabled) return;
     const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
     const raw = track && track.lyrics ? String(track.lyrics) : '';
-    this._lines = raw ? parseLyricLines(raw) : [];
-    this._lineIdx = this._lines.length > 0 ? this._indexAt(Number(this._player.position) || 0) : -1;
+    if (!raw) return;
+    this._doc = LyricsDocument.load(raw);
+    this._lineIdx = this._doc.count > 0 ? this._doc.indexAt(Number(this._player.position) || 0) : -1;
   }
 
   _indexAt(positionMs) {
-    let idx = -1;
-    for (let i = 0; i < this._lines.length; i++) {
-      if (positionMs >= this._lines[i].time) idx = i;
-      else break;
-    }
-    return idx;
+    return this._doc ? this._doc.indexAt(positionMs) : -1;
   }
 
   _onPosition(pos) {
@@ -657,8 +667,8 @@ class DesktopLyricsController {
     if (!win || win.isDestroyed() || !win.isVisible()) return;
     const ms = Number(pos) || 0;
 
-    if (this._lines.length > 0) {
-      const idx = this._indexAt(ms);
+    if (this._doc && this._doc.count > 0) {
+      const idx = this._doc.indexAt(ms);
       if (idx !== this._lineIdx) {
         this._lineIdx = idx;
         this._pushState();
@@ -673,15 +683,13 @@ class DesktopLyricsController {
   }
 
   _buildState() {
-    const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
+    // 只需要轻量曲目信息；歌词行由原生文档按当前窗口取（不重建整首数组）
+    const track = this._player.currentTrack;
     const cfg = this._cfg;
     const isDark = this._isDark();
     // 主窗的 `.np-lyrics.jp` 是整首歌级别的判定（track.lyrics 含かな + 独立字体开关），
-    // 这里按已解析的行（含翻译行，主窗扫的也是原始文本）推同一件事，
-    // 避免逐行判定让「日语歌里的英文行」走岔。
-    const jpClass = cfg.jpDistinct && (this._lines || []).some(
-      (l) => /[\u3040-\u309F\u30A0-\u30FF]/.test(String(l.text || '') + String(l.translation || '')),
-    );
+    // 这里用原生解析时算好的同一判定（含原文与翻译行），避免逐行判定让「日语歌里的英文行」走岔。
+    const jpClass = cfg.jpDistinct && !!this._doc && this._doc.hasJapanese;
 
     return {
       type: 'state',
@@ -710,7 +718,8 @@ class DesktopLyricsController {
           artist: String(track.artist || track.album_artist || ''),
         }
         : null,
-      items: buildLineItems(this._lines, this._lineIdx, track, {
+      // 只发送当前显示所需的主行 + 副行（窗口内 1–2 行）
+      items: buildDisplayItems(this._doc, this._lineIdx, track, {
         doubleLine: cfg.doubleLine,
         showTranslation: cfg.showTranslation,
       }),
@@ -769,6 +778,7 @@ class DesktopLyricsController {
       ipcMain.removeListener('desktop_lyrics:command', this._ipcCommand);
     } catch { }
     this._disable();
+    this._releaseDoc();
     this._started = false;
   }
 }

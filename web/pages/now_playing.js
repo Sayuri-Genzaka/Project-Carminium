@@ -367,8 +367,8 @@ let _lyricsCascadePlaying = false;
 
   // ── 音画同步 ────────────────────────────────────────────────────────
   // 频谱是在「信号进输出链路的那一刻」取的，而耳朵听到要晚
-  // `engine.getOutputLatencyMs()`（100ms 分块 + 原生环形缓冲 + 设备延迟；
-  // 原生播放前要预滚 800ms，稳态缓冲水位也在 800ms 上下，所以总延迟在 900ms 量级）。
+  // `engine.getOutputLatencyMs()`（分块交付 + 原生环形缓冲 + 设备延迟；
+  // 原生播放前要预滚 200ms，稳态缓冲水位也是 200ms 上下，加上设备缓冲总延迟约 240ms 量级）。
   // 视觉却几乎不缓冲 → 律动比声音早整整一个输出延迟，听起来就是"跳不在鼓点上"。
   // 对齐办法：把鼓点包络按时间存一小段，再推迟这个量读出来（引擎给歌词/进度用的是
   // 同一个延迟模型，视觉和歌词因此落在同一个"听到的时刻"上）。
@@ -584,9 +584,9 @@ let _lyricsCascadePlaying = false;
     _beatPushHist(nowT, _beatPulseRaw);
 
     // 补偿量必须两级平滑，否则律动会「一顿一顿地停一下」：
-    // ① 主进程每 100ms 用 `ca_get_buffered_bytes()` 报的是 WASAPI **实时填充量**，
-    //    它在低/高水位之间锯齿摆动（±几十 ms、10Hz）。拿它直接当延迟，读指针就会
-    //    每 100ms 前后跳几十毫秒 —— 看到的就是一段段"没反应"。
+    // ① 主进程每推一块 PCM（~25ms）用 `ca_get_buffered_bytes()` 报的是 WASAPI **实时填充量**，
+    //    它在低/高水位之间锯齿摆动（±几十 ms）。拿它直接当延迟，读指针就会
+    //    每 25ms 前后跳几十毫秒 —— 看到的就是一段段"没反应"。
     //    取长 EMA（1.5s）得到锯齿中值，才是真正的平均排队时长。
     // ② 再按帧限速逼近；延迟真的变化（换设备 / 蓝牙稳定下来）时也平着移动，不瞬跳。
     var compReq = _beatCompensationMs();
@@ -717,14 +717,18 @@ let _lyricsCascadePlaying = false;
     if (_isBackground()) return false;
     var pane = document.getElementById('now-playing-pane');
     if (!pane || pane.classList.contains('collapsed')) return false;
+    // 流体背景只在全窗口视图（及漫游/彩蛋等带 fullscreen 类的形态）绘制。
+    // 侧边视图不再保留低透明度 WebGL 氛围层：返回侧栏/底栏时整份销毁，
+    // 否则 WebGL 上下文、着色器程序与 GPU 表面会跟着面板一直常驻。
+    if (!pane.classList.contains('fullscreen')) return false;
     if (pane.classList.contains('np-acrylic') || pane.classList.contains('np-osu') ||
         pane.classList.contains('np-bg-solid') || pane.classList.contains('np-bg-nomand')) return false;
     // 没有封面时网格本身透明，不创建 WebGL 现场；
     // 只保留 CSS 纯色背景，等第一张封面到达再启动渲染器。
     if (!_meshBgAlbumUrl) return false;
     var host = pane.querySelector('.np-bg');
-    // 视频背景只跟全窗口视图走；侧边视图里即使视频已加载也继续显示流体背景
-    if (pane.classList.contains('fullscreen') && host && host.classList.contains('video-active')) return false;
+    // 视频背景只跟全窗口视图走；视频接管画面时不再绘制流体背景
+    if (host && host.classList.contains('video-active')) return false;
     return true;
   }
 
@@ -738,43 +742,55 @@ let _lyricsCascadePlaying = false;
     } catch (e) { }
   }
 
-  // 按当前可见性启停并实际释放/重建 WebGL 资源：
-  // 视频、亚克力、纯色、折叠、后台隐藏时不只是停 RAF，还要放掉 FBO、网格与纹理。
+  // 彻底销毁流体背景：释放网格/FBO/纹理、丢失 WebGL 上下文，并换一张新画布。
+  // 只 delet 纹理但保留上下文/着色器/画布时，GPU 进程的内存会一直挂着；
+  // 换新画布能让旧上下文彻底归还，下次需要时再重建。
+  function _disposeMeshBg() {
+    var bg = _meshBg;
+    _meshBg = null;
+    _meshBgRunning = false;
+    _meshBgAppliedUrl = undefined;
+    _meshBgScale = 0;
+    if (bg) {
+      try { bg.dispose(); } catch (e) {  }
+      bg = null;
+    }
+    var oldCanvas = document.getElementById('np-bg-mesh');
+    if (oldCanvas && oldCanvas.parentNode) {
+      try {
+        var fresh = oldCanvas.cloneNode(false);
+        fresh.width = 1;
+        fresh.height = 1;
+        oldCanvas.parentNode.replaceChild(fresh, oldCanvas);
+      } catch (e) {  }
+    }
+  }
+
+  // 按当前可见性启停：不可见（非全窗口 / 视频 / 亚克力 / 折叠 / 后台）时整份销毁，
+  // 不再只是停 RAF 或部分释放；下次进入全窗口时 _ensureMeshBg 重新创建。
   function _syncMeshBg() {
     var want = _meshBgShouldRun();
-    if (want && !_meshBg && _ensureMeshBg()) want = _meshBgShouldRun();
+    if (!want) {
+      if (_meshBg) _disposeMeshBg();
+      else _meshBgRunning = false;
+      return;
+    }
+    if (!_meshBg && !_ensureMeshBg()) return;
     var bg = _meshBg;
     if (!bg) {
       _meshBgRunning = false;
-      return;
-    }
-    if (!want) {
-      if (bg._released !== true && typeof bg.releaseResources === 'function') {
-        try { bg.releaseResources(); } catch (e) {  }
-      } else if (bg._released !== true) {
-        bg.pause();
-      }
-      if (_meshBgRunning || _meshBgAppliedUrl !== undefined) {
-        _meshBgAppliedUrl = undefined;
-        _meshBgRunning = false;
-      }
       return;
     }
     var pane = document.getElementById('now-playing-pane');
     var full = !!(pane && pane.classList.contains('fullscreen'));
     // 减弱动画：流体背景只保留一张静止帧（换封面时仍会重绘一次），不再持续流动。
     if (typeof bg.setStaticMode === 'function') bg.setStaticMode(_motionReduced());
-    // 侧边视图只是 15% 透明度的氛围层，用半分辨率和 24fps 足够；
-    // 全窗口才用原始 0.75 缩放与 60fps。
+    // 全窗口 0.75 缩放与 60fps（侧栏不跑流体了，不再需要低档缩放）
     var scale = full ? 0.75 : 0.36;
     if (_meshBgScale !== scale) {
       _meshBgScale = scale;
       bg.setRenderScale(scale);
       bg.setFPS(full ? 60 : 24);
-    }
-    if (bg._released === true && typeof bg.resume === 'function') {
-      _meshBgAppliedUrl = undefined;
-      bg.resume();
     }
     if (!_meshBgRunning) {
       _meshBgRunning = true;
@@ -4588,9 +4604,30 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       if (span) span.textContent = text;
     }
 
-    label.title = (text && detail) ? (text + ' · ' + detail) : '';
-    if (text) label.classList.add('visible');
-    else label.classList.remove('visible');
+    if (text && !label._qualityClickBound) {
+      label._qualityClickBound = true;
+      label.addEventListener('click', function () { _openQualityInfoDialog(); });
+      label.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          _openQualityInfoDialog();
+        }
+      });
+    }
+
+    var full = text ? (text + (detail ? ' · ' + detail : '')) : '';
+    label.title = full;
+    if (text) {
+      label.classList.add('visible');
+      label.setAttribute('role', 'button');
+      label.setAttribute('tabindex', '0');
+      label.setAttribute('aria-label', full);
+    } else {
+      label.classList.remove('visible');
+      label.removeAttribute('role');
+      label.setAttribute('tabindex', '-1');
+      label.removeAttribute('aria-label');
+    }
   }
 
   function _requestQuality(track) {
@@ -4648,6 +4685,271 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     }
     _requestQuality(App.state && App.state.currentTrack);
   };
+
+  // ── 音质详情对话框（点击音质标识打开）────────────────────────────────────
+  // 上方四格显示当前音源的采样率/位深/码率/声道；下面两段是输出管线与
+  // 音频处理链的实际状态（主进程输出信息 + 设置页开关 + 播放器速度/音高）。
+  var _qualityInfoDialogClose = null;
+  var _qualityInfoDialogPending = false;
+
+  function _qiT(key) {
+    return (App.i18n && App.i18n.t) ? App.i18n.t(key) : key;
+  }
+
+  function _qiKhz(sr) {
+    if (!(sr > 0)) return '--';
+    var khz = Math.round((sr / 1000) * 10) / 10;
+    return (khz % 1 === 0 ? String(khz) : khz.toFixed(1)) + ' kHz';
+  }
+
+  function _qiCodec(codec) {
+    var c = String(codec || '').toLowerCase();
+    if (!c) return '--';
+    if (c.indexOf('pcm_') === 0 || c === 'pcm') return 'PCM';
+    if (c === 'eac3') return 'E-AC-3';
+    if (c === 'ac3') return 'AC-3';
+    if (c === 'truehd') return 'TrueHD';
+    if (c === 'mp3float') return 'MP3';
+    return c.toUpperCase();
+  }
+
+  function _qiChannels(ch) {
+    var n = Number(ch) || 0;
+    if (!(n > 0)) return '--';
+    var name;
+    if (n === 1) name = _qiT('np.qualityInfo.mono');
+    else if (n === 2) name = _qiT('np.qualityInfo.stereo');
+    else if (n === 6) name = '5.1';
+    else if (n === 8) name = '7.1';
+    else name = _qiT('np.qualityInfo.multichannel');
+    return name + ' · ' + n;
+  }
+
+  function _qiOnOff(on) {
+    return _qiT(on ? 'np.qualityInfo.enabled' : 'np.qualityInfo.disabled');
+  }
+
+  // IPC 统一返回 JSON 字符串（可能是空的 / 调用失败时退回空对象）
+  function _qiCall(method) {
+    if (!App.utils || !App.utils.call) return Promise.resolve({});
+    return App.utils.call(method).then(function (res) {
+      if (res && typeof res === 'object') return res;
+      try { return JSON.parse(res) || {}; } catch (e) { return {}; }
+    }).catch(function () { return {}; });
+  }
+
+  function _openQualityInfoDialog() {
+    if (!App.utils || !App.utils.call) return;
+    if (_qualityInfoDialogClose || _qualityInfoDialogPending) return;
+    _qualityInfoDialogPending = true;
+    // 点击那一刻的音源信息先拍快照，避免请求期间切歌串到新曲目上
+    var snapshot = {};
+    for (var k in (_qualityInfo || {})) snapshot[k] = _qualityInfo[k];
+    Promise.all([
+      _qiCall('get_settings'),
+      _qiCall('get_player_state'),
+      _qiCall('get_audio_output_info')
+    ]).then(function (all) {
+      _qualityInfoDialogPending = false;
+      if (_qualityInfoDialogClose) return;
+      _mountQualityInfoDialog(snapshot, all[0] || {}, all[1] || {}, all[2] || {});
+    }).catch(function () {
+      _qualityInfoDialogPending = false;
+    });
+  }
+
+  function _qiIcon(name) {
+    var icon = document.createElement('span');
+    icon.className = 'material-symbols-rounded';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = name;
+    return icon;
+  }
+
+  // 指标卡：复用首页/年度报告的 .ym-stat-card（图标 + 标签 + 数值）
+  function _qiStatCard(icon, label, value) {
+    var card = document.createElement('div');
+    card.className = 'ym-stat-card';
+    var head = document.createElement('div');
+    head.className = 'ym-stat-head';
+    var iconEl = _qiIcon(icon);
+    iconEl.classList.add('ym-stat-icon');
+    var labelEl = document.createElement('span');
+    labelEl.className = 'ym-stat-label';
+    labelEl.textContent = label;
+    head.appendChild(iconEl);
+    head.appendChild(labelEl);
+    var valueEl = document.createElement('div');
+    valueEl.className = 'ym-stat-value';
+    valueEl.textContent = value;
+    card.appendChild(head);
+    card.appendChild(valueEl);
+    return card;
+  }
+
+  // 只读信息行：复用 M3E 分段列表行（.settings-row），行尾（trailing）放取值
+  function _qiListRow(icon, label, value, state) {
+    var row = document.createElement('div');
+    row.className = 'settings-row';
+    row.setAttribute('role', 'listitem');
+    var iconEl = _qiIcon(icon);
+    iconEl.classList.add('settings-row-icon');
+    var body = document.createElement('div');
+    body.className = 'settings-row-body';
+    var labelEl = document.createElement('span');
+    labelEl.className = 'settings-row-label';
+    labelEl.textContent = label;
+    body.appendChild(labelEl);
+    var trailing = document.createElement('div');
+    trailing.className = 'settings-row-trailing';
+    var valueEl = document.createElement('span');
+    valueEl.className = 'np-info-value' + (state === 'on' ? ' is-on' : (state === 'off' ? ' is-off' : ''));
+    valueEl.textContent = value;
+    trailing.appendChild(valueEl);
+    row.appendChild(iconEl);
+    row.appendChild(body);
+    row.appendChild(trailing);
+    return row;
+  }
+
+  // 分组：标题沿用 .settings-group-header，列表沿用 .md-seglist
+  function _qiGroup(titleText, rows) {
+    var wrap = document.createElement('div');
+    var header = document.createElement('div');
+    header.className = 'settings-group-header';
+    header.textContent = titleText;
+    var list = document.createElement('div');
+    list.className = 'md-seglist';
+    list.setAttribute('role', 'list');
+    rows.forEach(function (row) { list.appendChild(row); });
+    wrap.appendChild(header);
+    wrap.appendChild(list);
+    return wrap;
+  }
+
+  function _mountQualityInfoDialog(qi, settings, state, out) {
+    var sr = Number(qi.sampleRate) || 0;
+    var bits = Number(qi.bitsPerSample) || 0;
+    var br = Number(qi.bitrate) || 0;
+    var ch = Number(qi.channels) || 0;
+    var lossy = qi.quality === 'standard';
+
+    var outSr = Number(out.sampleRate) || 0;
+    var exclusive = !!out.exclusive;
+    var resampling = sr > 0 && outSr > 0 && sr !== outSr;
+    var resampleText = '--';
+    if (sr > 0 && outSr > 0) {
+      resampleText = resampling
+        ? _qiT('np.qualityInfo.enabled') + ' · ' + _qiKhz(sr) + ' → ' + _qiKhz(outSr)
+        : _qiT('np.qualityInfo.disabled');
+    }
+    var deviceName = out.deviceName || _qiT('settings.outputDevice.default');
+
+    var tempo = Number(state.tempo);
+    var pitch = Number(state.pitch);
+    var rate = Number(state.rate);
+    if (!isFinite(tempo)) tempo = 1;
+    if (!isFinite(pitch)) pitch = 1;
+    if (!isFinite(rate)) rate = 1;
+    var speedOn = Math.abs(tempo - 1) > 0.001 || Math.abs(rate - 1) > 0.001 || Math.abs(pitch - 1) > 0.001;
+    var eqOn = !!settings.eq_enabled;
+    var normOn = !!settings.volume_normalization;
+    var limiterOn = !!settings.compressor_enabled;
+
+    var dlg = document.createElement('div');
+    dlg.className = 'cmd-dialog np-info-dialog';
+    dlg.setAttribute('role', 'dialog');
+    dlg.setAttribute('aria-modal', 'true');
+    dlg.setAttribute('aria-labelledby', 'np-info-title');
+    dlg.setAttribute('tabindex', '-1');
+    dlg.style.outline = 'none';
+
+    var xBtn = document.createElement('button');
+    xBtn.type = 'button';
+    xBtn.className = 'icon-btn np-info-close';
+    xBtn.setAttribute('aria-label', _qiT('common.close'));
+    xBtn.setAttribute('title', _qiT('common.close'));
+    xBtn.appendChild(_qiIcon('close'));
+
+    var titleEl = document.createElement('div');
+    titleEl.className = 'cmd-dialog-title';
+    titleEl.id = 'np-info-title';
+    titleEl.textContent = _qiT('np.qualityInfo.title');
+
+    var body = document.createElement('div');
+    body.className = 'cmd-dialog-body np-info-body';
+
+    var stats = document.createElement('div');
+    stats.className = 'ym-stats-overview np-info-stats';
+    stats.appendChild(_qiStatCard('graphic_eq', _qiT('np.qualityInfo.sampleRate'), _qiKhz(sr)));
+    stats.appendChild(_qiStatCard('memory', _qiT('np.qualityInfo.bitDepth'), (!lossy && bits > 0) ? (bits + ' bit') : '--'));
+    stats.appendChild(_qiStatCard('speed', _qiT('np.qualityInfo.bitrate'), br > 0 ? (Math.round(br / 1000) + ' kbps') : '--'));
+    stats.appendChild(_qiStatCard('speaker', _qiT('np.qualityInfo.channels'), _qiChannels(ch)));
+    body.appendChild(stats);
+
+    body.appendChild(_qiGroup(_qiT('np.qualityInfo.outputSection'), [
+      _qiListRow('audio_file', _qiT('np.qualityInfo.codec'), _qiCodec(qi.codec)),
+      _qiListRow('call_split', _qiT('np.qualityInfo.outputMode'), _qiT(exclusive ? 'np.qualityInfo.exclusiveMode' : 'np.qualityInfo.sharedMode')),
+      _qiListRow('sync_alt', _qiT('np.qualityInfo.resample'), resampleText, resampling ? 'on' : (sr > 0 && outSr > 0 ? 'off' : '')),
+      _qiListRow('headphones', _qiT('np.qualityInfo.outputDevice'), deviceName),
+    ]));
+
+    body.appendChild(_qiGroup(_qiT('np.qualityInfo.processingSection'), [
+      _qiListRow('equalizer', _qiT('np.qualityInfo.equalizer'), _qiOnOff(eqOn), eqOn ? 'on' : 'off'),
+      _qiListRow('speed', _qiT('np.qualityInfo.tempoPitch'), _qiOnOff(speedOn), speedOn ? 'on' : 'off'),
+      _qiListRow('volume_up', _qiT('np.qualityInfo.normalization'), _qiOnOff(normOn), normOn ? 'on' : 'off'),
+      _qiListRow('compress', _qiT('np.qualityInfo.limiter'), _qiOnOff(limiterOn), limiterOn ? 'on' : 'off'),
+    ]));
+
+    var actions = document.createElement('div');
+    actions.className = 'cmd-dialog-actions';
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'cmd-dialog-btn cmd-dialog-btn--confirm';
+    closeBtn.textContent = _qiT('common.close');
+    actions.appendChild(closeBtn);
+
+    dlg.appendChild(xBtn);
+    dlg.appendChild(titleEl);
+    dlg.appendChild(body);
+    dlg.appendChild(actions);
+
+    var overlay = document.createElement('div');
+    overlay.className = 'cmd-dialog-overlay';
+    overlay.appendChild(dlg);
+    document.body.appendChild(overlay);
+    requestAnimationFrame(function () { overlay.classList.add('open'); });
+
+    var done = false;
+    function close() {
+      if (done) return;
+      done = true;
+      _qualityInfoDialogClose = null;
+      overlay.classList.remove('open');
+      document.removeEventListener('keydown', onKey, true);
+      setTimeout(function () {
+        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        if (dlg.parentNode) dlg.parentNode.removeChild(dlg);
+      }, 200);
+    }
+    function onKey(e) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }
+    }
+    overlay.addEventListener('click', function (e) {
+      if (e.target === overlay) close();
+    });
+    xBtn.addEventListener('click', close);
+    closeBtn.addEventListener('click', close);
+    document.addEventListener('keydown', onKey, true);
+    _qualityInfoDialogClose = close;
+    setTimeout(function () {
+      if (!done) dlg.focus();
+    }, 50);
+  }
 
   function _normalizeActionIds(list) {
     var out = [];
@@ -5183,11 +5485,20 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var EGG_TICK_REARM = 0.15;                      // 落回这个高度以下才允许打下一拍
   var EGG_TICK_GAP_MS = 220;                      // 两拍之间的最小间隔，防一记鼓打两次
   var EGG_METRO_LOOKAHEAD_MS = 180;               // 提前这么多排一声，排下就交给音频时钟（不受帧率影响）
+  // 悬停节拍器音色：强/次强拍 → normal-slidertick.wav，弱拍 → nightcore-clap.wav
+  // （两段素材原始峰值不同：slidertick ≈0.54、clap ≈1.0，增益按峰值拉平，
+  //   强 > 次强 > 弱，既能听出拍位层级，又不会因素材响度差让弱拍比强拍还响）
+  var EGG_TICK_WAV_STRONG = 'normal-slidertick.wav';
+  var EGG_TICK_WAV_WEAK = 'nightcore-clap.wav';
+  var EGG_TICK_GAIN_STRONG = 1.92;   // 峰值 ≈ 0.81
+  var EGG_TICK_GAIN_MEDIUM = 1.75;   // 峰值 ≈ 0.67
+  var EGG_TICK_GAIN_WEAK = 1.26;     // 峰值 ≈ 0.56（素材峰值为 1.0，增益压低到强/次强之下）
   // 圆饼按拍回缩照搬 osu! OsuLogo.OnNewBeat（ppy/osu，MIT）：
   // logoBeatContainer 在 early_activation(60ms) 内按 Easing.Out 缩到 1 - 0.02 * amplitudeAdjust，
   // 再用 beatLength * 2 按 Easing.OutQuint 回到 1，amplitudeAdjust = min(1, 0.4 + 幅度)；
   // 涟漪在 beatLength 内按 Easing.OutQuint 外扩 4% * amplitudeAdjust，透明度从 0.15 * amplitudeAdjust 淡出。
-  // 触发点仍取已按输出延迟对齐的鼓点包络，起拍帧就直接落拍，不额外叠慢平滑。
+  // 起拍由当前曲的 BPM / 拍点网格驱动（拍点时刻与强度都来自分析档案，
+  // 已按输出延迟换算到"听到的时刻"），拿不到档案时才退回鼓点包络。
   var EGG_BEAT_EARLY_MS = 60;                     // osu: early_activation
   var EGG_BEAT_SHRINK = 0.02;                     // osu: 1 - 0.02 * amplitudeAdjust
   var EGG_RIPPLE_GROW = 0.04;                     // osu: 1 + 0.04 * amplitudeAdjust
@@ -5210,6 +5521,8 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var _eggBackdropEl = null;
   var _eggDiaMove = null;       // 盘内菱形线纹浮动组（osu 三角形上升的品牌版）
   var _eggCoverId = '';         // 背景当前铺的封面所属曲目
+  var _eggCoverDims = null;     // 背景封面原图尺寸 { w, h }；未加载完时为 null
+  var _eggCoverToken = 0;       // 背景封面加载令牌，换曲/退出后丢弃过期回包
   var _eggLogoSvg = { light: '', dark: '' };   // 品牌 SVG 缓存（浅色 / 暗色）
   var _eggVis = null;           // 频谱条振幅（osu frequencyAmplitudes）
   var _eggVisOffset = 0;        // 采样旋转偏移（osu indexOffset）
@@ -5224,6 +5537,9 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var _eggBeatLen = 500;         // 没有 BPM 档案时用相邻鼓点间隔估的拍长（ms）
   var _eggBeatRising = false;    // 上一帧包络是否在抬头（只在抬头首帧起拍）
   var _eggPrevPulse = 0;         // 上一帧读到的鼓点包络（用来找抬头的那一帧）
+  var _eggGridIdx = -1;          // 已触发的拍点下标（BPM 拍点网格）；-1 = 尚未对齐
+  var _eggTempoNorm = 0;         // 拍点强度归一化基准（strengths 的 p85）
+  var _eggGridTempoId = '';      // 当前 _eggGridIdx 对应的拍速/曲目身份，变化即重新对齐
   var _eggHover = false;         // 鼠标是否停在圆饼上（悬停时打心跳声）
   var _eggHoverScale = 1;        // 悬停缩放（osu: 1 → 1.1，OutElastic 500ms）
   var _eggHoverFrom = 1;
@@ -5237,8 +5553,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
   var _eggNextBeatIdx = -1;      // 下一拍在拍点网格里的下标
   var _eggFreeNextAt = 0;        // 没有网格时按 BPM 自由跑：下一声的 performance.now 时刻
   var _eggFreeBeat = 0;          // 自由跑的拍号计数（小节头加重音）
-  var _eggTicks = [];            // 已排进音频时钟、还没响的心跳（移开圆饼时要掐掉）
-  var _eggNoiseCtx = null;       // 拍手声用的噪声缓冲（按 AudioContext 缓存）
+  var _eggTicks = [];            // 已排进音频时钟的心跳（移开圆饼时要掐掉）
+  var _eggTickBufs = null;       // 节拍器两段音色的解码缓冲（按 AudioContext 缓存）
+  var _eggTickBufToken = 0;
+  var _eggNoiseCtx = null;       // 合成音兜底用的噪声缓冲（按 AudioContext 缓存）
   var _eggNoiseBuf = null;
   var _eggDiaAcc = 0;           // 菱形线纹上浮累计位移（viewBox 单位）
   var _eggDiaVel = 1;           // 菱形线纹滚动速度（osu TrianglesV2.Velocity）
@@ -5284,6 +5602,8 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     if (_eggForcedFullscreen) _toggleFullscreen();
     // 视频背景 / 亚克力模式下律动循环本来会自己停，这里显式拉起（彩蛋要读包络）
     _startBeatLoop();
+    // 预解码悬停节拍器音色（normal-slidertick.wav / nightcore-clap.wav），悬停时直接发声
+    _eggEnsureTickBuffers();
 
     pane.classList.add('np-osu');
     stage.hidden = false;
@@ -5317,6 +5637,9 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _eggBeatLen = 500;
     _eggBeatRising = false;
     _eggPrevPulse = 0;
+    _eggGridIdx = -1;
+    _eggTempoNorm = 0;
+    _eggGridTempoId = '';
     _eggHover = false;
     _eggHoverScale = 1;
     _eggHoverFrom = 1;
@@ -5331,6 +5654,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
     stage.addEventListener('click', _eggOnStageClick);
     document.addEventListener('keydown', _eggOnKeyDown, true);
+    window.addEventListener('resize', _eggApplyCoverFit);
     if (_eggDiscEl) {
       _eggDiscEl.addEventListener('mouseenter', _eggOnDiscEnter);
       _eggDiscEl.addEventListener('mouseleave', _eggOnDiscLeave);
@@ -5345,6 +5669,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _eggHoverAnimTo(EGG_HOVER_SCALE);
     _eggMetroReset();
     _eggLoadTempo();
+    _eggEnsureTickBuffers();
   }
 
   function _eggOnDiscLeave() {
@@ -5392,8 +5717,8 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     _eggCancelPendingTicks();
   }
 
-  // 提前排进音频时钟的那一拍还可能没响：移开圆饼 / 退出彩蛋时立刻掐掉，
-  // 免得鼠标已经移开了还漏一声
+  // 提前排进音频时钟的那一拍、或还在响的尾音（clap 素材有尾音）：移开圆饼 / 退出彩蛋时
+  // 立刻掐掉，免得鼠标已经移开了还在响
   function _eggCancelPendingTicks() {
     if (!_eggTicks.length) return;
     var engine = App.audioEngine;
@@ -5401,14 +5726,39 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     var now = ctx ? ctx.currentTime : 0;
     for (var i = 0; i < _eggTicks.length; i++) {
       var e = _eggTicks[i];
-      if (!ctx || e.at > now) {
+      if (!ctx || (e.endAt ? e.endAt > now : e.at > now)) {
         try { e.src.stop(now); } catch (err) { }
         if (e.lo) { try { e.lo.stop(now); } catch (err) { } }
       }
       try { e.src.disconnect(); } catch (err) { }
       if (e.lo) { try { e.lo.disconnect(); } catch (err) { } }
+      if (e.gain) { try { e.gain.disconnect(); } catch (err) { } }
     }
     _eggTicks.length = 0;
+  }
+
+  // 拍点强度归一化基准（strengths 的 p85）：每拍的 amplitudeAdjust 按它换算成 0..1
+  function _eggStrengthNorm(tempo) {
+    var arr = tempo && tempo.strengths;
+    if (!arr || !arr.length) return 0;
+    var s = [];
+    for (var i = 0; i < arr.length; i++) {
+      var v = Number(arr[i]);
+      if (isFinite(v) && v > 0) s.push(v);
+    }
+    if (!s.length) return 0;
+    s.sort(function (a, b) { return a - b; });
+    return s[Math.min(s.length - 1, Math.floor(s.length * 0.85))] || 0;
+  }
+
+  function _eggSetTempo(tempo) {
+    var key = (tempo.trackId || '') + ':' + (Math.round((tempo.bpm || 0) * 100) / 100);
+    if (_eggTempo === tempo && _eggGridTempoId === key) return;
+    _eggTempo = tempo;
+    _eggNextBeatIdx = -1;
+    _eggGridIdx = -1;                   // 换了拍速/曲目：重新对齐拍点相位
+    _eggGridTempoId = key;
+    _eggTempoNorm = _eggStrengthNorm(tempo);
   }
 
   // 当前曲的 BPM / 拍点网格：AutoMix 已经分析好就直接用，
@@ -5420,19 +5770,19 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
     var direct = App.getCurrentTempo ? App.getCurrentTempo() : null;
     if (direct && direct.trackId === id) {
-      _eggTempo = direct;
-      _eggNextBeatIdx = -1;
+      _eggSetTempo(direct);
       return;
     }
     _eggTempo = null;                     // 换歌了：旧网格立刻作废，下一帧退回鼓点检测
     _eggNextBeatIdx = -1;
+    _eggGridIdx = -1;
+    _eggGridTempoId = '';
     if (!id || id === _eggTempoTrackId || !App.ensureCurrentTempo) return;
     _eggTempoTrackId = id;
     App.ensureCurrentTempo().then(function (tempo) {
       var cur = App.state && App.state.currentTrack;
       if (!tempo || !_eggActive || !cur || cur.id !== tempo.trackId) return;
-      _eggTempo = tempo;
-      _eggNextBeatIdx = -1;
+      _eggSetTempo(tempo);
     }).catch(function () { });
   }
 
@@ -5457,7 +5807,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
         var delayMs = tempo.times[_eggNextBeatIdx] - pos;
         if (delayMs <= EGG_METRO_LOOKAHEAD_MS) {
           var idx = _eggNextBeatIdx++;
-          _eggPlayTick(_eggIsDownbeat(tempo, idx), ctx.currentTime + Math.max(0, delayMs) / 1000);
+          _eggPlayTick(_eggBeatLevel(tempo, idx), ctx.currentTime + Math.max(0, delayMs) / 1000);
         }
         return;
       }
@@ -5473,7 +5823,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       while (_eggFreeNextAt - now <= EGG_METRO_LOOKAHEAD_MS) {
         var when = Math.max(0, _eggFreeNextAt - now) / 1000;
         var bpb = tempo.beatsPerBar || 4;
-        _eggPlayTick((_eggFreeBeat % bpb) === 0, ctx.currentTime + when);
+        _eggPlayTick(_eggBeatLevelAtPos(_eggFreeBeat % bpb, bpb), ctx.currentTime + when);
         _eggFreeBeat++;
         _eggFreeNextAt += period;
       }
@@ -5485,7 +5835,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     if (_eggTickArmed && raw > EGG_TICK_LEVEL && now - _eggLastTickAt > EGG_TICK_GAP_MS) {
       _eggTickArmed = false;
       _eggLastTickAt = now;
-      _eggPlayTick(false, ctx.currentTime);
+      _eggPlayTick(2, ctx.currentTime);
     }
     if (raw < EGG_TICK_REARM) _eggTickArmed = true;
   }
@@ -5508,8 +5858,86 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     return (((idx - phase) % bpb) + bpb) % bpb === 0;
   }
 
-  // 拍手声：osu 彩蛋里那记短促的"啪"就是拍手/军鼓。白噪声过带通，
-  // 叠 4 段 ~10ms 间隔的快速重击（经典 clap 的颗粒感），小节头再垫一记低频。
+  // 拍位层级：0 = 强拍（小节头）、1 = 次强拍（偶数拍号的小节中点，4/4 的第 3 拍）、
+  // 2 = 弱拍（4/4 的第 2、4 拍；3/4 的第 2、3 拍）。
+  // 强/次强趾 normal-slidertick.wav，弱拍趾 nightcore-clap.wav。
+  function _eggBeatLevelAtPos(pos, bpb) {
+    var p = ((pos % bpb) + bpb) % bpb;
+    if (p === 0) return 0;
+    if (bpb % 2 === 0 && p === bpb / 2) return 1;
+    return 2;
+  }
+
+  function _eggBeatLevel(tempo, idx) {
+    var bpb = tempo.beatsPerBar || 4;
+    var phase = tempo.meterPhase || 0;
+    return _eggBeatLevelAtPos(idx - phase, bpb);
+  }
+
+  // 节拍器音色（按 AudioContext 缓存）：fetch + decodeAudioData 两段 WAV。
+  // 缓冲未就绪（刚进彩蛋/解码失败）时调用方退回合成音，不让节拍器哑掉。
+  function _eggDecodeWav(ctx, url) {
+    return fetch(url).then(function (res) {
+      if (!res.ok && res.status !== 0) throw new Error('fetch ' + url + ' ' + res.status);
+      return res.arrayBuffer();
+    }).then(function (buf) {
+      return new Promise(function (resolve, reject) {
+        var p = ctx.decodeAudioData(buf, resolve, reject);
+        if (p && p.then) p.then(resolve, reject);
+      });
+    });
+  }
+
+  function _eggEnsureTickBuffers() {
+    var engine = App.audioEngine;
+    var ctx = engine && engine._ctx;
+    if (!ctx) return null;
+    if (_eggTickBufs && _eggTickBufs.ctx === ctx) return _eggTickBufs;
+    var state = { ctx: ctx, strong: null, weak: null };
+    _eggTickBufs = state;                // 先占位，避免同一帧重复发起解码
+    var token = ++_eggTickBufToken;
+    _eggDecodeWav(ctx, EGG_TICK_WAV_STRONG).then(function (b) {
+      if (token === _eggTickBufToken && _eggTickBufs === state) state.strong = b;
+    }, function () { });
+    _eggDecodeWav(ctx, EGG_TICK_WAV_WEAK).then(function (b) {
+      if (token === _eggTickBufToken && _eggTickBufs === state) state.weak = b;
+    }, function () { });
+    return state;
+  }
+
+  // 节拍器一声：level 0 = 强拍、1 = 次强拍（normal-slidertick.wav），2 = 弱拍（nightcore-clap.wav）。
+  // 用音频时钟的绝对时刻起播，不受帧率抖动影响；缓冲未就绪时退回合成拍手声。
+  function _eggPlayTick(level, when) {
+    var engine = App.audioEngine;
+    var ctx = engine && engine._ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    var vol = engine._effectiveVolume ? engine._effectiveVolume() : 1;
+    if (!(vol > 0.001)) return;
+
+    var t = Math.max(ctx.currentTime, Number(when) || 0);
+    var bufs = _eggEnsureTickBuffers();
+    var weak = level >= 2;
+    var buf = bufs ? (weak ? bufs.weak : bufs.strong) : null;
+    if (buf) {
+      var src = ctx.createBufferSource();
+      src.buffer = buf;
+      var gain = ctx.createGain();
+      var g = level === 0 ? EGG_TICK_GAIN_STRONG : (level === 1 ? EGG_TICK_GAIN_MEDIUM : EGG_TICK_GAIN_WEAK);
+      gain.gain.value = g * vol;
+      src.connect(gain);
+      gain.connect(engine._fadeGain || ctx.destination);
+      src.start(t);
+      // 已经开响的不用再留着（撤不回来了），只留还没响的/还在响的
+      for (var k = _eggTicks.length - 1; k >= 0; k--) {
+        if (_eggTicks[k].at <= t) _eggTicks.splice(k, 1);
+      }
+      _eggTicks.push({ src: src, gain: gain, at: t, endAt: t + buf.duration });
+      return;
+    }
+    _eggPlaySynthTick(level, t, ctx, engine, vol);
+  }
+
+  // 合成音兜底用的白噪声缓冲（旧拍手声：白噪声过带通，再叠 4 段 ~10ms 间隔重击）
   function _eggNoiseBuffer(ctx) {
     if (_eggNoiseCtx === ctx && _eggNoiseBuf) return _eggNoiseBuf;
     var len = Math.max(1, Math.round(ctx.sampleRate * 0.4));
@@ -5521,14 +5949,9 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     return buf;
   }
 
-  function _eggPlayTick(accent, when) {
-    var engine = App.audioEngine;
-    var ctx = engine && engine._ctx;
-    if (!ctx || ctx.state !== 'running') return;
-    var vol = engine._effectiveVolume ? engine._effectiveVolume() : 1;
-    if (!(vol > 0.001)) return;
-
-    var t = Math.max(ctx.currentTime, Number(when) || 0);
+  // 兜底音色（素材解码完成前）：旧的白噪声 clap 合成，小节头垫一记低频。
+  function _eggPlaySynthTick(level, t, ctx, engine, vol) {
+    var accent = level === 0;
     var pitch = 0.96 + Math.random() * 0.08;
 
     var out = ctx.createGain();
@@ -5583,11 +6006,11 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       lo.stop(t + 0.18);
     }
 
-    // 已经开响的不用再留着（撤不回来了），只留还没响的
+    // 已经开响的不用再留着（撤不回来了），只留还没响的/还在响的
     for (var k = _eggTicks.length - 1; k >= 0; k--) {
       if (_eggTicks[k].at <= t) _eggTicks.splice(k, 1);
     }
-    _eggTicks.push({ src: src, lo: lo, at: t });
+    _eggTicks.push({ src: src, lo: lo, gain: out, at: t, endAt: t + 0.2 });
   }
 
   function _stopLogoEgg(instant) {
@@ -5607,8 +6030,18 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       stage.style.removeProperty('--egg-in');
     }
     document.removeEventListener('keydown', _eggOnKeyDown, true);
+    window.removeEventListener('resize', _eggApplyCoverFit);
 
     if (pane) pane.classList.remove('np-osu');
+
+    // 退出时把原图背景也卸掉（并作废在途回包），不在隐藏舞台上继续占着解码后的位图
+    _eggCoverToken++;
+    _eggCoverId = '';
+    _eggCoverDims = null;
+    if (_eggBackdropEl) {
+      _eggBackdropEl.style.removeProperty('--egg-cover');
+      _eggBackdropEl.classList.remove('np-osu-backdrop--blur');
+    }
 
     if (_eggCanvasEl && _eggCtx) {
       _eggCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -5622,6 +6055,11 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     }
     _eggHover = false;
     _eggMetroReset();
+    _eggGridIdx = -1;
+    _eggGridTempoId = '';
+    // 退出彩蛋：释放两段节拍器音色的解码缓冲（下次进入按当前 audio context 重新解码）
+    _eggTickBufs = null;
+    _eggTickBufToken++;
     if (_eggRippleEl) {
       _eggRippleEl.style.transform = '';
       _eggRippleEl.style.opacity = '0';
@@ -5677,7 +6115,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       .replace(/url\(#([^)]+)\)/g, 'url(#np-osu-$1)');
   }
 
-  // 盘面红色区域上那层菱形线纹就是 osu 三角形背景的品牌版：抽出来裁剪进圆盘，
+  // 盘面色块上那层菱形线纹就是 osu 三角形背景的品牌版：抽出来裁剪进圆盘，
   // 上下两份拼接成无缝循环，_eggTick 里推着整组缓缓上浮。块塞回原 z 序（音符之下）。
   function _eggWrapDiamonds(svg) {
     var paths = svg.match(/<path id="np-osu-菱形线纹"[^>]*\/>/g);
@@ -5705,9 +6143,14 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     if (_eggRippleEl) {
       _eggRippleEl.innerHTML = svg.replace(/np-osu-/g, 'np-osu-r-');
     }
+    if (App.logoTheme && App.logoTheme.syncSvg) {
+      App.logoTheme.syncSvg(_eggArtEl);
+      App.logoTheme.syncSvg(_eggRippleEl);
+    }
   }
 
-  // 真正的品牌 SVG：和标题栏用同一份资源（浅色 / 暗色各一份），注入后由 CSS 铺满
+  // 真正的品牌 SVG：和标题栏用同一份资源（浅色 / 暗色各一份），注入后由 CSS 铺满；
+  // 颜色由 logo_theme.js 按当前 Monet 色板替换。
   function _eggInjectLogo() {
     var el = _eggArtEl;
     if (!el) return;
@@ -5717,16 +6160,32 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       _eggApplyLogoSvg(_eggLogoSvg[key]);
       return;
     }
-    fetch(isDark ? 'logo-dark.svg' : 'logo.svg')
-      .then(function (res) { return res.text(); })
-      .then(function (svg) {
-        _eggLogoSvg[key] = _eggWrapDiamonds(_eggScopeSvgIds(svg));
-        if (_eggActive) _eggApplyLogoSvg(_eggLogoSvg[key]);
-      })
-      .catch(function () { });
+    var load = (App.logoTheme && App.logoTheme.loadSvg)
+      ? App.logoTheme.loadSvg(key)
+      : fetch(isDark ? 'logo-dark.svg' : 'logo.svg').then(function (res) { return res.text(); });
+    load.then(function (svg) {
+      _eggLogoSvg[key] = _eggWrapDiamonds(_eggScopeSvgIds(svg));
+      if (_eggActive) _eggApplyLogoSvg(_eggLogoSvg[key]);
+    }).catch(function () { });
   }
 
-  // 背景只铺当前曲目的专辑封面（模糊交给 CSS），全窗口视图的流体层在彩蛋期间整个撤掉
+  // 背景只铺当前曲目的专辑封面原图（不压暗、不默认模糊），全窗口视图的流体层在彩蛋期间整个撤掉。
+  // 分辨率够铺满窗口就直接按 cover 缩放显示；原图不够大（需要被放大）才加模糊兜底。
+  function _eggApplyCoverFit() {
+    var el = _eggBackdropEl;
+    if (!el) return;
+    var box = (_eggStageEl && _eggStageEl.getBoundingClientRect) ? _eggStageEl.getBoundingClientRect() : null;
+    var vw = (box && box.width) ? box.width : (window.innerWidth || 0);
+    var vh = (box && box.height) ? box.height : (window.innerHeight || 0);
+    var d = _eggCoverDims;
+    var blur = true;
+    if (d && d.w > 0 && d.h > 0 && vw > 0 && vh > 0) {
+      // cover 铺满所需的缩放系数：<= 1 说明原图够大，直接缩放即可
+      blur = Math.max(vw / d.w, vh / d.h) > 1.001;
+    }
+    el.classList.toggle('np-osu-backdrop--blur', blur);
+  }
+
   function _eggSyncCover() {
     var el = _eggBackdropEl;
     if (!el) return;
@@ -5734,8 +6193,24 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     var id = (track && track.has_cover) ? track.id : '';
     if (id === _eggCoverId) return;
     _eggCoverId = id;
-    if (id && window.coverUrl) el.style.setProperty('--egg-cover', 'url("' + window.coverUrl(id, 256) + '")');
-    else el.style.removeProperty('--egg-cover');
+    _eggCoverDims = null;
+    var token = ++_eggCoverToken;
+    if (!id || !window.coverUrl) {
+      el.style.removeProperty('--egg-cover');
+      el.classList.remove('np-osu-backdrop--blur');
+      return;
+    }
+    // 背景用 original（后端封顶 1024）：能否免模糊取决于原图尺寸，256 缩略图永远不够
+    var url = window.coverUrl(id, 'original');
+    el.style.setProperty('--egg-cover', 'url("' + url + '")');
+    _eggApplyCoverFit();
+    var img = new Image();
+    img.onload = function () {
+      if (token !== _eggCoverToken || _eggCoverId !== id) return;
+      _eggCoverDims = { w: img.naturalWidth || img.width || 0, h: img.naturalHeight || img.height || 0 };
+      _eggApplyCoverFit();
+    };
+    img.src = url;
   }
 
   // 圆盘尺寸与 CSS 的 62.67vmin 保持一致（osu 主菜单初始态的可见圆盘占比）
@@ -5743,10 +6218,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     return Math.min(w, h) * EGG_LOGO_RATIO;
   }
 
-  // 照搬 osu LogoVisualisation：每 50ms 把频谱按 indexOffset 旋转着取最大值，
+  // 照搬 osu LogoVisualisation：每 50ms 采一次频谱、按 indexOffset 旋转着取，
   // 每帧按 decay_per_millisecond 衰减。旋转让整圈频谱缓慢转起来，而不是定死。
   // analyser 读到的是信号刚进输出链路时的频谱，比耳朵听到的早一个输出延迟，
-  // 所以采样先存进历史环形缓冲，再推迟 _beatCompMs 回读——外圈频谱、圆饼回缩
+  // 所以采样先存进历史环形缓冲，每帧按 _beatCompMs 推迟回读——外圈频谱、圆饼回缩
   // 和听到的鼓点才会落在同一时刻。
   function _eggUpdateVisualisation(playing, dt, now, kiaiNow) {
     var engine = App.audioEngine;
@@ -5764,33 +6239,49 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
         var bins = analyser.frequencyBinCount;
         if (!_eggSpec || _eggSpec.length !== bins) _eggSpec = new Float32Array(bins);
         analyser.getFloatFrequencyData(_eggSpec);
+        // 快照按绝对频点存（旋转留到回读时再做）：相邻快照的同一下标才是同一个频点，
+        // 下面的插值才不会把相邻频点混在一起
         var writeSlot = _eggVisHist[_eggVisHistAt];
         for (var i = 0; i < EGG_VIS_BARS; i++) {
-          var db = _eggSpec[(i + _eggVisOffset) % EGG_VIS_BARS];
+          var db = _eggSpec[i];
           writeSlot[i] = db > -160 ? Math.pow(10, db / 20) * EGG_AMP_GAIN * kiaiMul : 0;
         }
         _eggVisHistT[_eggVisHistAt] = now;
         _eggVisHistAt = (_eggVisHistAt + 1) % EGG_VIS_HIST_SLOTS;
-
-        // 找出"现在正听到的那一刻"对应的快照（<= now - 延迟 里最新的一个）
-        var targetT = now - Math.max(0, _beatCompMs);
-        var best = -1, bestT = -1;
-        for (var k = 0; k < EGG_VIS_HIST_SLOTS; k++) {
-          var st = _eggVisHistT[k];
-          if (st >= 0 && st <= targetT && st > bestT) { best = k; bestT = st; }
-        }
-        if (best >= 0) {
-          var snap = _eggVisHist[best];
-          for (var b = 0; b < EGG_VIS_BARS; b++) {
-            // osu 只负责抬升，下降交给每帧衰减
-            if (snap[b] > _eggVis[b]) _eggVis[b] = snap[b];
-          }
-        }
+        _eggVisOffset = (_eggVisOffset + EGG_VIS_INDEX_CHANGE) % EGG_VIS_BARS;
       } else if (_eggVisHistT) {
         // 暂停/断档：作废旧快照，恢复后不要回放暂停前那一段频谱
         for (var z = 0; z < EGG_VIS_HIST_SLOTS; z++) _eggVisHistT[z] = -1;
       }
-      _eggVisOffset = (_eggVisOffset + EGG_VIS_INDEX_CHANGE) % EGG_VIS_BARS;
+    }
+
+    // 每帧回读"现在正听到的那一刻"：旧快照 <= 目标、新快照 > 目标，按时间插值。
+    // 只取 <= 目标的那个会凭空多出 0~50ms 的滞后（快照每 50ms 才存一个），
+    // 只在 50ms 边界读一次还会再晚平均 25ms —— 圆饼上就是频谱总比鼓点慢半拍。
+    if (usable && _eggVisHist && _eggVisHistT) {
+      var targetT = now - Math.max(0, _beatCompMs);
+      var older = -1, olderT = -1, newer = -1, newerT = Infinity;
+      for (var k = 0; k < EGG_VIS_HIST_SLOTS; k++) {
+        var st = _eggVisHistT[k];
+        if (!(st >= 0)) continue;
+        if (st <= targetT) { if (st > olderT) { older = k; olderT = st; } }
+        else if (st < newerT) { newer = k; newerT = st; }
+      }
+      if (older >= 0) {
+        var snapA = _eggVisHist[older];
+        // 采样被卡住导致新旧快照隔得太远时不做插值，直接取旧的
+        var snapB = (newer >= 0 && (newerT - olderT) <= EGG_VIS_UPDATE_MS * 4) ? _eggVisHist[newer] : null;
+        var mix = snapB ? (targetT - olderT) / (newerT - olderT) : 0;
+        if (mix < 0) mix = 0; else if (mix > 1) mix = 1;
+        var off = _eggVisOffset;
+        for (var b = 0; b < EGG_VIS_BARS; b++) {
+          var bin = b + off;
+          if (bin >= EGG_VIS_BARS) bin -= EGG_VIS_BARS;
+          // osu 只负责抬升，下降交给每帧衰减
+          var val = mix > 0 ? snapA[bin] + (snapB[bin] - snapA[bin]) * mix : snapA[bin];
+          if (val > _eggVis[b]) _eggVis[b] = val;
+        }
+      }
     }
 
     var decay = dt * EGG_VIS_DECAY;
@@ -5798,6 +6289,74 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       _eggVis[j] -= decay * (_eggVis[j] + 0.03);
       if (_eggVis[j] < 0) _eggVis[j] = 0;
     }
+  }
+
+  // ── BPM 拍点网格 → 圆饼跳动 ──────────────────────────────────────────
+  // 拍点时间是分析档案里的音频时间轴（ms，已修正 STFT 帧偏移、落在真实鼓点上）。
+  // 视觉要对齐"听到的时刻"：渲染位置减去输出延迟（_beatCompMs，与鼓点包络、外圈频谱
+  // 用同一条时间轴）。网格走完（超长曲只分析到 20 分钟）后按 BPM 外推。
+  function _eggBeatTimeAt(tempo, idx) {
+    var times = tempo.times || [];
+    var n = times.length;
+    if (!n) return 0;
+    if (idx < n) return times[idx];
+    var period = tempo.bpm > 0 ? 60000 / tempo.bpm : 0;
+    if (!(period > 0)) return times[n - 1];
+    return times[n - 1] + (idx - (n - 1)) * period;
+  }
+
+  function _eggBeatIndexAt(tempo, posMs) {
+    var times = tempo.times || [];
+    var n = times.length;
+    if (!n || posMs < times[0]) return -1;
+    if (posMs <= times[n - 1]) {
+      var lo = 0, hi = n;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if (times[mid] <= posMs) lo = mid + 1; else hi = mid;
+      }
+      return lo - 1;
+    }
+    var period = tempo.bpm > 0 ? 60000 / tempo.bpm : 0;
+    if (!(period > 0)) return n - 1;
+    return (n - 1) + Math.floor((posMs - times[n - 1]) / period);
+  }
+
+  // 当前"耳朵听到的位置"（ms）：未扣延迟的渲染位置 - 实时输出延迟。
+  // 与鼓点包络的延迟回读用同一份 _beatCompMs，圆饼、频谱、鼓点落在同一条时间轴。
+  function _eggHeardPositionMs() {
+    var engine = App.audioEngine;
+    if (!engine || typeof engine.getRenderPositionMs !== 'function') return -1;
+    var render = 0;
+    try { render = engine.getRenderPositionMs() || 0; } catch (e) { return -1; }
+    if (!(render >= 0)) return -1;
+    var comp = _beatCompMs > 0 ? _beatCompMs : _beatCompensationMs();
+    return Math.max(0, render - comp);
+  }
+
+  // 在拍点网格的某一拍上起拍：幅度 = 该拍分析强度（相对 p85 归一化）+ 小节头加重；
+  // 相位从"当前帧已经晚于拍点多少毫秒"推算，回弹进度与真实时间一致，不受帧率影响。
+  function _eggTriggerGridBeat(idx, sinceMs, tempo, kiaiNow, now) {
+    var strength = tempo.strengths && tempo.strengths[idx];
+    var rel = 0.65;
+    if (strength != null && isFinite(strength) && _eggTempoNorm > 1e-6) {
+      rel = Math.max(0, Math.min(1.15, strength / _eggTempoNorm));
+      if (rel > 1) rel = 1;
+    } else {
+      var pulse = np.getBeatPulse ? (np.getBeatPulse() || 0) : 0;
+      rel = Math.max(0.25, Math.min(1, pulse));
+    }
+    var amp = Math.min(1, 0.45 + 0.55 * rel);
+    if (_eggIsDownbeat(tempo, idx)) amp = Math.min(1, amp * 1.12 + 0.04);
+    var late = Math.max(0, Math.min(80, Number(sinceMs) || 0));
+    // osu 的 OnNewBeat 提前 early_activation 触发，让 60ms 的 Easing.Out 正好在拍点缩到位。
+    // 网格拍点已知，在拍点到来时直接把动画时钟拨到"最大回缩"处，再按 beatLength*2 弹回。
+    _eggBeatStart = now - EGG_BEAT_EARLY_MS - late;
+    _eggBeatAmp = amp;
+    _eggBeatKiai = !!kiaiNow;
+    // osu: triangles.Velocity += amplitudeAdjust * (kiai ? 6 : 3)
+    _eggDiaVel += amp * (_eggBeatKiai ? 6 : 3);
+    return true;
   }
 
   function _eggTick(now) {
@@ -5844,39 +6403,74 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     } catch (e) { }
     var kiaiNow = _eggIsKiaiAt(kiaiSections, heardPosMs);
 
+    // 当前曲的 BPM / 拍点网格：彩蛋期间一直取（不只悬停时）。
+    // AutoMix 开着时档案已经算好；关着时这里按需分析当前这一首。
+    if (playing) _eggLoadTempo();
+    var curTrack = App.state && App.state.currentTrack;
+    var tempoNow = _eggTempo || (App.getCurrentTempo ? App.getCurrentTempo() : null);
+    if (tempoNow && curTrack && tempoNow.trackId && tempoNow.trackId !== curTrack.id) tempoNow = null;
+    var gridTempo = (tempoNow && tempoNow.times && tempoNow.times.length) ? tempoNow : null;
+
     // 鼓点包络直接用全窗口律动循环的读数（已按输出延迟对齐）。
-    // 包络开始抬头的那一帧就是"听到的鼓点"：记下起拍时刻与幅度，交给下面按 osu 的节奏演完。
+    // 有 BPM 拍点网格时圆饼只按网格跳；包络只在档案还没到时兜底。
     var pulse = playing && np.getBeatPulse ? (np.getBeatPulse() || 0) : 0;
-    var rising = pulse > EGG_BEAT_TRIGGER && pulse > _eggPrevPulse + EGG_BEAT_RISE;
-    if (rising) {
-      var ampNow = Math.min(1, 0.4 + pulse);
-      if (!_eggBeatRising) {
-        if (_eggBeatStart > 0) {
-          var gap = now - _eggBeatStart;
-          if (gap > 220 && gap < 1400) _eggBeatLen += (gap - _eggBeatLen) * 0.25;
+
+    if (gridTempo && st === 'playing') {
+      // 按拍点网格起拍：拍点时刻来自分析档案（已修正 STFT 帧偏移、落在真实鼓点上），
+      // 用"听到的时刻" = 渲染位置 - 输出延迟 去比，圆饼才会在听到鼓点的那一刻跳。
+      var heardGridPos = _eggHeardPositionMs();
+      if (heardGridPos >= 0) {
+        var gIdx = _eggBeatIndexAt(gridTempo, heardGridPos);
+        if (gIdx >= 0) {
+          var prevGridIdx = _eggGridIdx;
+          if (prevGridIdx < 0 || gIdx < prevGridIdx || gIdx - prevGridIdx > 2) {
+            // 首次对齐 / 往回拖 / 跳得太远：只对齐相位，不补打一串过期拍
+            _eggGridIdx = gIdx;
+            var sinceInit = heardGridPos - _eggBeatTimeAt(gridTempo, gIdx);
+            if (sinceInit >= 0 && sinceInit <= 110) {
+              _eggTriggerGridBeat(gIdx, sinceInit, gridTempo, kiaiNow, now);
+            }
+          } else if (gIdx > prevGridIdx) {
+            // 跨过了新拍：以最新那一拍起拍（帧间隔内晚到的时间计入回弹相位）
+            _eggGridIdx = gIdx;
+            var sinceBeat = heardGridPos - _eggBeatTimeAt(gridTempo, gIdx);
+            _eggTriggerGridBeat(gIdx, Math.max(0, sinceBeat), gridTempo, kiaiNow, now);
+          }
         }
-        // osu 的 OnNewBeat 会提前 early_activation 触发，让 60ms 的 Easing.Out 正好在
-        // 拍点上缩到位；这里靠已对齐到"听到时刻"的包络起拍，检测到就已经到拍点了，
-        // 所以直接把动画时钟拨到收尾处，从最大回缩开始弹回，不再往后叠 60ms。
-        _eggBeatStart = now - EGG_BEAT_EARLY_MS;
-        _eggBeatAmp = ampNow;
-        _eggBeatKiai = kiaiNow;
-        // osu: triangles.Velocity += amplitudeAdjust * (kiai ? 6 : 3)
-        _eggDiaVel += ampNow * (_eggBeatKiai ? 6 : 3);
-      } else if (ampNow > _eggBeatAmp) {
-        _eggBeatAmp = ampNow;
       }
+      _eggBeatRising = false;
+      _eggPrevPulse = pulse;
+    } else {
+      if (!playing) _eggGridIdx = -1;
+      // 包络开始抬头的那一帧就是"听到的鼓点"：记下起拍时刻与幅度，交给下面按 osu 的节奏演完。
+      var rising = pulse > EGG_BEAT_TRIGGER && pulse > _eggPrevPulse + EGG_BEAT_RISE;
+      if (rising) {
+        var ampNow = Math.min(1, 0.4 + pulse);
+        if (!_eggBeatRising) {
+          if (_eggBeatStart > 0) {
+            var gap = now - _eggBeatStart;
+            if (gap > 220 && gap < 1400) _eggBeatLen += (gap - _eggBeatLen) * 0.25;
+          }
+          // osu 的 OnNewBeat 会提前 early_activation 触发，让 60ms 的 Easing.Out 正好在
+          // 拍点上缩到位；这里靠已对齐到"听到时刻"的包络起拍，检测到就已经到拍点了，
+          // 所以直接把动画时钟拨到收尾处，从最大回缩开始弹回，不再往后叠 60ms。
+          _eggBeatStart = now - EGG_BEAT_EARLY_MS;
+          _eggBeatAmp = ampNow;
+          _eggBeatKiai = kiaiNow;
+          // osu: triangles.Velocity += amplitudeAdjust * (kiai ? 6 : 3)
+          _eggDiaVel += ampNow * (_eggBeatKiai ? 6 : 3);
+        } else if (ampNow > _eggBeatAmp) {
+          _eggBeatAmp = ampNow;
+        }
+      }
+      _eggBeatRising = rising;
+      _eggPrevPulse = pulse;
     }
-    _eggBeatRising = rising;
-    _eggPrevPulse = pulse;
 
     // osu OsuLogo.OnNewBeat：logoBeatContainer 在 early_activation 内按 Easing.Out
     // 缩到 1 - 0.02 * amplitudeAdjust，再用 beatLength * 2 按 Easing.OutQuint 回到 1。
     // osu.Framework 的 Easing.Out 是 OutQuad：1 - (1 - t)^2。
-    var tempoNow = App.getCurrentTempo ? App.getCurrentTempo() : null;
-    var curTrack = App.state && App.state.currentTrack;
-    var beatLen = (tempoNow && tempoNow.bpm > 0 && (!curTrack || !tempoNow.trackId || tempoNow.trackId === curTrack.id))
-      ? 60000 / tempoNow.bpm : _eggBeatLen;
+    var beatLen = (gridTempo && gridTempo.bpm > 0) ? 60000 / gridTempo.bpm : _eggBeatLen;
     var age = now - _eggBeatStart;
     var shrinkProg = 0;
     if (age >= 0 && _eggBeatAmp > 0) {

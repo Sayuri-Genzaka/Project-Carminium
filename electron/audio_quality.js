@@ -173,7 +173,8 @@ class AudioQualityProbe {
     if (!key) return null;
     const entry = this._cache.get(key);
     if (!entry) return null;
-    if (!entry.unsupported && !entry.q) {
+    if (!entry.unsupported && (!entry.q || entry.v !== 2)) {
+      // v2 起多了声道数；旧缓存条目缺字段，丢掉让下次播放重新探测一次
       this._cache.delete(key);
       return null;
     }
@@ -288,7 +289,7 @@ class AudioQualityProbe {
         };
         const q = classify(info);
         if (q) {
-          return resolve({ q, codec: info.codec, sr: info.sampleRate, bits: info.bits, br: info.bitrate, at: Date.now() });
+          return resolve({ v: 2, q, codec: info.codec, sr: info.sampleRate, bits: info.bits, br: info.bitrate, ch: info.channels, at: Date.now() });
         }
       }
 
@@ -379,11 +380,13 @@ class AudioQualityProbe {
     const q = classify(info);
     if (!q) return null;
     return {
+      v: 2,
       q,
       codec: info.codec,
       sr: info.sampleRate,
       bits: info.bits,
       br: info.bitrate,
+      ch: info.channels,
       at: Date.now(),
     };
   }
@@ -400,7 +403,7 @@ class AudioQualityProbe {
       for (const [k, v] of Object.entries(parsed)) {
         if (!v || typeof v !== 'object') continue;
         if (v.unsupported) this._cache.set(k, v);
-        else if (v.q) this._cache.set(k, v);
+        else if (v.q && v.v === 2) this._cache.set(k, v); /* 旧版本缺声道数，跳过 */
       }
       console.log('[Quality] Loaded', this._cache.size, 'entries');
     } catch (e) {

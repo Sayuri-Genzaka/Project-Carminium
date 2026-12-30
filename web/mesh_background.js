@@ -1731,7 +1731,10 @@
     dispose() {
       this._disposed = true;
       this._released = true;
-      if (this.albumLoadController) this.albumLoadController.abort();
+      if (this.albumLoadController) {
+        try { this.albumLoadController.abort(); } catch (e) {  }
+        this.albumLoadController = null;
+      }
       if (this.observer) this.observer.disconnect();
       this.canvas.removeEventListener('webglcontextlost', this._onContextLost);
       this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored);
@@ -1744,6 +1747,15 @@
       if (this.quadBuffer) this.gl.deleteBuffer(this.quadBuffer);
       this._deleteSurfaceResources();
       this.lastImageData = undefined;
+      this._albumSource = null;
+      // 主动丢失上下文：GPU 进程立刻收回这条 WebGL 上下文的显存/命令缓冲；
+      // 调用方随后会换一张新画布，避免旧上下文滞留。
+      try {
+        var loseExt = this.gl && this.gl.getExtension('WEBGL_lose_context');
+        if (loseExt) loseExt.loseContext();
+      } catch (e) {  }
+      this.gl = null;
+      this.reduceImageSizeCanvas = null;
     }
   }
 
