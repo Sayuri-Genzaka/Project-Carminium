@@ -1,6 +1,6 @@
 {
   "name": "Carminium",
-  "version": "1.3.333-3",
+  "version": "1.3.400-0",
   "description": "Carminium",
   "main": "electron/main.js",
   "author": {
@@ -19,11 +19,11 @@
     "build:native": "cd native && zig build copy -Doptimize=ReleaseFast",
     "build:native:linux": "cd native && zig build copy -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu",
     "build:native:mac": "node scripts/build-native-mac.js",
-    "build": "node scripts/sync-version.js && electron-builder --win",
-    "build:dir": "node scripts/sync-version.js && electron-builder --win --dir",
-    "build:portable": "node scripts/sync-version.js && electron-builder --win portable",
-    "build:linux": "node scripts/sync-version.js && npm run build:native:linux && electron-builder --linux",
-    "build:mac": "node scripts/sync-version.js && npm run build:native:mac && electron-builder --mac",
+    "build": "node scripts/sync-version.js && node scripts/electron-build.js --win",
+    "build:dir": "node scripts/sync-version.js && node scripts/electron-build.js --win --dir",
+    "build:portable": "node scripts/sync-version.js && node scripts/electron-build.js --win portable",
+    "build:linux": "node scripts/sync-version.js && npm run build:native:linux && node scripts/electron-build.js --linux",
+    "build:mac": "node scripts/sync-version.js && npm run build:native:mac && node scripts/electron-build.js --mac",
     "build:all": "npm run build:native && npm run rebuild && npm run build",
     "test:automix": "node scripts/bench/automix_ampp_test.js",
     "test:automix-mix": "node scripts/bench/automix_mix_test.js",
@@ -112,10 +112,10 @@
       "icon": "build/app-icon.ico"
     },
     "portable": {
-      "artifactName": "${productName}-${version}-portable.exe"
+      "artifactName": "Carminium-${env.CARMINIUM_VERSION}-windows-${arch}-portable.exe"
     },
     "nsis": {
-      "artifactName": "${productName}-Setup-${version}-${arch}.exe",
+      "artifactName": "Carminium-${env.CARMINIUM_VERSION}-windows-${arch}-setup.exe",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
@@ -176,7 +176,7 @@
       ]
     },
     "dmg": {
-      "artifactName": "${productName}-${version}-${arch}.dmg"
+      "artifactName": "Carminium-${env.CARMINIUM_VERSION}-macos-${arch}.dmg"
     },
     "linux": {
       "target": [
@@ -220,7 +220,7 @@
       ]
     },
     "deb": {
-      "artifactName": "${productName}-${version}-${arch}.deb",
+      "artifactName": "Carminium-${env.CARMINIUM_VERSION}-linux-x64.deb",
       "depends": [
         "libgtk-3-0",
         "libnss3",
@@ -231,7 +231,7 @@
       ]
     },
     "appImage": {
-      "artifactName": "${productName}-${version}-${arch}.AppImage"
+      "artifactName": "Carminium-${env.CARMINIUM_VERSION}-linux-x64.AppImage"
     },
     "asarUnpack": [
       "node_modules/better-sqlite3/**/*",

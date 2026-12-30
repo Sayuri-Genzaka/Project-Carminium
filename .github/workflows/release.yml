@@ -254,7 +254,7 @@ jobs:
             Write-Host "Build attempt $retryCount of $maxRetries"
             # Keep `dir` in the target list so win-unpacked / win-arm64-unpacked
             # stay on disk for the FFmpeg and playback verification steps.
-            npx electron-builder --win portable nsis dir --${{ matrix.arch }} --publish never
+            node scripts/electron-build.js --win portable nsis dir --${{ matrix.arch }} --publish never
             if ($LASTEXITCODE -eq 0) { break }
             if ($retryCount -lt $maxRetries) {
               Write-Host "Build failed, retrying in 15 seconds..."
@@ -263,20 +263,19 @@ jobs:
           } while ($retryCount -lt $maxRetries)
           if ($LASTEXITCODE -ne 0) { throw "Build failed after $maxRetries attempts" }
 
-      - name: Rename artifacts with architecture
+      - name: Verify artifact names
         shell: pwsh
         run: |
-          $version = node -p "require('./package.json').version"
+          $version = node -p "require('./version.json').version"
           $portable = Get-ChildItem dist-electron\*.exe | Where-Object { $_.Name -match 'portable' } | Select-Object -First 1
-          $setup = Get-ChildItem dist-electron\*.exe | Where-Object { $_.Name -match 'Setup' } | Select-Object -First 1
+          $setup = Get-ChildItem dist-electron\*.exe | Where-Object { $_.Name -match 'setup' } | Select-Object -First 1
           if (-not $portable) { throw "portable .exe not found" }
           if (-not $setup) { throw "NSIS setup .exe not found" }
-          $portableDest = "dist-electron\Carminium-$version-windows-${{ matrix.arch }}-portable.exe"
-          $setupDest = "dist-electron\Carminium-$version-windows-${{ matrix.arch }}-setup.exe"
-          Move-Item $portable.FullName $portableDest -Force
-          Move-Item $setup.FullName $setupDest -Force
-          Write-Host "Created $portableDest"
-          Write-Host "Created $setupDest"
+          $portableExpected = "Carminium-$version-windows-${{ matrix.arch }}-portable.exe"
+          $setupExpected = "Carminium-$version-windows-${{ matrix.arch }}-setup.exe"
+          if ($portable.Name -ne $portableExpected) { throw "portable name mismatch: $($portable.Name) != $portableExpected" }
+          if ($setup.Name -ne $setupExpected) { throw "setup name mismatch: $($setup.Name) != $setupExpected" }
+          Write-Host "Verified $portableExpected and $setupExpected"
 
       - name: Verify packaged FFmpeg (Windows)
         shell: pwsh
@@ -678,7 +677,7 @@ jobs:
         run: npx @electron/rebuild -f -w better-sqlite3
 
       - name: Build Electron app (deb + AppImage)
-        run: npx electron-builder --linux --publish never
+        run: node scripts/electron-build.js --linux --publish never
 
       - name: Verify packaged artifacts
         shell: bash
@@ -823,7 +822,7 @@ jobs:
         run: npx @electron/rebuild -f -w better-sqlite3
 
       - name: Build Electron app (dmg)
-        run: npx electron-builder --mac dmg --${{ matrix.arch }} --publish never
+        run: node scripts/electron-build.js --mac dmg --${{ matrix.arch }} --publish never
 
       - name: Verify packaged app (macOS)
         shell: bash
