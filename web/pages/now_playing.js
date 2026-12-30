@@ -1787,20 +1787,33 @@ let _lyricsCascadePlaying = false;
     var prevId = np._lastTrackId;
     var isNewTrack = !!track && prevId != null && track.id !== prevId;
     var mystery = _preserveHiddenState || _trackInfoHidden;
-    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    // 页面不可见时没有帧，Web Animations 的 finished 不会 resolve，
-    // 曲目信息就会一直停在旧的那首。后台直接落内容，不做飞入动画。
-    var canAnimate = !_isBackground();
+    // 系统级 prefers-reduced-motion 或应用内「减弱动画效果」都按减弱处理
+    var reduced = _mixFxReduced();
+    // 只有页面真正不可见（最小化/完全被遮挡 document.hidden）才没有帧，
+    // Web Animations 的 finished 不会 resolve。窗口只是失焦但仍显示在屏幕上时必须照常做动画，
+    // 否则 crossfade 期间用户点了别的软件，封面就会在交接瞬间硬切。
+    var canAnimate = !document.hidden;
     if (opts && opts.mixHandoff) {
       // AutoMix 交接：不经过模糊隐藏/恢复，也不播旧曲蒙层；直接落新内容再做揭示动画
+      _mixHandoffHold = false;
+      if (_mixHandoffHoldTimer) { clearTimeout(_mixHandoffHoldTimer); _mixHandoffHoldTimer = 0; }
       _clearTrackInfoHideTimer();
       _trackInfoHidden = false;
       _preserveHiddenState = false;
       _needsGlitchRestore = false;
       _clearMysteryInlineStyles();
-      if (!reduced && canAnimate) _startMixOutgoingLayers();
-      _applyTrack(track);
-      if (!reduced && canAnimate) _playMixHandoffAnimation();
+      // 过渡叠加层在场：走共享元素交接（下一首封面滑入主位、曲名平移落位、其余信息错峰入场）
+      var sharedReady = !reduced && canAnimate && _mixFx.active && _mixFx.panel &&
+        _mixFx.panel.classList.contains('np-mix-stack');
+      if (sharedReady) {
+        _mixFxHandoff(track);
+      } else {
+        _mixFxStop(true);
+        np.clearTransitionPoint();  // 清掉 keepVisual 保留的波浪条/过渡标签，切回标准
+        if (!reduced && canAnimate) _startMixOutgoingLayers();
+        _applyTrack(track);
+        if (!reduced && canAnimate) _playMixHandoffAnimation();
+      }
     } else if (isNewTrack && !mystery && !reduced && canAnimate) {
       _playTrackFly(track);
     } else {
@@ -1809,6 +1822,18 @@ let _lyricsCascadePlaying = false;
   };
 
   var _mixHandoffAnims = [];
+  // 播完即 cancel 并从数组摘除：fill:backwards 的动画结束后仍会挂在 timeline 上，
+  // 长期只增不删会累积已完成的 Animation 对象
+  function _trackMixHandoffAnim(a) {
+    if (!a) return a;
+    _mixHandoffAnims.push(a);
+    a.onfinish = function () {
+      try { a.cancel(); } catch (_) {}
+      var idx = _mixHandoffAnims.indexOf(a);
+      if (idx >= 0) _mixHandoffAnims.splice(idx, 1);
+    };
+    return a;
+  }
   var MIX_EASE_SPATIAL = 'cubic-bezier(0.38, 1.21, 0.22, 1)';
   var MIX_EASE_FAST = 'cubic-bezier(0.42, 1.67, 0.21, 0.90)';
   var MIX_EASE_ACCEL_OUT = 'cubic-bezier(0.3, 0, 0.8, 0.15)';
@@ -1821,7 +1846,7 @@ let _lyricsCascadePlaying = false;
       if (!el || typeof el.animate !== 'function') return;
       try {
         var a = el.animate(frames, opt);
-        _mixHandoffAnims.push(a);
+        _trackMixHandoffAnim(a);
       } catch (_) {}
     }
     // 文字：M3E 强调弹簧的空间交错进入，内容已在新曲，不做空白淡出往返
@@ -2153,11 +2178,44 @@ let _lyricsCascadePlaying = false;
     App.utils.loadCover(els.coverImg, track.id, size, { preserveAspect: true });
   }
 
-  function _applyTrack(track) {
+  function _applyMainCover(track, isSameTrack) {
+    if (track.has_cover) {
+      var coverStale = els.coverImg.dataset.coverTrackId !== String(track.id) ||
+        (els.coverImg.dataset.coverApplied !== '1' && els.coverImg.dataset.loading !== '1');
+      if (!isSameTrack || coverStale || els.coverImg.style.display === 'none') {
+        _loadMainCover(track);
+      }
+      els.coverImg.style.display = '';
+      els.coverIcon.style.display = 'none';
+      _setBgCover(window.coverUrl ? window.coverUrl(track.id, 256) : null);
+    } else {
+      els.coverImg.style.display = 'none';
+      els.coverIcon.style.display = '';
+      els.cover.style.removeProperty('--np-cover-blur');
+      els.cover.style.background = App.utils.hashColor(track.album || track.title);
+      els.coverIcon.style.color = 'rgba(255,255,255,0.9)';
+      App.utils.applyDynamicTheme(null);
+      App.state.currentDominantRgb = null;
+      _setBgCover(null);
+    }
+    _loadDynamicCover(track);
+  }
+
+  function _applyTrack(track, opts) {
+    // 过渡视觉叠加层（双封面/双标题）在真正落新曲内容时立即收起；
+    // keepMixFx: 共享元素交接进行中，由 _mixFxHandoff 负责收尾，这里不动叠加层。
     // 直接落内容就作废还在路上的飞入动画，否则它的收尾会用旧曲目盖回来。
     _flyGen++;
     _flyPendingTrack = null;
     _cancelFlyOutAnims();
+    if (!(opts && opts.keepMixFx)) {
+      _mixHandoffHold = false;
+      _mixFxStop(true);
+      if (_mixBandEl) { _mixBandEl.style.setProperty('--mix-progress', '0'); _mixBandEl.classList.remove('visible'); }
+      if (els.transitionMarker) els.transitionMarker.classList.remove('visible');
+      if (els.timeRow) els.timeRow.classList.remove('is-transitioning');
+      if (els.barWrap) { els.barWrap.classList.remove('is-mixing'); els.barWrap.classList.remove('has-mix-plan'); }
+    }
     var wasHidden = _trackInfoHidden;
     if (_preserveHiddenState) {
       _preserveHiddenState = false;
@@ -2225,26 +2283,9 @@ let _lyricsCascadePlaying = false;
     els.artist.tabIndex = ((track.artists && track.artists.length) || track.artist) ? 0 : -1;
     els.album.tabIndex = track.album ? 0 : -1;
     
-    if (track.has_cover) {
-      var coverStale = els.coverImg.dataset.coverTrackId !== String(track.id) ||
-        (els.coverImg.dataset.coverApplied !== '1' && els.coverImg.dataset.loading !== '1');
-      if (!isSameTrack || coverStale || els.coverImg.style.display === 'none') {
-        _loadMainCover(track);
-      }
-      els.coverImg.style.display = '';
-      els.coverIcon.style.display = 'none';
-      _setBgCover(window.coverUrl ? window.coverUrl(track.id, 256) : null);
-    } else {
-      els.coverImg.style.display = 'none';
-      els.coverIcon.style.display = '';
-      els.cover.style.removeProperty('--np-cover-blur');
-      els.cover.style.background = App.utils.hashColor(track.album || track.title);
-      els.coverIcon.style.color = 'rgba(255,255,255,0.9)';
-      App.utils.applyDynamicTheme(null);
-      App.state.currentDominantRgb = null;
-      _setBgCover(null);
-    }
-    _loadDynamicCover(track);
+    // 共享元素交接进行中时延后封面图切换：左后方的旧曲封面要带着旧曲图退场，
+    // 由 _mixFxHandoff 在 ghost 落位后调用 _applyMainCover 换成新曲图。
+    if (!(opts && opts.deferCover)) _applyMainCover(track, isSameTrack);
     _isLiked = false;
     _syncSecondaryActions();
 
@@ -2388,8 +2429,14 @@ let _lyricsCascadePlaying = false;
 
   // 默认机制：歌词里含「纯音乐」的曲目自动切到单列歌曲信息，
   // 换到有歌词的曲目时自动切回双栏歌词。
+  var _deferredAutoContent = null;
   function _applyAutoContentMode(track) {
     if (!track || !track.lyrics) return;
+    // 交接动画进行中切 solo/duo 会让封面与标题落点参考系中途平移，延到落位后再切。
+    if (_mixFx.handoffTimer || (_mixFx.panel && _mixFx.panel.classList.contains('np-mix-handoff'))) {
+      _deferredAutoContent = { track: track, ts: Date.now() };
+      return;
+    }
     // 只用曲目 ID + 歌词长度做判定键：不把整段歌词文本拼进长期存活的状态里
     var key = track.id + '\n' + track.lyrics.length;
     if (key === _autoContentModeKey) return;
@@ -4328,17 +4375,25 @@ _lastKnownPositionMs = ms;
 if (_isBackground() || isSeeking || !duration) return;
 var clampedMs = Math.max(0, Math.min(ms, duration));
 const pct = Math.max(0, Math.min(1, clampedMs / duration));
-els.barFill.style.width = (pct * 100) + '%';
-els.barThumb.style.left = (pct * 100) + '%';
-els.barWrap.style.setProperty('--progress-val', (pct * 100) + '%');
-els.timeCur.textContent = App.utils.formatDuration(clampedMs);
-var remaining = duration - clampedMs;
+// 单曲循环倒带：进度条、滑块与时间数字显示倒着退的位置；歌词/背景仍跟真实播放位置
+var dispPct = pct, dispMs = clampedMs;
+_mixRewind.realPct = pct;
+var rwPct = _mixRewindPct();
+if (rwPct >= 0) {
+  dispPct = rwPct;
+  dispMs = Math.round(rwPct * duration);
+}
+els.barFill.style.width = (dispPct * 100) + '%';
+els.barThumb.style.left = (dispPct * 100) + '%';
+els.barWrap.style.setProperty('--progress-val', (dispPct * 100) + '%');
+els.timeCur.textContent = App.utils.formatDuration(dispMs);
+var remaining = duration - dispMs;
 els.timeDur.textContent = '-' + App.utils.formatDuration(remaining);
-if (els.miniProgressTrackFill) els.miniProgressTrackFill.style.width = (pct * 100) + '%';
-if (els.miniProgressThumb) els.miniProgressThumb.style.left = (pct * 100) + '%';
-if (els.miniProgressBar) els.miniProgressBar.style.setProperty('--progress-val', (pct * 100) + '%');
+if (els.miniProgressTrackFill) els.miniProgressTrackFill.style.width = (dispPct * 100) + '%';
+if (els.miniProgressThumb) els.miniProgressThumb.style.left = (dispPct * 100) + '%';
+if (els.miniProgressBar) els.miniProgressBar.style.setProperty('--progress-val', (dispPct * 100) + '%');
 if (els.miniTimeCur || els.miniTimeJoinedCur) {
-  _setMiniTime(App.utils.formatDuration(clampedMs), '-' + App.utils.formatDuration(remaining));
+  _setMiniTime(App.utils.formatDuration(dispMs), '-' + App.utils.formatDuration(remaining));
 }
 if (_lyricsTrackId && App.state.currentTrack && _lyricsTrackId === App.state.currentTrack.id) {
 _updateLyrics(clampedMs);
@@ -4371,6 +4426,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       }, guardMs);
       if (!_trackInfoHidden) {
         _trackInfoHidden = true;
+        _mixFxStop(true);
         _animateGlitch(true);
         _setMysteryVisuals(true);
       }
@@ -4451,8 +4507,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
   var _transitionPointMs = -1;
   var _mixBandEl = null;
+  var _mixRewind = { active: false, blending: false, startPct: 0, targetPct: 0, startTs: 0, durMs: 0, blendBase: 0, blendTs: 0, blendMs: 0, realPct: -1 };
   var _mixTransitionActive = false;
   var _transitionMixDurationMs = 0;
+  var _transitionIncomingMs = 0;
   var _lastMixProgress = 0;
 
   function _updateMixProgress(positionMs) {
@@ -4477,13 +4535,76 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     return band;
   }
 
-  np.setTransitionPoint = function (transitionStartMs, dur, crossfadeMs) {
+  // 单曲循环过渡：叠封面时让进度条本身倒带——填充与滑块从当前位置匀速退回到 0，
+  // 时间数字同步倒着走；过渡结束后同一首歌正好从 0 重新开始。
+  function _mixIsLoopTransition() {
+    return !!(App.state && App.state.repeat === 'one' && App.state.currentTrack);
+  }
+  function _mixRewindStart() {
+    _mixRewind.active = false;
+    _mixRewind.blending = false;
+    _mixRewind.realPct = -1;
+    if (!_mixIsLoopTransition() || !(duration > 0)) return;
+    var startPct = Math.max(0, Math.min(1, (_lastKnownPositionMs || 0) / duration));
+    // 倒带目标＝过渡结束后本曲的入轨进度（入轨偏移 + 交叠时长），而不是 0；
+    // 交接落地后从这里继续正常前进，进度头不会跳回开头。
+    var cfMs = _transitionMixDurationMs > 0 ? _transitionMixDurationMs : 4000;
+    var targetMs = Math.max(0, _transitionIncomingMs || 0) + (_transitionMixDurationMs > 0 ? _transitionMixDurationMs : 0);
+    var targetPct = Math.max(0, Math.min(1, targetMs / duration));
+    if (targetPct > startPct) targetPct = startPct;
+    _mixRewind.active = true;
+    _mixRewind.startPct = startPct;
+    _mixRewind.targetPct = targetPct;
+    _mixRewind.startTs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    _mixRewind.durMs = cfMs;
+  }
+  // soft=true：不瞬灭，从当前倒带位置平滑追上真实行程（交接落地后调用）
+  function _mixRewindStop(soft) {
+    if (!_mixRewind.active) return;
+    if (soft && _mixRewind.realPct >= 0) {
+      var now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      // 先记下此刻显示位置作为混合起点
+      var t = Math.max(0, Math.min(1, (now - _mixRewind.startTs) / Math.max(1, _mixRewind.durMs)));
+      _mixRewind.blendBase = _mixRewind.startPct + (_mixRewind.targetPct - _mixRewind.startPct) * t;
+      _mixRewind.blendTs = now;
+      _mixRewind.blendMs = 420;
+      _mixRewind.blending = true;
+      return;
+    }
+    _mixRewind.active = false;
+    _mixRewind.blending = false;
+  }
+  // 当前应显示的倒带/回正进度 0..1；非倒带返回 -1
+  function _mixRewindPct() {
+    if (!_mixRewind.active) return -1;
+    var now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    if (_mixRewind.blending) {
+      var k = Math.max(0, Math.min(1, (now - _mixRewind.blendTs) / Math.max(1, _mixRewind.blendMs)));
+      if (k >= 1) { _mixRewind.active = false; _mixRewind.blending = false; return -1; }
+      var ease = 1 - Math.pow(1 - k, 3);
+      return _mixRewind.blendBase + (_mixRewind.realPct - _mixRewind.blendBase) * ease;
+    }
+    var t2 = Math.max(0, Math.min(1, (now - _mixRewind.startTs) / Math.max(1, _mixRewind.durMs)));
+    return _mixRewind.startPct + (_mixRewind.targetPct - _mixRewind.startPct) * t2;
+  }
+  function _setMixLabelRewind(on) {
+    var el = els.transitionMarker;
+    if (!el || !App.i18n) return;
+    var key = on ? 'np.rewind' : 'np.transition';
+    if (el.getAttribute('data-i18n') !== key) {
+      el.setAttribute('data-i18n', key);
+      el.textContent = App.i18n.t(key);
+    }
+  }
+
+  np.setTransitionPoint = function (transitionStartMs, dur, crossfadeMs, incomingStartMs) {
     if (transitionStartMs == null || transitionStartMs < 0 || !dur || dur <= 0) {
       np.clearTransitionPoint();
       return;
     }
     _transitionPointMs = transitionStartMs;
     _transitionMixDurationMs = (crossfadeMs > 0) ? crossfadeMs : 0;
+    _transitionIncomingMs = Math.max(0, Number(incomingStartMs) || 0);
     _lastMixProgress = 0;
     var band = _ensureMixBand();
     if (band && crossfadeMs > 0) {
@@ -4496,20 +4617,444 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     }
   };
 
-  np.clearTransitionPoint = function () {
+  np.clearTransitionPoint = function (opts) {
     _transitionPointMs = -1;
     _transitionMixDurationMs = 0;
+    _transitionIncomingMs = 0;
     _mixTransitionActive = false;
     _lastMixProgress = 0;
-    if (_mixBandEl) _mixBandEl.style.setProperty('--mix-progress', '0');
-    if (els.transitionMarker) els.transitionMarker.classList.remove('visible');
-    if (els.timeRow) els.timeRow.classList.remove('is-transitioning');
-    if (els.barWrap) {
-      els.barWrap.classList.remove('is-mixing');
-      els.barWrap.classList.remove('has-mix-plan');
+    // keepVisual：共享元素交接动画马上要用当前的叠加层状态，先不收起；
+    // 波浪进度条与「过渡」标签也一并保留到交接落地，避免交接第 0 帧就切「标准」造成割裂。
+    // 交接窗口内（_mixHandoffHolding）同样保护，挡住 _applyTransitionPlan(null) 等迟到清理。
+    if (!(opts && opts.keepVisual) && !_mixHandoffHolding()) {
+      _mixFxStop(true);
+      _mixRewindStop(true);
+      _setMixLabelRewind(false);
+      if (_mixBandEl) _mixBandEl.style.setProperty('--mix-progress', '0');
+      if (els.transitionMarker) els.transitionMarker.classList.remove('visible');
+      if (els.timeRow) els.timeRow.classList.remove('is-transitioning');
+      if (els.barWrap) {
+        els.barWrap.classList.remove('is-mixing');
+        els.barWrap.classList.remove('has-mix-plan');
+      }
+      if (_mixBandEl) _mixBandEl.classList.remove('visible');
+      return;
     }
-    if (_mixBandEl) _mixBandEl.classList.remove('visible');
   };
+
+  /* ── AutoMix 过渡视觉（M3E）：双封面斜叠 · 双标题（真名）· 共享元素交接 ──
+   * 过渡中：当前封面向左倾斜退后，下一首封面斜叠在右前方；歌手/专辑让位，
+   *        标题区显示「当前曲名（弱）→ 下一首曲名（强调）」。
+   * 交接时：右前方的下一首封面滑进主封面位置（位移+旋转+缩放+圆角形变，共享元素），
+   *        下一首曲名平移到主标题位置（共享元素），出曲曲名与旧封面退场，
+   *        随后歌手/专辑等其余信息以 M3E 弹簧错峰入场。 */
+  var _mixFx = {
+    active: false,
+    outText: '', inText: '',
+    panel: null, outEl: null, inEl: null, inTextEl: null, arrowEl: null,
+    ghost: null, ghostImg: null, ghostIcon: null,
+    handoffAnims: [],
+    handoffTimer: 0,
+    bridgeAnim: null,
+    bridgeHideTimer: 0,
+    cloneTitle: null,
+    stackStyle: '',
+  };
+  // M3E 叠放变体：每次过渡随机抽一套（对应 style.css 的 .np-mix-stack--v1..v12）
+  var _MIX_STACK_STYLES = ['np-mix-stack--v1', 'np-mix-stack--v2', 'np-mix-stack--v3',
+    'np-mix-stack--v4', 'np-mix-stack--v5', 'np-mix-stack--v6', 'np-mix-stack--v7',
+    'np-mix-stack--v8', 'np-mix-stack--v9', 'np-mix-stack--v10', 'np-mix-stack--v11',
+    'np-mix-stack--v12'];
+  // beginMixHandoff → updateTrack({mixHandoff}) → 520ms 交接动画结束之间保持叠加层不被
+  // 迟到的 clearTransitionPoint()/plan=null 清掉。
+  var _mixHandoffHold = false;
+  var _mixHandoffHoldTimer = 0;
+  function _mixHandoffHolding() {
+    return !!(_mixHandoffHold || _mixFx.handoffTimer || (_mixFx.panel && _mixFx.panel.classList.contains('np-mix-handoff')));
+  }
+
+  function _mixFxReduced() {
+    try {
+      if (document.documentElement && document.documentElement.getAttribute('data-reduce-motion') === '1') return true;
+      return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (_) { return false; }
+  }
+
+  function _mixFxStripStackStyle() {
+    if (!_mixFx.panel) return;
+    for (var i = 0; i < _MIX_STACK_STYLES.length; i++) {
+      _mixFx.panel.classList.remove(_MIX_STACK_STYLES[i]);
+    }
+    _mixFx.stackStyle = '';
+  }
+
+  function _mixFxEnsureEls() {
+    if (!_mixFx.panel) {
+      _mixFx.panel = document.querySelector('.np-panel--info');
+      _mixFx.outEl = document.getElementById('np-mix-title-out');
+      _mixFx.inEl = document.getElementById('np-mix-title-in');
+      _mixFx.inTextEl = document.getElementById('np-mix-title-in-text');
+      _mixFx.arrowEl = document.querySelector('#np-mix-title-in .np-mix-title-arrow');
+      _mixFx.ghost = document.getElementById('np-mix-cover-ghost');
+      _mixFx.ghostImg = document.getElementById('np-mix-cover-ghost-img');
+      _mixFx.ghostIcon = document.getElementById('np-mix-cover-ghost-icon');
+    }
+    return !!(_mixFx.panel && _mixFx.outEl && _mixFx.inEl && _mixFx.ghost);
+  }
+
+  function _mixFxNextTrack() {
+    try {
+      var list = (typeof _queueData !== 'undefined' && _queueData) ? _queueData : null;
+      if (!list || !list.length) return null;
+      var cur = App.state && App.state.currentTrack;
+      // 单曲循环：AutoMix 交叉淡化的"下一首"就是本曲，叠封面与双标题都应显示本曲，
+      // 不能按队列顺序拿下一首（否则过渡里叠的是别的歌，交接却回到本曲，封面/标题对不上）
+      if (cur && App.state && App.state.repeat === 'one') return cur;
+      var idx = (typeof _queueCurrentIndex === 'number') ? _queueCurrentIndex : 0;
+      if (cur && (!list[idx] || list[idx].id !== cur.id)) {
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] && list[i].id === cur.id) { idx = i; break; }
+        }
+      }
+      var next = list[idx + 1] || null;
+      if (next && cur && next.id === cur.id) next = null;
+      if (!next) {
+        // 队列顺序没同步到（例如刚切歌）：用 app 记录的下一首元数据兜底
+        var hint = App.state && App.state.nextTrackMeta;
+        if (hint && hint.id && hint.title && (!cur || hint.id !== cur.id)) {
+          next = { id: hint.id, title: hint.title, artist: hint.artist, album: hint.album, has_cover: !!hint.has_cover };
+        }
+      }
+      return next;
+    } catch (_) { return null; }
+  }
+
+  function _mixFxRemoveClone() {
+    var c = _mixFx.cloneTitle;
+    _mixFx.cloneTitle = null;
+    if (c && c.parentNode) c.parentNode.removeChild(c);
+  }
+
+  function _mixFxStop(removeClass) {
+    _mixFx.active = false;
+    _mixFx.bridgeGen = (_mixFx.bridgeGen || 0) + 1;
+    if (_mixFx.handoffTimer) { clearTimeout(_mixFx.handoffTimer); _mixFx.handoffTimer = 0; }
+    if (_mixFx.bridgeHideTimer) { clearTimeout(_mixFx.bridgeHideTimer); _mixFx.bridgeHideTimer = 0; }
+    if (_mixFx.bridgeAnim) { try { _mixFx.bridgeAnim.cancel(); } catch (_) {} _mixFx.bridgeAnim = null; }
+    // 中断交接时也要收掉 WAAPI 动画（fill:forwards 会把旧封面/标题留在隐藏态）
+    for (var i = 0; i < _mixFx.handoffAnims.length; i++) {
+      try { _mixFx.handoffAnims[i].cancel(); } catch (_) {}
+    }
+    _mixFx.handoffAnims = [];
+    if (els.title) els.title.style.visibility = '';
+    if (_mixFx.outEl) { _mixFx.outEl.style.opacity = ''; _mixFx.outEl.style.transform = ''; }
+    if (_mixFx.inTextEl) _mixFx.inTextEl.style.visibility = '';
+    if (_mixFx.arrowEl) { _mixFx.arrowEl.style.opacity = ''; _mixFx.arrowEl.style.transform = ''; }
+    if (removeClass !== false && _mixFx.panel) {
+      _mixFx.panel.classList.remove('np-mix-active');
+      _mixFx.panel.classList.remove('np-mix-stack');
+      _mixFx.panel.classList.remove('np-mix-handoff');
+      _mixFxStripStackStyle();
+    }
+    if (removeClass !== false) {
+      _mixFxRemoveClone();
+      if (_mixFx.ghost) {
+        // 桥接态留下的内联落点/过渡/透明度必须清掉，否则内联 transform 会压过下一轮的叠放类，
+        // 且内联 transition:none 会让下一轮 ghost 直接跳到终点不播过渡
+        _mixFx.ghost.style.display = 'none';
+        _mixFx.ghost.style.transition = '';
+        _mixFx.ghost.style.transform = '';
+        _mixFx.ghost.style.opacity = '';
+        _mixFx.ghost.style.borderRadius = '';
+      }
+    }
+  }
+
+  function _mixFxStart() {
+    if (_trackInfoHidden || document.hidden) return;
+    if (!_mixFxEnsureEls()) return;
+    _mixFxStop(true);
+    // 上一次交接/中断可能留下的内联状态
+    if (_mixFx.inTextEl) _mixFx.inTextEl.style.visibility = '';
+    if (_mixFx.arrowEl) { _mixFx.arrowEl.style.opacity = ''; _mixFx.arrowEl.style.transform = ''; }
+    if (els.title) els.title.style.visibility = '';
+    var cur = App.state && App.state.currentTrack;
+    var next = _mixFxNextTrack();
+    _mixFx.outText = cur ? _titleText(cur) : ((els.title && els.title.textContent) || '');
+    _mixFx.inText = next ? _titleText(next) : '';
+
+    // 下一首封面的叠放卡片
+    var ghost = _mixFx.ghost, img = _mixFx.ghostImg, icon = _mixFx.ghostIcon;
+    ghost.style.display = '';
+    if (next && next.has_cover) {
+      // 清除上一次的 src 再绑 onerror，避免空 src="" 或旧图触发 onerror 把新封面误隐藏成音符占位
+      img.removeAttribute('src');
+      img.style.display = '';
+      if (icon) icon.style.display = 'none';
+      img.onerror = function () { img.style.display = 'none'; if (icon) icon.style.display = ''; };
+      // 与主封面同尺寸请求，命中同一缓存；落位时主封面接管不会因尺寸不同闪一下占位图
+      var coverSize = _npCoverTargetSize();
+      if (window.App && App.utils && App.utils.loadCover) App.utils.loadCover(img, next.id, coverSize, { preserveAspect: true });
+      else img.src = (window.coverUrl ? window.coverUrl(next.id, coverSize) : '');
+      ghost.style.background = '';
+    } else {
+      img.style.display = 'none';
+      if (icon) icon.style.display = '';
+      ghost.style.background = (next && App.utils && App.utils.hashColor)
+        ? App.utils.hashColor(next.album || next.title)
+        : 'var(--md-surface-container-high, var(--md-surface-container))';
+    }
+    // 让叠放卡片精确覆盖 #np-cover 当前（未变换）矩形
+    try {
+      var wrap = els.cover && els.cover.parentElement;
+      if (wrap && els.cover) {
+        var cr = els.cover.getBoundingClientRect();
+        var wr = wrap.getBoundingClientRect();
+        if (cr.width > 0 && cr.height > 0) {
+          ghost.style.left = (cr.left - wr.left) + 'px';
+          ghost.style.top = (cr.top - wr.top) + 'px';
+          ghost.style.width = cr.width + 'px';
+          ghost.style.height = cr.height + 'px';
+          ghost.style.right = 'auto';
+          ghost.style.bottom = 'auto';
+        }
+      }
+    } catch (_) {}
+
+    _mixFx.outEl.textContent = _mixFx.outText;
+    if (_mixFx.inTextEl) _mixFx.inTextEl.textContent = _mixFx.inText;
+    void ghost.offsetWidth; // 提交 display/位置初始态，确保下一帧加 class 的 CSS 过渡必从透明起点播
+    _mixFx.active = true;
+    requestAnimationFrame(function () {
+      if (!_mixFx.active || !_mixFx.panel) return;
+      _mixFx.panel.classList.add('np-mix-active');
+      if (next) {
+        _mixFxStripStackStyle();
+        var pick = _MIX_STACK_STYLES[Math.floor(Math.random() * _MIX_STACK_STYLES.length)];
+        _mixFx.stackStyle = pick;
+        if (pick) _mixFx.panel.classList.add(pick);
+        _mixFx.panel.classList.add('np-mix-stack');
+      }
+    });
+  }
+
+  /** 共享元素交接：在 updateTrack({mixHandoff:true}) 中调用（此时叠加层处于 np-mix-stack 状态）。 */
+  function _mixFxHandoff(track) {
+    var ghost = _mixFx.ghost, outEl = _mixFx.outEl;
+    var inTextEl = _mixFx.inTextEl, arrowEl = _mixFx.arrowEl;
+    var coverEl = els.cover;
+    var anims = _mixFx.handoffAnims = [];
+    function run(el, frames, opt) {
+      if (!el || typeof el.animate !== 'function') return null;
+      try { var a = el.animate(frames, opt); anims.push(a); return a; } catch (_) { return null; }
+    }
+    var titleText = _titleText(track);
+    var fromRect = inTextEl ? inTextEl.getBoundingClientRect() : null;
+    var coverFromRect = coverEl ? coverEl.getBoundingClientRect() : null;
+
+    // 1) 先把新曲内容落到主元素上（保留叠加层；deferCover 让左后方的旧曲封面带着旧图退场，
+    //    新曲封面图在 ghost 落位后由 settle 接管，避免交接瞬间「旧封面换成新图」的跳变）
+    _applyTrack(track, { keepMixFx: true, deferCover: true });
+
+    // 2) 共享元素 · 标题：克隆入曲标题 → 平移到新曲主标题位置
+    var toRect = els.title ? els.title.getBoundingClientRect() : null;
+    var titleDur = 400;
+    if (fromRect && toRect && titleText) {
+      // 克隆体用「主标题」的排版样式（字号/字重/行高/颜色与落点完全一致），起始位置对齐源文字行框
+      var tcs = getComputedStyle(els.title);
+      var scs = inTextEl ? getComputedStyle(inTextEl) : tcs;
+      var sLH = parseFloat(scs.lineHeight) || fromRect.height || 26;
+      var tLH = parseFloat(tcs.lineHeight) || toRect.height || 25;
+      var textBox = (els.title.parentElement ? els.title.parentElement.getBoundingClientRect() : null);
+      var clone = document.createElement('span');
+      clone.className = 'np-mix-title np-mix-title--in np-mix-title--handoff-clone';
+      clone.setAttribute('aria-hidden', 'true');
+      clone.textContent = titleText;
+      var cst = clone.style;
+      cst.position = 'fixed';
+      cst.left = fromRect.left + 'px';
+      cst.top = (fromRect.top + (sLH - tLH) / 2) + 'px';
+      if (textBox && textBox.width > 0) cst.maxWidth = textBox.width + 'px';
+      cst.margin = '0';
+      cst.fontSize = tcs.fontSize;
+      cst.fontWeight = tcs.fontWeight;
+      cst.letterSpacing = tcs.letterSpacing;
+      cst.lineHeight = tcs.lineHeight;
+      cst.color = tcs.color;
+      cst.pointerEvents = 'none';
+      cst.zIndex = '80';
+      document.body.appendChild(clone);
+      _mixFx.cloneTitle = clone;
+      // 真实叠加层里的入曲标题隐藏，由克隆体完成平移
+      if (inTextEl) inTextEl.style.visibility = 'hidden';
+      if (arrowEl) {
+        run(arrowEl, [
+          { opacity: 1, transform: 'scale(1)' },
+          { opacity: 0, transform: 'scale(.6)' }
+        ], { duration: 140, easing: MIX_EASE_ACCEL_OUT, fill: 'forwards' });
+      }
+      var dx = toRect.left - fromRect.left;
+      var dy = toRect.top - fromRect.top;
+      run(clone, [
+        { transform: 'translate3d(0,0,0)' },
+        { transform: 'translate3d(' + dx.toFixed(2) + 'px,' + dy.toFixed(2) + 'px,0)' }
+      ], { duration: titleDur, easing: MIX_EASE_SPATIAL, fill: 'forwards' });
+      // 主标题等克隆体落地后再显示，避免重影
+      if (els.title) els.title.style.visibility = 'hidden';
+    }
+
+    // 3) 出曲标题与旧封面退场
+    if (outEl) {
+      // 快出：在入曲标题克隆体平移经过之前淡出，避免「Skydiv / 春めく」叠字
+      run(outEl, [
+        { opacity: 1, transform: 'translate3d(0,0,0)' },
+        { opacity: 0, transform: 'translate3d(0,-8px,0)' }
+      ], { duration: 120, easing: 'cubic-bezier(0.2, 0.8, 0.3, 1)', fill: 'forwards' });
+    }
+    if (_mixFx.panel) _mixFx.panel.classList.add('np-mix-handoff');
+    if (coverEl) {
+      var ccs = getComputedStyle(coverEl);
+      var cFrom = (ccs.transform && ccs.transform !== 'none')
+        ? ccs.transform : 'translate3d(0,0,0) rotate(0deg) scale(1)';
+      run(coverEl, [
+        { transform: cFrom, opacity: 1 },
+        { transform: 'translate3d(-16%, 4%, 0) rotate(-10deg) scale(.8)', opacity: 0 }
+      ], { duration: 280, easing: MIX_EASE_ACCEL_OUT, fill: 'forwards' });
+    }
+
+    // 4) 共享元素 · 封面：右前方的下一首封面滑进主封面位置（位移+旋转+缩放+圆角形变）
+    // 落点按 layout offset 精确对齐 coverEl 的布局框（不依赖 inline left/top 恰好无漂移）。
+    var coverDur = 500;
+    var gEndPose = 'translate3d(0,0,0) rotate(0deg) scale(1)';
+    var gEndRadius = '28px';
+    if (ghost && coverEl) {
+      var gcs = getComputedStyle(ghost);
+      var gFrom = (gcs.transform && gcs.transform !== 'none')
+        ? gcs.transform : 'translate3d(0,0,0) rotate(0deg) scale(1)';
+      var gFromRadius = gcs.borderTopLeftRadius || '28px';
+      var gToRadius = gcs.borderTopLeftRadius || '28px';
+      try { if (coverEl) gToRadius = getComputedStyle(coverEl).borderTopLeftRadius || gToRadius; } catch (_) {}
+      var gOffL = ghost.offsetLeft, gOffT = ghost.offsetTop, gOffW = ghost.offsetWidth || 1;
+      var cOffL = coverEl.offsetLeft, cOffT = coverEl.offsetTop, cOffW = coverEl.offsetWidth || gOffW;
+      var gdx = cOffL - gOffL, gdy = cOffT - gOffT;
+      var gs = cOffW / gOffW;
+      var gEnd = 'translate3d(' + gdx.toFixed(2) + 'px,' + gdy.toFixed(2) + 'px,0) rotate(0deg) scale(' + gs.toFixed(4) + ')';
+      gEndPose = gEnd;
+      gEndRadius = gToRadius;
+      // 落位动画只动位移/圆角，不涉及阴影（叠放造型本身无投影）
+      run(ghost, [
+        { transform: gFrom, borderRadius: gFromRadius, opacity: 1 },
+        { transform: gEnd, borderRadius: gToRadius, opacity: 1 }
+      ], { duration: coverDur, easing: MIX_EASE_SPATIAL, fill: 'forwards' });
+    }
+
+    // 5) 落地后收尾：去掉叠加层（主封面/主标题已就位）+ 其余信息入场
+    var settleMs = Math.max(titleDur, coverDur, 300) + 20;
+    _mixFx.handoffTimer = setTimeout(function () {
+      _mixFx.handoffTimer = 0;
+      for (var i = 0; i < anims.length; i++) { try { anims[i].cancel(); } catch (_) {} }
+      _mixFx.handoffAnims = [];
+      // 移除叠加层 class 会改变 transform/opacity，先临时关掉 CSS transition，
+      // 避免主封面从倾斜位"摆回"、标题从 0 淡入造成重影/二次动画。
+      if (coverEl) coverEl.style.transition = 'none';
+      var noTrans = [els.title, els.artist, els.album];
+      noTrans.forEach(function (el) { if (el) el.style.transition = 'none'; });
+      // 此刻才把主封面换成新曲图并接管
+      _applyMainCover(track, false);
+      if (els.title) els.title.style.visibility = '';
+      _mixFxRemoveClone();
+      _mixFxStop(true);                              // 移除 np-mix-active / np-mix-stack（内含 ghost display:none）
+      var settleGen = _mixFx.bridgeGen;
+      // ghost 桥接：主封面新图尚未解码完成时，让 ghost 保持落点姿势再盖几帧，
+      // 确认主封面新图已就绪后再把 ghost 淡出，绝不露出旧封面或空底色。
+      if (ghost) {
+        var bridgeGen = settleGen;
+        var mainReady = function () {
+          if (!track.has_cover) return true;
+          return els.coverImg.dataset.coverTrackId === String(track.id) &&
+            els.coverImg.dataset.coverApplied === '1' &&
+            els.coverImg.complete && els.coverImg.naturalWidth > 0;
+        };
+        var finishBridge = function (fade) {
+          if (bridgeGen !== _mixFx.bridgeGen || !ghost || ghost.style.display === 'none') return;
+          var hide = function () {
+            if (bridgeGen !== _mixFx.bridgeGen || !ghost) return;
+            if (_mixFx.bridgeAnim) {
+              try { _mixFx.bridgeAnim.cancel(); } catch (_) {}
+              _mixFx.bridgeAnim = null;
+            }
+            if (_mixFx.bridgeHideTimer) { clearTimeout(_mixFx.bridgeHideTimer); _mixFx.bridgeHideTimer = 0; }
+            ghost.style.display = 'none';
+            ghost.style.transition = '';
+            ghost.style.transform = '';
+            ghost.style.opacity = '';
+            ghost.style.borderRadius = '';
+          };
+          if (!fade) { hide(); return; }
+          try {
+            if (_mixFx.bridgeAnim) { try { _mixFx.bridgeAnim.cancel(); } catch (_) {} }
+            var ba = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 100, easing: 'linear', fill: 'forwards' });
+            _mixFx.bridgeAnim = ba;
+            ba.onfinish = function () { hide(); };
+            if (_mixFx.bridgeHideTimer) clearTimeout(_mixFx.bridgeHideTimer);
+            _mixFx.bridgeHideTimer = setTimeout(hide, 160);
+          } catch (_) { hide(); }
+        };
+        if (!mainReady()) {
+          ghost.style.display = '';
+          ghost.style.transition = 'none';
+          ghost.style.transform = gEndPose;
+          ghost.style.borderRadius = gEndRadius;
+          ghost.style.opacity = '1';
+          var bridgeStart = Date.now();
+          var pollBridge = function () {
+            if (bridgeGen !== _mixFx.bridgeGen) return;
+            if (mainReady()) { finishBridge(true); return; }
+            if (Date.now() - bridgeStart > 600) { finishBridge(false); return; }
+            requestAnimationFrame(pollBridge);
+          };
+          requestAnimationFrame(pollBridge);
+        }
+      }
+      // 波浪进度条与「过渡」标签保留到落地这一刻才切「标准」，与封面交接同步
+      np.clearTransitionPoint();
+      if (coverEl) void coverEl.offsetWidth;
+      if (els.title) void els.title.offsetWidth;
+      _playMixInfoEnter();                           // 歌手/专辑等其余信息错峰入场
+      // 交接中推迟的自动布局（如纯音乐 solo → 双栏 duo）在封面落位后再平滑切换
+      if (_deferredAutoContent) {
+        var def = _deferredAutoContent;
+        _deferredAutoContent = null;
+        if (Date.now() - def.ts < 5000 && App.state && App.state.currentTrack &&
+            App.state.currentTrack.id === def.track.id) {
+          _applyAutoContentMode(def.track);
+        }
+      }
+      if (coverEl) coverEl.style.transition = '';
+      requestAnimationFrame(function () {
+        noTrans.forEach(function (el) { if (el) el.style.transition = ''; });
+      });
+    }, settleMs);
+  }
+
+  /** 交接后其余信息（歌手、专辑）的 M3E 错峰入场。 */
+  function _playMixInfoEnter() {
+    var items = [
+      { el: els.artist, dy: 10, delay: 0 },
+      { el: els.album, dy: 8, delay: 40 },
+    ];
+    items.forEach(function (it) {
+      if (!it.el || typeof it.el.animate !== 'function') return;
+      try {
+        var a = it.el.animate([
+          { opacity: 0, transform: 'translate3d(0,' + it.dy + 'px,0)' },
+          { opacity: 1, transform: 'translate3d(0,-1px,0)', offset: 0.7 },
+          { opacity: 1, transform: 'translate3d(0,0,0)' },
+        ], { duration: 300, delay: it.delay, easing: MIX_EASE_FAST, fill: 'backwards' });
+        _trackMixHandoffAnim(a);
+      } catch (_) {}
+    });
+  }
 
   np.showTransition = function (active) {
     if (els.transitionMarker) {
@@ -4525,18 +5070,35 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       else els.barWrap.classList.remove('is-mixing');
     }
     _mixTransitionActive = !!active;
-    if (!active) {
-      _lastMixProgress = 0;
-      if (_mixBandEl) _mixBandEl.style.setProperty('--mix-progress', '0');
+    if (active) {
+      _mixRewindStart();
+      _setMixLabelRewind(_mixRewind.active);
+      _mixFxStart();
+    } else {
+      _mixRewindStop();
+      _setMixLabelRewind(false);
+      if (!_mixHandoffHolding()) {
+        _mixFxStop(true);
+        _lastMixProgress = 0;
+        if (_mixBandEl) _mixBandEl.style.setProperty('--mix-progress', '0');
+      }
     }
   };
 
   // 交叠音频已完成、曲目随即交接：让标签与区间带进入形变收尾，
-  // 而不是在曲目更新到来前瞬间消失。实际清理由 _onTrackChanged 统一处理。
+  // 而不是在曲目更新到来前瞬间消失。共享元素交接在 updateTrack({mixHandoff:true}) 中执行。
   np.beginMixHandoff = function () {
     _mixTransitionActive = false;
     _lastMixProgress = 1;
     if (_mixBandEl) _mixBandEl.style.setProperty('--mix-progress', '1');
+    if (_mixFx.active || (_mixFx.panel && _mixFx.panel.classList.contains('np-mix-stack'))) {
+      _mixHandoffHold = true;
+      if (_mixHandoffHoldTimer) clearTimeout(_mixHandoffHoldTimer);
+      _mixHandoffHoldTimer = setTimeout(function () {
+        _mixHandoffHold = false;
+        _mixHandoffHoldTimer = 0;
+      }, 3000);
+    }
   };
 
   // ── 音质标识（标准 / 无损 / 高解析度无损 / Dolby Atmos）────────────────

@@ -258,6 +258,10 @@
               <img id="np-cover-img" src="" alt="专辑封面" style="display:none">
               <div class="np-cover-rate" id="np-cover-rate"></div>
             </div>
+            <div class="np-mix-cover-ghost" id="np-mix-cover-ghost" aria-hidden="true">
+              <span class="np-mix-cover-ghost-icon material-symbols-rounded" id="np-mix-cover-ghost-icon">music_note</span>
+              <img id="np-mix-cover-ghost-img" alt="" style="display:none">
+            </div>
           </div>
 
           <div class="np-info">
@@ -265,6 +269,13 @@
               <p class="np-title" id="np-title">未在播放</p>
               <p class="np-artist np-link" id="np-artist" role="link" tabindex="-1">—</p>
               <p class="np-album np-link" id="np-album" role="link" tabindex="-1"></p>
+              <div class="np-mix-titles" id="np-mix-titles" aria-hidden="true">
+                <p class="np-mix-title np-mix-title--out" id="np-mix-title-out"></p>
+                <p class="np-mix-title np-mix-title--in" id="np-mix-title-in">
+                  <span class="np-mix-title-arrow material-symbols-rounded" aria-hidden="true">arrow_forward</span>
+                  <span class="np-mix-title-text" id="np-mix-title-in-text"></span>
+                </p>
+              </div>
             </div>
             <button class="np-more-btn" id="np-more-btn" type="button"
                     data-i18n-title="np.more" data-i18n-aria-label="np.more"

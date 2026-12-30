@@ -26,6 +26,7 @@
     "build:mac": "node scripts/sync-version.js && npm run build:native:mac && electron-builder --mac",
     "build:all": "npm run build:native && npm run rebuild && npm run build",
     "test:automix": "node scripts/bench/automix_ampp_test.js",
+    "test:automix-mix": "node scripts/bench/automix_mix_test.js",
     "test:spatial": "node scripts/bench/spatial_worklet_test.js && node scripts/bench/spatial_bench.js",
     "gen:icon": "node scripts/gen_app_icon.js"
   },

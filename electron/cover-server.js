@@ -68,6 +68,7 @@ function _getSharp() {
 
 const _resizeCache = new Map();
 const _resizeInflight = new Map();
+const PREFETCH_SET_MAX = 4096;   // 艺人预取去重集合上限，防止反复导入/删库导致历史艺人只增不减
 const RESIZE_CACHE_MAX = 40;
 const RESIZE_CACHE_MAX_BYTES = 12 * 1024 * 1024;
 const COVER_DEFAULT_DIM = 300;   // 未指定 size 时的兜底缩略图尺寸（前端 CoverCache 默认池尺寸）
@@ -2272,6 +2273,14 @@ class CoverHTTPServer {
       this._aliasPrefetchQueue.push({ name: norm, cacheFile: cacheFile });
       added++;
     }
+    // Set 淘汰安全：磁盘缓存仍在，重新扫描时 existsSync / _artistMissFresh 命中即跳过，不会重复下载
+    if (this._aliasPrefetchSet.size > PREFETCH_SET_MAX) {
+      let drop = this._aliasPrefetchSet.size - Math.floor(PREFETCH_SET_MAX / 2);
+      for (const k of this._aliasPrefetchSet) {
+        if (drop-- <= 0) break;
+        this._aliasPrefetchSet.delete(k);
+      }
+    }
     if (added > 0) this._pumpAliasPrefetch();
     return { queued: added, pending: this._aliasPrefetchQueue.length };
   }
@@ -2342,6 +2351,13 @@ class CoverHTTPServer {
       added++;
     }
 
+    if (this._prefetchSet.size > PREFETCH_SET_MAX) {
+      let drop = this._prefetchSet.size - Math.floor(PREFETCH_SET_MAX / 2);
+      for (const k of this._prefetchSet) {
+        if (drop-- <= 0) break;
+        this._prefetchSet.delete(k);
+      }
+    }
     if (added > 0) this._pumpPrefetch();
     return { queued: added, pending: this._prefetchQueue.length, concurrency: this._prefetchConcurrency() };
   }

@@ -5536,7 +5536,15 @@ body:not(.roam-active) .now-playing-pane.fullscreen.np-layout-fill {
   border-radius: var(--md-sys-shape-corner-full);
   color: var(--md-on-surface-variant);
   cursor: pointer;
-  transition: background var(--motion-effects-fast), color var(--motion-effects-fast), border-radius var(--motion-spatial-fast);
+  transition: background var(--motion-effects-fast), color var(--motion-effects-fast),
+              border-radius var(--motion-spatial-fast),
+              opacity 200ms var(--ease-standard), transform 260ms var(--md-sys-motion-spring-fast-spatial);
+}
+/* 过渡中暂时收起「更多」入口，让标题/封面交接不被次级操作打断 */
+.np-panel--info.np-mix-active .np-more-btn {
+  opacity: 0;
+  transform: scale(.8);
+  pointer-events: none;
 }
 .np-more-btn .material-symbols-rounded {
   font-size: 20px;
@@ -5674,58 +5682,39 @@ body:not(.roam-active) .now-playing-pane.fullscreen.np-layout-fill {
   outline-offset: var(--m3e-focus-ring-outward-offset);
 }
 
-/* AutoMix · M3E 时间轴混音组件：胶囊色调表面 + 真实混音进度，不做模糊蒙层 */
+/* AutoMix · M3E 时间轴混音组件：高亮段保持平直，落在波浪 fill 下方（z-index 0 < 1）；
+   播放头已过的部分被上层波浪 fill 覆盖成波浪，未经过的部分仍是平的 */
 .np-mix-band {
   position: absolute;
   top: 50%;
   transform: translateY(-50%);
-  height: calc(var(--md-comp-progress-thickness, 4px) + 10px);
-  border-radius: var(--md-sys-shape-corner-full);
-  background: var(--md-primary-container);
+  height: var(--md-comp-progress-thickness);
+  border-radius: var(--md-comp-progress-shape);
+  background: color-mix(in srgb, var(--md-primary) 40%, var(--md-primary-container));
   border: 0;
   opacity: 0;
-  overflow: hidden;
   pointer-events: none;
   z-index: 0;
-  transition: opacity 240ms var(--ease-standard), left var(--md-sys-motion-spring-fast-spatial), width var(--md-sys-motion-spring-fast-spatial), height var(--md-sys-motion-spring-fast-spatial);
+  transition: opacity 260ms var(--ease-standard), left var(--md-sys-motion-spring-fast-spatial), width var(--md-sys-motion-spring-fast-spatial);
 }
-.np-mix-band.visible { opacity: .62; }
-.np-progress-bar.is-mixing .np-mix-band.visible { opacity: 1; }
-/* 真实交叠进度点，随混音推进而非无意义流光 */
-.np-mix-band::before {
-  content: '';
-  position: absolute;
-  top: 50%;
-  left: calc(var(--mix-progress, 0) * (100% - 22px) + 3px);
-  width: 16px;
-  height: 6px;
-  border-radius: var(--md-sys-shape-corner-full);
-  background: var(--md-primary);
-  opacity: 0;
-  transform: translateY(-50%) scaleX(.7);
-  transition: left 120ms linear, opacity var(--motion-effects-fast), transform var(--md-sys-motion-spring-fast-spatial);
-}
-.np-progress-bar.is-mixing .np-mix-band::before {
-  opacity: 1;
-  transform: translateY(-50%) scaleX(1);
-}
+.np-mix-band.visible { opacity: .5; }
+.np-progress-bar.is-mixing .np-mix-band.visible { opacity: .8; }
 .np-progress-fill { z-index: 1; }
 .np-progress-thumb { z-index: 2; }
-.np-progress-bar.is-mixing .np-progress-thumb {
-  background: var(--md-primary);
-  box-shadow: 0 0 0 4px var(--md-primary-container);
-}
 
 .np-transition-label {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
   height: 22px;
-  padding: 0 10px 0 8px;
-  border-radius: var(--md-sys-shape-corner-full);
-  background: var(--md-primary-container);
-  color: var(--md-on-primary-container);
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  /* 纯文字重点色高光：发光只作用在文字本身 */
+  color: var(--md-primary);
+  text-shadow:
+    0 0 6px color-mix(in srgb, var(--md-primary) 55%, transparent),
+    0 0 14px color-mix(in srgb, var(--md-primary) 32%, transparent);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: .2px;
@@ -5736,27 +5725,9 @@ body:not(.roam-active) .now-playing-pane.fullscreen.np-layout-fill {
   pointer-events: none;
   user-select: none;
 }
-.np-transition-label::before {
-  content: 'graphic_eq';
-  font-family: 'Material Symbols Rounded', sans-serif;
-  font-size: 16px;
-  line-height: 1;
-  font-variation-settings: 'FILL' 0, 'wght' 500, 'GRAD' 0, 'opsz' 16;
-  transform-origin: center;
-  /* 只在过渡标签真正显示时跑弹跳：伪元素动画走的是主线程样式重算，
-     常驻 hidden 也会每帧重算（白耗 CPU 与样式重算次数）。 */
-  animation: none;
-}
-.np-transition-label.visible::before {
-  animation: np-mix-icon-bounce 1s cubic-bezier(0.38, 1.21, 0.22, 1) infinite;
-}
 .np-transition-label.visible {
   opacity: 1;
   transform: scale(1);
-}
-@keyframes np-mix-icon-bounce {
-  0%, 100% { transform: scaleY(.72); }
-  50% { transform: scaleY(1.15); }
 }
 .np-quality-label {
   transform-origin: center;
@@ -5766,8 +5737,284 @@ body:not(.roam-active) .now-playing-pane.fullscreen.np-layout-fill {
   transform: scale(.94);
 }
 @media (prefers-reduced-motion: reduce) {
-  html:not([data-reduce-motion="1"]) .np-transition-label::before { animation: none; }
-  html:not([data-reduce-motion="1"]) .np-mix-band, html:not([data-reduce-motion="1"]) .np-mix-band::before { transition: opacity .01ms; }
+  html:not([data-reduce-motion="1"]) .np-mix-band { transition: opacity .01ms; animation: none; }
+}
+
+/* ── AutoMix 过渡视觉（M3E）：双封面左右斜叠 · 双标题 · Material Shapes 粒子 · 进度条柔光 ──
+ * 过渡开始 → .np-panel--info.np-mix-active：
+ *   · 当前封面左倾后退，下一首封面从右下弹簧入场斜叠到右侧（共享元素形变 + M3 shape morph）
+ *   · 歌手/专辑暂时隐藏，原标题位置换成「当前曲名 + 下一首曲名」叠加层
+ *   · 进度条整条 Apple Music 式柔光胶囊，过渡期迸发 Material Shapes 粒子
+ */
+.np-cover-wrap { position: relative; }
+.np-cover {
+  transition: border-radius 200ms var(--ease-spatial),
+              transform var(--md-sys-motion-spring-slow-spatial),
+              box-shadow 320ms var(--ease-standard);
+}
+.np-mix-cover-ghost {
+  position: absolute;
+  left: 20px; top: 8px; right: 20px; bottom: 20px; /* JS 会按 #np-cover 实际矩形精确覆盖 */
+  border-radius: var(--shape-lg);
+  overflow: hidden;
+  background: var(--md-surface-container-high, var(--md-surface-container));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transform: translate3d(16%, 6%, 0) rotate(10deg) scale(.72);
+  transform-origin: 55% 75%;
+  pointer-events: none;
+  z-index: 2;
+  will-change: transform, opacity;
+  transition: transform 560ms var(--md-sys-motion-spring-slow-spatial),
+              opacity 220ms var(--ease-standard),
+              border-radius 360ms var(--ease-spatial),
+              box-shadow 360ms var(--ease-standard);
+}
+.np-mix-cover-ghost img {
+  width: 100%; height: 100%; object-fit: contain; position: absolute; inset: 0;
+  border-radius: inherit;
+}
+.np-mix-cover-ghost-icon {
+  font-size: 64px;
+  color: var(--md-on-surface-variant);
+  opacity: .35;
+}
+.np-panel--info.np-mix-stack .np-cover {
+  transform: translate3d(-3.5%, 1.5%, 0) rotate(-8deg) scale(0.78);
+  transform-origin: 40% 65%;
+  border-radius: var(--shape-lg);
+  box-shadow: none;
+  z-index: 1;
+}
+/* 后排封面轻微降饱和，给前排一个明确的视觉焦点（M3 层次）；加过渡避免入叠/退场瞬间跳明暗 */
+.np-panel--info .np-cover > img {
+  transition: filter 300ms var(--ease-standard);
+}
+.np-panel--info.np-mix-stack .np-cover > img {
+  filter: saturate(.92) brightness(.95);
+}
+/* 叠放不投影，靠圆角/旋转/错位表达层次（M3E 平面卡片语言）。
+   每套的位移/缩放/旋转都收在封面原矩形内（|tx|+s/2*(cos+sin) ≤ .5），不会被面板裁切 */
+.np-panel--info.np-mix-stack .np-mix-cover-ghost {
+  opacity: 1;
+  transform: translate3d(3.5%, 1%, 0) rotate(8deg) scale(0.78);
+  transform-origin: 55% 75%;
+  border-radius: var(--shape-xl);
+  box-shadow: none;
+  outline: none;
+}
+
+/* 随机叠放形式：每次过渡随机抽一套（.np-mix-stack--v1..v12） */
+/* v1 · 右侧扇形 */
+.np-panel--info.np-mix-stack.np-mix-stack--v1 .np-cover {
+  transform: translate3d(-3.5%, 1.5%, 0) rotate(-8deg) scale(0.78);
+  transform-origin: 40% 65%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v1 .np-mix-cover-ghost {
+  transform: translate3d(3.5%, 1%, 0) rotate(8deg) scale(0.78);
+  transform-origin: 55% 75%;
+}
+/* v2 · 左侧扇形 */
+.np-panel--info.np-mix-stack.np-mix-stack--v2 .np-cover {
+  transform: translate3d(3.5%, 1.5%, 0) rotate(8deg) scale(0.78);
+  transform-origin: 60% 65%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v2 .np-mix-cover-ghost {
+  transform: translate3d(-3.5%, 1%, 0) rotate(-8deg) scale(0.78);
+  transform-origin: 45% 75%;
+}
+/* v3 · 直向牌堆 */
+.np-panel--info.np-mix-stack.np-mix-stack--v3 .np-cover {
+  transform: translate3d(-6%, -4%, 0) rotate(-2deg) scale(0.74);
+  transform-origin: 45% 55%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v3 .np-mix-cover-ghost {
+  transform: translate3d(6%, 4%, 0) rotate(2deg) scale(0.74);
+  transform-origin: 55% 75%;
+}
+/* v4 · 上下双叠 */
+.np-panel--info.np-mix-stack.np-mix-stack--v4 .np-cover {
+  transform: translate3d(0%, -7%, 0) rotate(-3deg) scale(0.76);
+  transform-origin: 45% 60%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v4 .np-mix-cover-ghost {
+  transform: translate3d(0%, 7%, 0) rotate(3deg) scale(0.76);
+  transform-origin: 55% 80%;
+}
+/* v5 · 对角错位 */
+.np-panel--info.np-mix-stack.np-mix-stack--v5 .np-cover {
+  transform: translate3d(-5%, -4%, 0) rotate(-12deg) scale(0.7);
+  transform-origin: 40% 60%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v5 .np-mix-cover-ghost {
+  transform: translate3d(5%, 4%, 0) rotate(12deg) scale(0.7);
+  transform-origin: 55% 80%;
+}
+/* v6 · 单角探出 */
+.np-panel--info.np-mix-stack.np-mix-stack--v6 .np-cover {
+  transform: translate3d(-3%, -2%, 0) rotate(-2deg) scale(0.82);
+  transform-origin: 45% 60%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v6 .np-mix-cover-ghost {
+  transform: translate3d(6.5%, 5.5%, 0) rotate(16deg) scale(0.66);
+  transform-origin: 60% 85%;
+}
+/* v7 · 交叉倾角 */
+.np-panel--info.np-mix-stack.np-mix-stack--v7 .np-cover {
+  transform: translate3d(-4%, -2%, 0) rotate(-18deg) scale(0.7);
+  transform-origin: 40% 60%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v7 .np-mix-cover-ghost {
+  transform: translate3d(4%, 2%, 0) rotate(18deg) scale(0.7);
+  transform-origin: 55% 80%;
+}
+/* v8 · 大角度对开 */
+.np-panel--info.np-mix-stack.np-mix-stack--v8 .np-cover {
+  transform: translate3d(-6%, -4%, 0) rotate(-20deg) scale(0.64);
+  transform-origin: 40% 60%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v8 .np-mix-cover-ghost {
+  transform: translate3d(6%, 4%, 0) rotate(20deg) scale(0.64);
+  transform-origin: 60% 85%;
+}
+/* v9 · 反向交叉 */
+.np-panel--info.np-mix-stack.np-mix-stack--v9 .np-cover {
+  transform: translate3d(-4%, -5%, 0) rotate(6deg) scale(0.72);
+  transform-origin: 45% 60%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v9 .np-mix-cover-ghost {
+  transform: translate3d(4%, 5%, 0) rotate(-6deg) scale(0.72);
+  transform-origin: 55% 80%;
+}
+/* v10 · 角落双叠 */
+.np-panel--info.np-mix-stack.np-mix-stack--v10 .np-cover {
+  transform: translate3d(-5%, -5%, 0) rotate(-4deg) scale(0.76);
+  transform-origin: 45% 60%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v10 .np-mix-cover-ghost {
+  transform: translate3d(5%, 5%, 0) rotate(4deg) scale(0.76);
+  transform-origin: 55% 80%;
+}
+/* v11 · 侧向反向 */
+.np-panel--info.np-mix-stack.np-mix-stack--v11 .np-cover {
+  transform: translate3d(-6%, 2%, 0) rotate(-16deg) scale(0.68);
+  transform-origin: 40% 60%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v11 .np-mix-cover-ghost {
+  transform: translate3d(6%, -2%, 0) rotate(16deg) scale(0.68);
+  transform-origin: 60% 80%;
+}
+/* v12 · 水平双叠 */
+.np-panel--info.np-mix-stack.np-mix-stack--v12 .np-cover {
+  transform: translate3d(-7%, 0%, 0) rotate(-1deg) scale(0.76);
+  transform-origin: 45% 60%;
+}
+.np-panel--info.np-mix-stack.np-mix-stack--v12 .np-mix-cover-ghost {
+  transform: translate3d(7%, 0%, 0) rotate(1deg) scale(0.76);
+  transform-origin: 55% 80%;
+}
+
+/* 双标题叠加层：原曲名 → 下一首曲名；歌手/专辑在过渡期间让位隐藏 */
+.np-text { position: relative; }
+.np-text > .np-title,
+.np-text > .np-artist,
+.np-text > .np-album {
+  transition: opacity 160ms var(--ease-standard),
+              transform 320ms var(--md-sys-motion-spring-fast-spatial);
+}
+.np-mix-titles {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 2px;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, 10px, 0);
+  /* 文字入场用 spatial spring；透明度变化用 effects spring（无过冲） */
+  transition: opacity 180ms var(--md-sys-motion-spring-default-effects),
+              transform 460ms var(--md-sys-motion-spring-default-spatial);
+}
+.np-panel--info.np-mix-active .np-mix-titles {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+}
+.np-mix-title {
+  margin: 0;
+  max-width: 100%;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* M3E typescale：出曲 titleMedium/onSurfaceVariant 弱化，入曲 titleLarge Emphasized 强调 */
+.np-mix-title--out {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--md-on-surface-variant);
+}
+.np-mix-title--in {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.1px;
+  color: var(--md-on-surface);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.np-mix-title-arrow {
+  font-size: 18px;
+  line-height: 1;
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 18;
+  color: var(--md-primary);
+  flex: none;
+}
+.np-mix-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 共享元素交接时克隆出来的曲名（fixed 定位后平移到主标题位置） */
+.np-mix-title--handoff-clone {
+  display: block;
+  max-width: 100%;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  will-change: transform;
+}
+.np-panel--info.np-mix-active .np-text > .np-title,
+.np-panel--info.np-mix-active .np-text > .np-artist,
+.np-panel--info.np-mix-active .np-text > .np-album {
+  opacity: 0 !important;
+  pointer-events: none;
+}
+
+/* 进度条过渡柔光：Apple Music「智能混音」式的整条胶囊辉光。
+ * 整条 track 铺一层柔和外发光，填充段更亮；不做变粗、不做来回扫光。 */
+.np-progress-bar.is-mixing .np-progress-track {
+  box-shadow:
+    0 0 8px color-mix(in srgb, var(--md-primary) 42%, transparent),
+    0 0 20px color-mix(in srgb, var(--md-primary) 24%, transparent);
+}
+.np-progress-bar.is-mixing .np-progress-fill {
+  background: color-mix(in srgb, var(--md-primary) 62%, #fff);
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--md-primary) 55%, transparent));
+}
+.np-progress-bar.is-mixing .np-progress-thumb {
+  background: color-mix(in srgb, var(--md-primary) 62%, #fff);
+  box-shadow: 0 0 6px 2px color-mix(in srgb, var(--md-primary) 40%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .np-mix-cover-ghost,
+  .np-panel--info.np-mix-stack .np-cover,
+  .np-panel--info.np-mix-stack .np-mix-cover-ghost { transform: none; }
+  .np-panel--info.np-mix-stack .np-mix-cover-ghost { display: none; }
 }
 .np-time-row {
   display: grid;
@@ -12854,6 +13101,12 @@ body.yr-story-open .content-pane { overflow: hidden; }
   margin: 0 0 12px;
 }
 .ym-mix-detail-actions { display: flex; gap: 10px; }
+.ym-mix-detail-automix-hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--md-on-surface-variant);
+}
 
 
 .page-title-with-badge {

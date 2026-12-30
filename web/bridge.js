@@ -12,6 +12,7 @@
   const IPC_BUSY_IGNORE = new Set([
     'open_folder_dialog', 'pick_cache_folder', 'pick_artist_image', 'pick_tag_editor_path',
     'renderer_ready',
+    'get_automix_mix',
     'cast_discover', 'cast_connect', 'cast_disconnect',
   ]);
 

@@ -24,6 +24,8 @@ const APPLE_MUSIC_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15';
 const STOREFRONTS = ['us', 'jp', 'cn', 'hk', 'tw'];
 const MISS_BACKOFF_MS = 60 * 1000;
+const MAX_MEM_ENTRIES = 64;      // 内存里的 Apple 分析近缓存上限；完整结果仍在磁盘缓存
+const MAX_MISS_ENTRIES = 256;    // 未命中 backoff 记录上限，防止长会话无限堆积
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
 const HTTP_TIMEOUT_MS = 7000;
 const SEARCH_LIMIT = 25;
@@ -402,13 +404,33 @@ class AppleAutoMixSource {
     } catch (_) {}
   }
 
+  _memSet(key, payload) {
+    this._mem.delete(key);
+    this._mem.set(key, payload);
+    while (this._mem.size > MAX_MEM_ENTRIES) {
+      this._mem.delete(this._mem.keys().next().value);
+    }
+  }
+
+  _missSet(key) {
+    this._missUntil.set(key, Date.now() + MISS_BACKOFF_MS);
+    // 顺手清掉已过期的 backoff，再按上限淘汰最旧的，避免长会话持续堆积
+    const now = Date.now();
+    for (const [k, until] of this._missUntil) {
+      if (until <= now) this._missUntil.delete(k);
+    }
+    while (this._missUntil.size > MAX_MISS_ENTRIES) {
+      this._missUntil.delete(this._missUntil.keys().next().value);
+    }
+  }
+
   /** 内存缓存命中则同步返回（bridge 可以先查再 await）。 */
   peek(meta) {
     if (!meta || !meta.title) return null;
     const key = this._metaKey(meta);
     if (this._mem.has(key)) return this._mem.get(key);
     const disk = this._readCache(key);
-    if (disk) { this._mem.set(key, disk); return disk; }
+    if (disk) { this._memSet(key, disk); return disk; }
     return null;
   }
 
@@ -426,15 +448,15 @@ class AppleAutoMixSource {
     if (this._inflight.has(key)) return this._inflight.get(key);
     const p = this._resolveUncached(meta, key).then((payload) => {
       if (payload) {
-        this._mem.set(key, payload);
+        this._memSet(key, payload);
         this._missUntil.delete(key);
         this._writeCache(key, payload);
       } else {
-        this._missUntil.set(key, Date.now() + MISS_BACKOFF_MS);
+        this._missSet(key);
       }
       return payload;
     }).catch((e) => {
-      this._missUntil.set(key, Date.now() + MISS_BACKOFF_MS);
+      this._missSet(key);
       this._log('[apple-autmix] resolve failed: ' + ((e && e.message) || e));
       return null;
     }).finally(() => { this._inflight.delete(key); });

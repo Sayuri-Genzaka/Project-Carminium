@@ -14,9 +14,14 @@
   let _heroTookExplore = false;
   let _heroTookRecs = 0;
   let _heroTookLeadMix = false;
+  let _automixMix = null;
+  let _automixLoadToken = 0;
 
+  var MIN_AUTOMIX_TRACKS = 6;
 
   page.render = function (container, params) {
+    _automixLoadToken++;
+    _automixMix = null;
     if (params && params.mix_detail) {
       _renderMixDetail(container, params);
       return;
@@ -109,6 +114,15 @@
           <div class="ym-hero" id="ym-hero"></div>
         </section>
 
+        <!-- 与 AutoMix 契合：异步后台规划，拿到足够候选后才显示，不拖慢首屏 -->
+        <section class="ym-section" id="ym-automix-section" style="display:none">
+          <div class="section-heading">
+            <span class="section-title" data-i18n="yourMix.automixFit">与 AutoMix 契合</span>
+            <span class="section-count" data-i18n="yourMix.automixFitDesc"></span>
+          </div>
+          ${_railHTML('ym-automix-rail')}
+        </section>
+
         <!-- 每日合集 -->
         <section class="ym-section" id="ym-daily-mix-section">
           <div class="section-heading">
@@ -156,7 +170,7 @@
       </div>
     `;
 
-    ['ym-mix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(_initRail);
+    ['ym-mix-rail', 'ym-automix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(_initRail);
 
     _renderGreeting();
     _initSearch();
@@ -167,6 +181,7 @@
     }
 
     _loadData();
+    _loadAutomixMix();
   };
 
 
@@ -317,9 +332,77 @@
   function _tintAll() {
     if (!window.CardColor) return;
     var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-    ['ym-hero', 'ym-mix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(function (id) {
+    ['ym-hero', 'ym-mix-rail', 'ym-automix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(function (id) {
       window.CardColor.tintCards(document.getElementById(id), isDark);
     });
+  }
+
+  function _loadAutomixMix() {
+    var token = _automixLoadToken;
+    App.utils.call('get_automix_mix').then(function (raw) {
+      if (token !== _automixLoadToken) return;
+      var data = raw;
+      try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (_) { data = null; }
+      if (!data || !Array.isArray(data.tracks) || data.tracks.length < MIN_AUTOMIX_TRACKS) {
+        _hideSection('ym-automix-section');
+        return;
+      }
+      _automixMix = {
+        id: 'automix-fit',
+        type: 'automix',
+        name: App.i18n.t('yourMix.automixFit'),
+        subtitle: App.i18n.t('yourMix.automixFitDesc'),
+        tracks: data.tracks,
+        meta: data.meta || null
+      };
+      _renderAutomixSection();
+    }).catch(function (e) {
+      console.warn('[your_mix] automix mix load failed:', e);
+    });
+  }
+
+  function _renderAutomixSection() {
+    var rail = document.getElementById('ym-automix-rail');
+    var section = document.getElementById('ym-automix-section');
+    if (!rail || !section || !_automixMix || !_automixMix.tracks.length) return;
+    rail.innerHTML = '';
+    rail.appendChild(_buildMixCard(_mixPick(_automixMix)));
+    section.style.display = '';
+    if (window.CardColor) {
+      window.CardColor.tintCards(rail, document.documentElement.getAttribute('data-theme') === 'dark');
+    }
+    _syncRail('ym-automix-rail');
+  }
+
+  // 与 AutoMix 契合的歌单开 AutoMix 播放才有意义：未开启时先走官方 set_automix
+  // （player 会同步通知 audio_engine 并持久化设置），再发起播放，并用 toast 告知。
+  function _withAutoMixEnabled(cb) {
+    var fallback = function () { try { cb(); } catch (_) {} };
+    App.utils.call('get_automix').then(function (enabled) {
+      if (enabled) { cb(); return; }
+      return App.utils.call('set_automix', true).then(function () {
+        if (App.utils.toast) App.utils.toast(App.i18n.t('yourMix.automixToastEnabled'));
+        cb();
+      });
+    }).catch(fallback);
+  }
+
+  function _playMixTracks(mix, shuffle) {
+    var tracks = (mix && mix.tracks) || [];
+    if (!tracks.length) return;
+    var play = function () {
+      var list = tracks;
+      if (shuffle) {
+        list = tracks.slice();
+        for (var i = list.length - 1; i > 0; i--) {
+          var j = Math.floor(Math.random() * (i + 1));
+          var tmp = list[i]; list[i] = list[j]; list[j] = tmp;
+        }
+      }
+      App.backend.play_from_list(JSON.stringify(list), 0);
+    };
+    if (mix.type === 'automix') _withAutoMixEnabled(play);
+    else play();
   }
 
 
@@ -339,6 +422,7 @@
     album:   { icon: 'album', label: 'yourMix.typeAlbum' },
     explore: { icon: 'auto_awesome', label: 'yourMix.exploreBadge' },
     recommend: { icon: 'insights', label: 'yourMix.recommendBadge' },
+    automix: { icon: 'graphic_eq', label: 'yourMix.automixBadge' },
   };
 
   function _coverUrlsFromTracks(tracks, size) {
@@ -494,7 +578,7 @@
 
     var play = function (e) {
       e.stopPropagation();
-      if (tracks.length > 0) App.backend.play_from_list(JSON.stringify(tracks), 0);
+      _playMixTracks(pick, false);
     };
     card.querySelector('.ym-card-play').addEventListener('click', play);
 
@@ -581,10 +665,29 @@
       return;
     }
 
+    if (mix.type === 'automix') {
+      // 主风格标签（最多 2 个）直接作为副标题前缀，让用户一眼看出这张歌单的风格主轴。
+      var tags = (mix.meta && Array.isArray(mix.meta.styleTags)) ? mix.meta.styleTags.slice(0, 2) : [];
+      var tagLabels = tags.map(function (fam) {
+        var key = 'yourMix.g.' + fam;
+        var label = App.i18n.t(key);
+        return label && label !== key ? label : fam;
+      }).filter(Boolean);
+      mix = Object.assign({}, mix, {
+        name: App.i18n.t('yourMix.automixFit'),
+        subtitle: tagLabels.length ? tagLabels.join(' · ') : App.i18n.t('yourMix.automixFitDesc')
+      });
+    }
     var tracks = mix.tracks || [];
     var cfg = _mixTypeConfig[mix.type] || { icon: 'auto_awesome', label: 'yourMix.exploreBadge' };
     var coverHTML = _buildMixArt(mix, 384);
     var detailSub = (mix.subtitle ? mix.subtitle + ' · ' : '') + App.i18n.t('music.trackCount', { count: tracks.length });
+    if (mix.type === 'automix' && mix.meta && Number(mix.meta.transitionLinks) > 0) {
+      detailSub += ' · ' + App.i18n.t('yourMix.automixPairStat', {
+        matched: Number(mix.meta.beatMatchedLinks) || 0,
+        total: Number(mix.meta.transitionLinks)
+      });
+    }
 
     container.innerHTML = `
       <div class="ym-mix-detail-page">
@@ -607,6 +710,7 @@
                 <span class="material-symbols-rounded">shuffle</span>${App.i18n.t('yourMix.shuffle')}
               </button>
             </div>
+            ${mix.type === 'automix' ? `<p class="ym-mix-detail-automix-hint">${App.utils.esc(App.i18n.t('yourMix.automixPlayHint'))}</p>` : ''}
           </div>
         </div>
         <div class="playlist-search-wrapper">
@@ -633,20 +737,11 @@
     });
 
     document.getElementById('ym-mix-detail-play').addEventListener('click', function () {
-      if (tracks.length > 0) {
-        App.backend.play_from_list(JSON.stringify(tracks), 0);
-      }
+      _playMixTracks(mix, false);
     });
 
     document.getElementById('ym-mix-detail-shuffle').addEventListener('click', function () {
-      if (tracks.length > 0) {
-        var shuffled = tracks.slice();
-        for (var i = shuffled.length - 1; i > 0; i--) {
-          var j = Math.floor(Math.random() * (i + 1));
-          var tmp = shuffled[i]; shuffled[i] = shuffled[j]; shuffled[j] = tmp;
-        }
-        App.backend.play_from_list(JSON.stringify(shuffled), 0);
-      }
+      _playMixTracks(mix, true);
     });
 
     _renderDetailList(tracks, '');
@@ -902,6 +997,7 @@
   }
 
   page.releaseMemory = function () {
+    _automixLoadToken++;
     if (_historyRefreshTimer) {
       clearTimeout(_historyRefreshTimer);
       _historyRefreshTimer = 0;

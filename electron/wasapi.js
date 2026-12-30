@@ -97,8 +97,7 @@ function _loadDll() {
   // 架构不一致的候选直接跳过：macOS 上残留的 x86_64 dylib 在 Apple Silicon（arm64）
   // 进程里 koffi.load 必然失败，不能让它挡住同目录里真正可用的 arm64 库。
   const expectedArch = processArch();
-  let libPath = null;
-  let bestMtime = -1;
+  const found = [];
   const searched = [];
   const mismatched = [];
   for (const c of candidates) {
@@ -112,10 +111,9 @@ function _loadDll() {
       mismatched.push({ path: realPath, archs });
       continue;
     }
-    const mt = st.mtimeMs || 0;
-    if (mt > bestMtime) { bestMtime = mt; libPath = realPath; }
+    found.push({ path: realPath, mtime: st.mtimeMs || 0 });
   }
-  if (!libPath) {
+  if (!found.length) {
     if (!_loadErrorLogged) {
       _loadErrorLogged = true;
       if (mismatched.length) {
@@ -135,13 +133,7 @@ function _loadDll() {
       expectedArch + '): ' +
       mismatched.map((m) => m.path + ' [' + m.archs.join(',') + ']').join('; '));
   }
-
-  try {
-    _lib = koffi.load(libPath);
-  } catch (e) {
-    console.error('[wasapi] Failed to load native library', LIB_NAME, ':', e.message);
-    return false;
-  }
+  found.sort((a, b) => b.mtime - a.mtime);
 
   const decls = [
     ['ca_init',                    'int32  ca_init(int32 share_mode, int32 device_index, uint32 sample_rate, uint16 channels, uint32 ring_bytes)'],
@@ -164,31 +156,50 @@ function _loadDll() {
     ['ca_probe_audio',             'int32  ca_probe_audio(const char *path, uint8 *out, uint32 cap)'],
   ];
 
-  try {
-    for (const [name, sig] of decls) {
-      _f[name] = _lib.func(sig);
+  // 依次尝试按 mtime 倒序排列的候选：某个 DLL 缺必需符号时继续回退到下一个，
+  // 不让一个过期/异构的 DLL 把整条原生链路判死（历史版本曾导出完全不同的符号集）。
+  const failures = [];
+  for (const cand of found) {
+    let lib = null;
+    let f = {};
+    try {
+      lib = koffi.load(cand.path);
+      for (const [name, sig] of decls) {
+        f[name] = lib.func(sig);
+      }
+    } catch (e) {
+      failures.push({ path: cand.path, message: e.message });
+      continue;
     }
-  } catch (e) {
-    console.error('[wasapi] Failed to declare native function:', e.message);
-    _lib = null;
-    _f = {};
-    return false;
+    _lib = lib;
+    _f = f;
+
+    // 可选导出（新增能力）：旧版 DLL 没有这些符号时只是不启用对应原生路径，不能影响音频主链路
+    const optionalDecls = [
+      ['ca_lyrics_open',        'uint64 ca_lyrics_open(uint8 *text, uint32 len)'],
+      ['ca_lyrics_close',       'void   ca_lyrics_close(uint64 handle)'],
+      ['ca_lyrics_count',       'uint32 ca_lyrics_count(uint64 handle)'],
+      ['ca_lyrics_meta',        'int32  ca_lyrics_meta(uint64 handle)'],
+      ['ca_lyrics_index_at',    'int32  ca_lyrics_index_at(uint64 handle, int64 position_ms)'],
+      ['ca_lyrics_window_json', 'int32  ca_lyrics_window_json(uint64 handle, int32 start, int32 count, uint8 *out, uint32 cap)'],
+    ];
+    for (const [name, sig] of optionalDecls) {
+      try { _f[name] = _lib.func(sig); } catch { _f[name] = undefined; }
+    }
+
+    if (failures.length) {
+      console.warn('[wasapi] Skipped unusable native library candidate(s): ' +
+        failures.map((x) => x.path + ' (' + x.message + ')').join('; ') +
+        ' — using ' + cand.path);
+    }
+    return true;
   }
 
-  // 可选导出（新增能力）：旧版 DLL 没有这些符号时只是不启用对应原生路径，不能影响音频主链路
-  const optionalDecls = [
-    ['ca_lyrics_open',        'uint64 ca_lyrics_open(uint8 *text, uint32 len)'],
-    ['ca_lyrics_close',       'void   ca_lyrics_close(uint64 handle)'],
-    ['ca_lyrics_count',       'uint32 ca_lyrics_count(uint64 handle)'],
-    ['ca_lyrics_meta',        'int32  ca_lyrics_meta(uint64 handle)'],
-    ['ca_lyrics_index_at',    'int32  ca_lyrics_index_at(uint64 handle, int64 position_ms)'],
-    ['ca_lyrics_window_json', 'int32  ca_lyrics_window_json(uint64 handle, int32 start, int32 count, uint8 *out, uint32 cap)'],
-  ];
-  for (const [name, sig] of optionalDecls) {
-    try { _f[name] = _lib.func(sig); } catch { _f[name] = undefined; }
-  }
-
-  return true;
+  console.error('[wasapi] Failed to load native library ' + LIB_NAME + ': ' +
+    failures.map((x) => x.path + ' (' + x.message + ')').join('; '));
+  _lib = null;
+  _f = {};
+  return false;
 }
 
 // 安全停止原生输出：库未加载／架构不匹配／符号缺失时安静返回，

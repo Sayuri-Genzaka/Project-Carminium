@@ -842,7 +842,11 @@
       App.state.repeat = state.repeat || 'off';
 
       // 过渡蒙层是成对的（start 藏 / complete 收），后台收不到 complete 就会卡住。
-      if (App.nowPlaying.showTransition) App.nowPlaying.showTransition(false);
+      // 但窗口只是失焦再回来（blur→focus）时 crossfade 可能正在进行，不能把叠层封面直接收掉。
+      if (App.nowPlaying.showTransition &&
+          !(_audioEngine && _audioEngine._crossfadeActive) && !_crossfadeSwitchPending) {
+        App.nowPlaying.showTransition(false);
+      }
       if (App.nowPlaying.setTrackInfoHidden) App.nowPlaying.setTrackInfoHidden(false);
 
       // 只在界面确实显示着另一首时才重绘：updateTrack 会重建歌词 DOM，
@@ -1166,7 +1170,8 @@
       _gaplessSwitchPending = false;
       _crossfadeSwitchPending = false;
       _skipNextTrackGlitch = false;
-      App.nowPlaying.clearTransitionPoint();
+      // 共享元素交接（封面滑入主位 / 曲名平移落位）要用到当前叠加层，先保留视觉，交给 updateTrack 收尾
+      App.nowPlaying.clearTransitionPoint({ keepVisual: true });
       _applyTrackSoon(track, { mixHandoff: true });
       return;
     }
@@ -3232,6 +3237,8 @@
     }
     _nextProfileId = track.id;
     _nextTrackMeta = _trackMetaOf(track);
+    // 过渡视觉（双标题/双封面）需要提前知道下一首是谁：队列顺序没同步到时用它兜底
+    if (App.state) App.state.nextTrackMeta = Object.assign({ id: track.id, has_cover: !!track.has_cover }, _nextTrackMeta);
     _nextProfile = null;
     if (_isShortOrExternalMeta(_nextTrackMeta)) {
       _nextProfileToken++;
@@ -3296,7 +3303,8 @@
     var curDuration = _audioEngine._currentDurationMs ||
       (_currentProfile && _currentProfile.durationMs) || 0;
     if (plan.transitionStartMs >= 0 && curDuration > 0) {
-      App.nowPlaying.setTransitionPoint(plan.transitionStartMs, curDuration, plan.crossfadeDurationMs || plan.durationMs);
+      App.nowPlaying.setTransitionPoint(plan.transitionStartMs, curDuration,
+        plan.crossfadeDurationMs || plan.durationMs, plan.incomingStartMs || 0);
     } else {
       App.nowPlaying.clearTransitionPoint();
     }

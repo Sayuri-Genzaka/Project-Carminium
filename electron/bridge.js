@@ -2483,6 +2483,64 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('get_similar_recommendations', () => {
       return this._queryLibrary('similar_recommendations', () => this._lib.getSimilarRecommendations());
     });
+    ipcMain.handle('get_automix_mix', async () => {
+      this._ensureAutoMixInfra();
+      if (!this._lib || !this._lib._db) return _dump({ tracks: [], meta: null });
+      try {
+        if (!this._automixMixService) {
+          const { AutomixMixService } = require('./automix_mix_service');
+          this._automixMixService = new AutomixMixService({
+            dataDir: app.getPath('userData'),
+            db: this._lib._db,
+            getExcludeIds: () => {
+              try { return Array.from(this._lib._getDuplicateSubsonicIds()); } catch (_) { return []; }
+            },
+            profileVersion: PROFILE_VERSION,
+          });
+        }
+        const res = await this._automixMixService.getResult();
+        const orderedIds = (res && res.orderedIds) || [];
+        const lib = this._lib;
+        let rows = [];
+        for (let i = 0; i < orderedIds.length; i += 900) {
+          const slice = orderedIds.slice(i, i + 900);
+          const ph = slice.map(() => '?').join(',');
+          rows = rows.concat(lib._db.prepare(`SELECT ${lib._lightCols('tracks')} FROM tracks WHERE id IN (${ph})`).all(...slice));
+        }
+        const deduped = typeof lib._dedupeTracks === 'function' ? lib._dedupeTracks(rows) : rows;
+        const byId = new Map(deduped.map((t) => [t.id, t]));
+        let linkMap = null;
+        try { linkMap = lib._artistLinkMap(); } catch (_) { }
+        const tracks = [];
+        const seen = new Set();
+        for (const id of orderedIds) {
+          const t = byId.get(id);
+          if (!t || seen.has(t.id)) continue;
+          seen.add(t.id);
+          if (typeof lib._decorateTrack === 'function') lib._decorateTrack(t, linkMap);
+          if (typeof lib._splitArtists === 'function') t.artists = lib._splitArtists(t.artist);
+          if (res.scores && res.scores[id] != null) t.automix_fit = res.scores[id];
+          tracks.push(t);
+        }
+        return _dump({
+          tracks,
+          meta: {
+            total: tracks.length,
+            beatMatchedLinks: Number(res.beatMatchedLinks) || 0,
+            transitionLinks: Number(res.transitionLinks) || 0,
+            analyzedCount: Number(res.analyzedCount) || 0,
+            poolCount: Number(res.poolCount) || 0,
+            totalCandidates: Number(res.totalCandidates) || 0,
+            avgStyleSim: Number(res.avgStyleSim) || 0,
+            styleTags: Array.isArray(res.styleTags) ? res.styleTags : [],
+            fromCache: !!res.fromCache,
+          },
+        });
+      } catch (e) {
+        console.warn('[bridge] get_automix_mix failed:', e && e.message);
+        return _dump({ tracks: [], meta: null });
+      }
+    });
     ipcMain.handle('get_roam_tracks', (_e, optsJson) => {
       let opts = {};
       try { opts = JSON.parse(optsJson || '{}') || {}; } catch { opts = {}; }

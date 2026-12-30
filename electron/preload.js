@@ -29,6 +29,7 @@ const BUSY_IPC_IGNORE = new Set([
   // 后台 AutoMix 规划（worker_thread）：纯预热，不打扰界面
   'plan_automix_transition',
   'plan_automix_transitions',
+  'get_automix_mix',
   'cancel_automix_plan',
   'compute_color_theme',
   'cancel_color_theme',
