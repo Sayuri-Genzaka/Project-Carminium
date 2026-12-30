@@ -18,7 +18,7 @@
     "install:win": "npm install && npm run rebuild",
     "build:native": "cd native && zig build copy -Doptimize=ReleaseFast",
     "build:native:linux": "cd native && zig build copy -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu",
-    "build:native:mac": "cd native && zig build copy -Doptimize=ReleaseFast -Dmacos-sdk=\"$(xcrun --show-sdk-path)\"",
+    "build:native:mac": "node scripts/build-native-mac.js",
     "build": "node scripts/sync-version.js && electron-builder --win",
     "build:dir": "node scripts/sync-version.js && electron-builder --win --dir",
     "build:portable": "node scripts/sync-version.js && electron-builder --win portable",

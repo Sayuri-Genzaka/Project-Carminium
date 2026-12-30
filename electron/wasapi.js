@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const { DecoderPool } = require('./decoder_pool');
 const binMirror = require('./bin_mirror');
+const { detectBinaryArchs, processArch } = require('./native_arch');
 
 const SHARE_SHARED = 0;
 const SHARE_EXCLUSIVE = 1;
@@ -49,21 +50,43 @@ function _loadDll() {
 
   // 多个候选都存在时选最新的那个：`zig build copy`（平台子目录）与 `copy-legacy`（根目录）
   // 谁没被运行中的实例锁住就会更新谁，按修改时间选可避免加载到旧的 DLL（缺少新导出的能力）。
+  // 架构不一致的候选直接跳过：macOS 上残留的 x86_64 dylib 在 Apple Silicon（arm64）
+  // 进程里 koffi.load 必然失败，不能让它挡住同目录里真正可用的 arm64 库。
+  const expectedArch = processArch();
   let libPath = null;
   let bestMtime = -1;
   const searched = [];
+  const mismatched = [];
   for (const c of candidates) {
     const realPath = _resolveRealPath(c);
     searched.push(realPath);
     let st;
     try { st = fs.statSync(realPath); } catch { continue; }
     if (!st.isFile()) continue;
+    const archs = detectBinaryArchs(realPath);
+    if (archs.length && expectedArch && !archs.includes(expectedArch)) {
+      mismatched.push({ path: realPath, archs });
+      continue;
+    }
     const mt = st.mtimeMs || 0;
     if (mt > bestMtime) { bestMtime = mt; libPath = realPath; }
   }
   if (!libPath) {
-    console.error('[wasapi] Native library not found:', LIB_NAME, '. Searched:', searched);
+    if (mismatched.length) {
+      console.error('[wasapi] Native library architecture mismatch — process=' + expectedArch +
+        ', candidate(s): ' +
+        mismatched.map((m) => m.path + ' [' + m.archs.join(',') + ']').join('; ') +
+        '. Rebuild it for ' + expectedArch +
+        (IS_MAC ? ' (run `npm run build:native:mac`)' : '') + '.');
+    } else {
+      console.error('[wasapi] Native library not found:', LIB_NAME, '. Searched:', searched);
+    }
     return false;
+  }
+  if (mismatched.length) {
+    console.warn('[wasapi] Ignoring native library with mismatched architecture (' +
+      expectedArch + '): ' +
+      mismatched.map((m) => m.path + ' [' + m.archs.join(',') + ']').join('; '));
   }
 
   try {
@@ -119,6 +142,13 @@ function _loadDll() {
   }
 
   return true;
+}
+
+// 安全停止原生输出：库未加载／架构不匹配／符号缺失时安静返回，
+// 不要在暂停、停止、拖动进度或退出流程里抛 `_f.ca_stop is not a function`。
+function _stopNative() {
+  if (!_loadDll() || typeof _f.ca_stop !== 'function') return;
+  try { _f.ca_stop(); } catch { /* 忽略 */ }
 }
 
 // 原生轻量容器探测（Zig）：免 ffprobe 进程，返回 { codec, sampleRate, channels, bits, bitrate, durationMs }
@@ -1022,7 +1052,7 @@ class NativeRenderer extends EventEmitter {
   async pause() {
     if (!this._playing) return;
     this._cancelPreroll();
-    if (!this._dummyMode) _f.ca_stop();
+    if (!this._dummyMode) _stopNative();
     this._resumePositionMs = this._currentPositionMs();
     // 保留解码器：渲染侧环形缓冲里还有暂停前解好的 PCM，恢复时可直接续播；
     // 暂停期间 worklet 不消费，环形缓冲填满后触发 flow_pause，ffmpeg 自行停住。
@@ -1033,7 +1063,7 @@ class NativeRenderer extends EventEmitter {
 
   async stop() {
     this._cancelPreroll();
-    if (!this._dummyMode) _f.ca_stop();
+    if (!this._dummyMode) _stopNative();
     this._playing = false;
     this._paused = false;
     this._resumePositionMs = null;
@@ -1060,7 +1090,7 @@ class NativeRenderer extends EventEmitter {
     const wasPlaying = this._playing;
 
     this._cancelPreroll();
-    if (!this._dummyMode) _f.ca_stop();
+    if (!this._dummyMode) _stopNative();
     if (this._decoder) {
       this._decoder.stopRole('main');
       this._decoder.stopRole('vocal');

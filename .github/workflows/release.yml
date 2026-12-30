@@ -859,6 +859,19 @@ jobs:
             echo "${name}: ${count} copy/copies in Resources"
             test "${count}" -ge 1 || { echo "::error::${name} missing from the .app"; exit 1; }
           done
+          # Every bundled carminium_audio.dylib (extraResources + app.asar.unpacked)
+          # must match this build's architecture. A wrong-arch dylib (e.g. x86_64
+          # inside the arm64 app) makes koffi.load/dlopen fail at runtime on the
+          # matching Mac, so the app silently drops to Web Audio and throws on exit.
+          find "${res}" -name 'carminium_audio.dylib' -type f -print > /tmp/carminium-bundled-dylibs.txt
+          while IFS= read -r p; do
+            a=$(lipo -archs "${p}")
+            echo "bundled dylib archs: ${p} -> ${a}"
+            [[ "${a}" == *"${{ matrix.expected-arch }}"* ]] || {
+              echo "::error::bundled dylib ${p} is not ${{ matrix.expected-arch }} (archs: ${a})"
+              exit 1
+            }
+          done < /tmp/carminium-bundled-dylibs.txt
           find "${res}" -name ffmpeg -type f -print > /tmp/carminium-ffmpeg-paths.txt
           ffmpegPath=""
           while IFS= read -r p; do
