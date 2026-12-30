@@ -1,7 +1,7 @@
 'use strict';
 
 const koffi = require('koffi');
-const { execSync, execFile } = require('child_process');
+const { execSync, execFile, execFileSync } = require('child_process');
 const { EventEmitter } = require('events');
 const fs = require('fs');
 const path = require('path');
@@ -30,6 +30,50 @@ function _resolveRealPath(p) {
 let _lib = null;
 let _f = {};
 let _nativeInitFailed = false;
+let _loadErrorLogged = false;
+
+function _ensureExecutable(binPath) {
+  if (IS_WIN || !binPath || binPath === 'ffmpeg' || binPath === 'ffprobe') return binPath;
+  try {
+    fs.accessSync(binPath, fs.constants.X_OK);
+  } catch {
+    try { fs.chmodSync(binPath, 0o755); } catch { /* 忽略只读目录等权限限制 */ }
+  }
+  return binPath;
+}
+
+const _runnableBinCache = new Map();
+
+// 校验候选二进制文件是否真能在当前机器上运行：
+// 1. 非 Windows 上若缺失 +x 权限先尝试自愈 chmod 0755；
+// 2. 若 Mach-O/ELF 架构与当前进程不一致（例如仓库内 x86_64 的 ffmpeg 在未装 Rosetta 2
+//    的 Apple Silicon 上运行会报 EBADARCH/-86），做一次轻量 `-version` 探测；不可运行则
+//    跳过该候选，继续回退到 Homebrew/系统 PATH 或浏览器原生解码。
+function _isRunnableBinary(binPath) {
+  if (!binPath || !fs.existsSync(binPath)) return false;
+  _ensureExecutable(binPath);
+  if (IS_WIN) return true;
+  if (_runnableBinCache.has(binPath)) return _runnableBinCache.get(binPath);
+  let ok = true;
+  try {
+    fs.accessSync(binPath, fs.constants.X_OK);
+    const expectedArch = processArch();
+    const archs = detectBinaryArchs(binPath);
+    if (archs.length && expectedArch && !archs.includes(expectedArch)) {
+      try {
+        execFileSync(binPath, ['-version'], { stdio: 'ignore', timeout: 3000 });
+      } catch (e) {
+        ok = false;
+        console.warn('[wasapi] Skipping incompatible binary ' + binPath +
+          ' [' + archs.join(',') + '] on ' + expectedArch + ': ' + (e && e.message || e));
+      }
+    }
+  } catch {
+    ok = false;
+  }
+  _runnableBinCache.set(binPath, ok);
+  return ok;
+}
 
 function _loadDll() {
   if (_lib) return true;
@@ -72,14 +116,17 @@ function _loadDll() {
     if (mt > bestMtime) { bestMtime = mt; libPath = realPath; }
   }
   if (!libPath) {
-    if (mismatched.length) {
-      console.error('[wasapi] Native library architecture mismatch — process=' + expectedArch +
-        ', candidate(s): ' +
-        mismatched.map((m) => m.path + ' [' + m.archs.join(',') + ']').join('; ') +
-        '. Rebuild it for ' + expectedArch +
-        (IS_MAC ? ' (run `npm run build:native:mac`)' : '') + '.');
-    } else {
-      console.error('[wasapi] Native library not found:', LIB_NAME, '. Searched:', searched);
+    if (!_loadErrorLogged) {
+      _loadErrorLogged = true;
+      if (mismatched.length) {
+        console.error('[wasapi] Native library architecture mismatch — process=' + expectedArch +
+          ', candidate(s): ' +
+          mismatched.map((m) => m.path + ' [' + m.archs.join(',') + ']').join('; ') +
+          '. Rebuild it for ' + expectedArch +
+          (IS_MAC ? ' (run `npm run build:native:mac`)' : '') + '.');
+      } else {
+        console.error('[wasapi] Native library not found:', LIB_NAME, '. Searched:', searched);
+      }
     }
     return false;
   }
@@ -225,20 +272,22 @@ function _findFFmpeg() {
   // 便携版解包目录可能在运行中被另一个实例删掉，优先使用 userData 镜像
   binMirror.ensureMirror();
   const mirror = binMirror.mirrored(FFMPEG_NAME);
-  if (mirror) { _ffmpegPath = mirror; return mirror; }
+  if (mirror && _isRunnableBinary(mirror)) { _ffmpegPath = mirror; return _ffmpegPath; }
   if (_ffmpegPath && _ffmpegPath !== false && _ffmpegPath !== 'ffmpeg' &&
-      fs.existsSync(_ffmpegPath)) return _ffmpegPath;
+      _isRunnableBinary(_ffmpegPath)) return _ffmpegPath;
   _ffmpegPath = null;
   const bundled = path.join(__dirname, 'bin', PLATFORM_SUBDIR, FFMPEG_NAME);
   const bundledReal = _resolveRealPath(bundled);
-  if (fs.existsSync(bundledReal)) { _ffmpegPath = bundledReal; return _ffmpegPath; }
+  if (_isRunnableBinary(bundledReal)) { _ffmpegPath = bundledReal; return _ffmpegPath; }
   const bundledFlat = path.join(__dirname, 'bin', FFMPEG_NAME);
   const bundledFlatReal = _resolveRealPath(bundledFlat);
-  if (fs.existsSync(bundledFlatReal)) { _ffmpegPath = bundledFlatReal; return _ffmpegPath; }
+  if (_isRunnableBinary(bundledFlatReal)) { _ffmpegPath = bundledFlatReal; return _ffmpegPath; }
   const devBin = path.join(__dirname, '..', 'bin', PLATFORM_SUBDIR, FFMPEG_NAME);
-  if (fs.existsSync(devBin)) { _ffmpegPath = _resolveRealPath(devBin); return _ffmpegPath; }
+  const devBinReal = _resolveRealPath(devBin);
+  if (_isRunnableBinary(devBinReal)) { _ffmpegPath = devBinReal; return _ffmpegPath; }
   const devBinFlat = path.join(__dirname, '..', 'bin', FFMPEG_NAME);
-  if (fs.existsSync(devBinFlat)) { _ffmpegPath = _resolveRealPath(devBinFlat); return _ffmpegPath; }
+  const devBinFlatReal = _resolveRealPath(devBinFlat);
+  if (_isRunnableBinary(devBinFlatReal)) { _ffmpegPath = devBinFlatReal; return _ffmpegPath; }
   try {
     execSync(IS_WIN ? 'ffmpeg -version' : 'ffmpeg -version 2>/dev/null',
       { stdio: 'ignore', timeout: 5000 });
@@ -254,6 +303,7 @@ function _findFFmpeg() {
         path.join(process.env.LOCALAPPDATA || '', 'ffmpeg', 'bin', 'ffmpeg.exe'),
       ]
     : [
+        '/opt/homebrew/bin/ffmpeg',
         '/usr/bin/ffmpeg',
         '/usr/local/bin/ffmpeg',
         '/opt/ffmpeg/bin/ffmpeg',
@@ -261,7 +311,7 @@ function _findFFmpeg() {
         '/snap/bin/ffmpeg',
       ];
   for (const loc of locations) {
-    if (fs.existsSync(loc)) { _ffmpegPath = loc; return _ffmpegPath; }
+    if (_isRunnableBinary(loc)) { _ffmpegPath = loc; return _ffmpegPath; }
   }
   _ffmpegPath = false;
   console.error('[wasapi] No usable FFmpeg binary (unpack dir + userData mirror both missing)');
@@ -271,20 +321,22 @@ function _findFFmpeg() {
 function _findFFprobe() {
   binMirror.ensureMirror();
   const mirror = binMirror.mirrored(FFPROBE_NAME);
-  if (mirror) { _ffprobePath = mirror; return mirror; }
+  if (mirror && _isRunnableBinary(mirror)) { _ffprobePath = mirror; return _ffprobePath; }
   if (_ffprobePath && _ffprobePath !== false && _ffprobePath !== 'ffprobe' &&
-      fs.existsSync(_ffprobePath)) return _ffprobePath;
+      _isRunnableBinary(_ffprobePath)) return _ffprobePath;
   _ffprobePath = null;
   const bundled = path.join(__dirname, 'bin', PLATFORM_SUBDIR, FFPROBE_NAME);
   const bundledReal = _resolveRealPath(bundled);
-  if (fs.existsSync(bundledReal)) { _ffprobePath = bundledReal; return _ffprobePath; }
+  if (_isRunnableBinary(bundledReal)) { _ffprobePath = bundledReal; return _ffprobePath; }
   const bundledFlat = path.join(__dirname, 'bin', FFPROBE_NAME);
   const bundledFlatReal = _resolveRealPath(bundledFlat);
-  if (fs.existsSync(bundledFlatReal)) { _ffprobePath = bundledFlatReal; return _ffprobePath; }
+  if (_isRunnableBinary(bundledFlatReal)) { _ffprobePath = bundledFlatReal; return _ffprobePath; }
   const devBin = path.join(__dirname, '..', 'bin', PLATFORM_SUBDIR, FFPROBE_NAME);
-  if (fs.existsSync(devBin)) { _ffprobePath = _resolveRealPath(devBin); return _ffprobePath; }
+  const devBinReal = _resolveRealPath(devBin);
+  if (_isRunnableBinary(devBinReal)) { _ffprobePath = devBinReal; return _ffprobePath; }
   const devBinFlat = path.join(__dirname, '..', 'bin', FFPROBE_NAME);
-  if (fs.existsSync(devBinFlat)) { _ffprobePath = _resolveRealPath(devBinFlat); return _ffprobePath; }
+  const devBinFlatReal = _resolveRealPath(devBinFlat);
+  if (_isRunnableBinary(devBinFlatReal)) { _ffprobePath = devBinFlatReal; return _ffprobePath; }
   try {
     execSync(IS_WIN ? 'ffprobe -version' : 'ffprobe -version 2>/dev/null',
       { stdio: 'ignore', timeout: 5000 });
@@ -294,11 +346,12 @@ function _findFFprobe() {
   const ff = _findFFmpeg();
   if (ff && ff !== 'ffmpeg') {
     const probePath = path.join(path.dirname(ff), FFPROBE_NAME);
-    if (fs.existsSync(probePath)) { _ffprobePath = probePath; return _ffprobePath; }
+    if (_isRunnableBinary(probePath)) { _ffprobePath = probePath; return _ffprobePath; }
   }
 
   if (!IS_WIN) {
     const linuxLocations = [
+      '/opt/homebrew/bin/ffprobe',
       '/usr/bin/ffprobe',
       '/usr/local/bin/ffprobe',
       '/opt/ffmpeg/bin/ffprobe',
@@ -306,7 +359,7 @@ function _findFFprobe() {
       '/snap/bin/ffprobe',
     ];
     for (const loc of linuxLocations) {
-      if (fs.existsSync(loc)) { _ffprobePath = loc; return _ffprobePath; }
+      if (_isRunnableBinary(loc)) { _ffprobePath = loc; return _ffprobePath; }
     }
   }
   _ffprobePath = false;
@@ -401,6 +454,7 @@ class NativeRenderer extends EventEmitter {
     this._prerollTimer = null;
 
     this._dummyMode = false;
+    this._webAudioOutput = false;
     this._pushOverflowCount = 0;
 
     this._feeds = {
@@ -429,6 +483,7 @@ class NativeRenderer extends EventEmitter {
   }
 
   static resetNativeInitFailed() {
+    _loadErrorLogged = false;
     if (_nativeInitFailed) {
       _nativeInitFailed = false;
       console.log('[wasapi] Native init failure flag reset — will retry on next init()');
@@ -436,8 +491,17 @@ class NativeRenderer extends EventEmitter {
   }
 
   async init(opts = {}) {
-    if (!_loadDll()) throw new Error('carminium_audio native library not loaded: ' + LIB_NAME);
     if (this._initialized) await this.close();
+
+    if (!_loadDll()) {
+      // 原生库缺失或架构不匹配时，若已启用 Web Audio 引擎则自动回退为渲染侧直接出声，
+      // 保留完整解码、音效与进度链路，不阻塞播放。
+      if (this._webAudioEnabled) {
+        this._enterDummyMode(opts, { webAudioOutput: true });
+        return this._initInfo();
+      }
+      throw new Error('carminium_audio native library not loaded: ' + LIB_NAME);
+    }
 
     if (_nativeInitFailed) {
       this._enterDummyMode(opts);
@@ -495,11 +559,13 @@ class NativeRenderer extends EventEmitter {
       channels: this._channels,
       bitsPerSample: 32,
       shareMode: this._shareMode,
+      webAudioOutput: this._webAudioOutput,
     };
   }
 
-  _enterDummyMode(opts = {}) {
+  _enterDummyMode(opts = {}, extra = {}) {
     this._dummyMode = true;
+    this._webAudioOutput = !!(extra && extra.webAudioOutput);
     this._initialized = true;
     this._playing = false;
     this._paused = false;
@@ -519,8 +585,13 @@ class NativeRenderer extends EventEmitter {
       this._decoder.configure(this._sampleRate, this._channels);
     }
 
-    console.warn('[wasapi] Dummy mode active: sampleRate=' + this._sampleRate +
-      ', channels=' + this._channels + ' — audio output disabled');
+    if (this._webAudioOutput) {
+      console.warn('[wasapi] Native library unavailable — falling back to Web Audio direct output: sampleRate=' +
+        this._sampleRate + ', channels=' + this._channels);
+    } else {
+      console.warn('[wasapi] Dummy mode active: sampleRate=' + this._sampleRate +
+        ', channels=' + this._channels + ' — audio output disabled');
+    }
   }
 
   // ── 主进程侧实时送料 ────────────────────────────────────────────────
@@ -1410,6 +1481,7 @@ class NativeRenderer extends EventEmitter {
   get shareMode() { return this._shareMode; }
   get isInitialized() { return this._initialized; }
   get isDummyMode() { return this._dummyMode; }
+  get isWebAudioOutput() { return this._webAudioOutput; }
 
   async close() {
     this._cancelPreroll();
@@ -1430,6 +1502,7 @@ class NativeRenderer extends EventEmitter {
     this._paused = false;
     this._seekOffsetMs = 0;
     this._dummyMode = false;
+    this._webAudioOutput = false;
     // 明确断开实例级引用，释放探测缓存与解码池
     if (this._probeCache) this._probeCache.clear();
     this._decoder = null;

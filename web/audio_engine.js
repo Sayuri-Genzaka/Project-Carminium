@@ -38,6 +38,8 @@
 
       this._nullSink = false;
 
+      this._webAudioOutput = false;
+
       this._analyser = null;
 
       this._freqData = null;
@@ -335,7 +337,7 @@
       // 实际出声走原生 WASAPI，这里的 AudioContext 只负责音频图运算，统一用静音 sink
       // 避免 Chromium 再打开一条硬件输出流。
       const _isWin = ((window.__electronAPI && window.__electronAPI.platform) || '') === 'win32';
-      if (this._nullSink || _isWin) ctxOpts.sinkId = { type: 'none' };
+      if (!this._webAudioOutput && (this._nullSink || _isWin)) ctxOpts.sinkId = { type: 'none' };
       this._ctx = new AudioContext(ctxOpts);
       this._initPromise = (async () => {
         const workletBase = 'worklets/';
@@ -494,8 +496,11 @@
 
         this._outputNode.port.onmessage = (e) => {
           this._tickFadeSuspend();
-          if (this.onOutput) this.onOutput(e.data);
+          if (this.onOutput && e.data) this.onOutput(e.data);
         };
+        if (this._webAudioOutput) {
+          this._outputNode.port.postMessage({ type: 'set_passthrough', enabled: true });
+        }
 
         if (this._settingsCache) {
           this.applyAudioSettings(this._settingsCache);
@@ -510,6 +515,13 @@
 
     setNullSink(enabled) {
       this._nullSink = !!enabled;
+    }
+
+    setWebAudioOutput(enabled) {
+      this._webAudioOutput = !!enabled;
+      if (this._outputNode && this._outputNode.port) {
+        this._outputNode.port.postMessage({ type: 'set_passthrough', enabled: this._webAudioOutput });
+      }
     }
 
     // 0..100 的滑杆值 → 0..1（设置里统一是整数百分比）

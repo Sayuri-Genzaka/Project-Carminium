@@ -2637,10 +2637,16 @@
             // 多声道布局：解码侧保留真实声道数后，这边按它建流式节点
             _audioEngine.setSourceFormat(cmd.channel || 'main', cmd.channels, cmd.layout);
             break;
-          case 'init':
-
+          case 'init': {
+            var needsRebuild = !!cmd.rebuild;
+            if (typeof cmd.webAudioOutput === 'boolean') {
+              if (cmd.webAudioOutput && _audioEngine._ctx && _audioEngine._ctx.sinkId && _audioEngine._ctx.sinkId.type === 'none') {
+                needsRebuild = true;
+              }
+              _audioEngine.setWebAudioOutput(cmd.webAudioOutput);
+            }
             if (typeof cmd.nullSink === 'boolean') _audioEngine.setNullSink(cmd.nullSink);
-            return (cmd.rebuild
+            return (needsRebuild
               ? _audioEngine.recreateContext()
               : _audioEngine.init(cmd.sampleRate, cmd.channels)
             ).then(function (info) {
@@ -2650,6 +2656,7 @@
             }).catch(function (e) {
               console.error('[app] AudioEngine init failed:', e);
             });
+          }
           case 'play':
 
             if (cmd.streaming) {

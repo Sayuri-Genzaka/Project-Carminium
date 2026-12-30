@@ -190,12 +190,14 @@ class MusicPlayer extends EventEmitter {
       this._fallbackToShared();
     }
 
-    const effectiveExclusive = exclusive && initInfo.shareMode === SHARE_EXCLUSIVE;
+    const webAudioOutput = !!this._renderer.isWebAudioOutput;
+    const effectiveExclusive = !webAudioOutput && exclusive && initInfo.shareMode === SHARE_EXCLUSIVE;
     this._emitAudioControl('init', {
       sampleRate: this._renderer._sampleRate,
       channels: this._renderer._channels,
       rebuild: true,
       nullSink: effectiveExclusive,
+      webAudioOutput,
     });
     this._emitAudioControl('set_volume', { level: this._fe_volume / 100 });
 
@@ -886,13 +888,15 @@ class MusicPlayer extends EventEmitter {
         if (shareMode === SHARE_EXCLUSIVE && initInfo.shareMode !== SHARE_EXCLUSIVE) {
           this._fallbackToShared();
         }
+        const webAudioOutput = !!this._renderer.isWebAudioOutput;
         this.emit('audio_control', JSON.stringify({
           action: 'init',
           sampleRate: this._renderer._sampleRate,
           channels: this._renderer._channels,
-          nullSink: initInfo.shareMode === SHARE_EXCLUSIVE,
+          nullSink: !webAudioOutput && initInfo.shareMode === SHARE_EXCLUSIVE,
+          webAudioOutput,
         }));
-        if (this._renderer.isDummyMode && !this._dummyModeNotified) {
+        if (this._renderer.isDummyMode && !webAudioOutput && !this._dummyModeNotified) {
           this._dummyModeNotified = true;
           this.emit('playback_error', JSON.stringify({
             type: 'no_audio_device',
