@@ -53,7 +53,6 @@ async function _handle(msg) {
         album_tracks: 'getAlbumTracks',
         artist_tracks: 'getArtistTracks',
         play_history: 'getPlayHistory',
-        yearly_report: 'getYearlyReport',
         daily_mixes: 'getDailyMixes',
         explore_tracks: 'getExploreTracks',
         similar_recommendations: 'getSimilarRecommendations',

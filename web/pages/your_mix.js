@@ -50,55 +50,6 @@
                  data-i18n-aria-label="common.search" aria-label="搜索">
         </div>
 
-        <!-- 年度回顾横幅：点击进入年度周报页，标题居中，四周散布 Material Shapes。 -->
-        <button type="button" class="yr-banner" id="yr-banner">
-          <span class="yr-shapes" aria-hidden="true">
-            <svg class="yr-shape" style="--x:93%;--y:15%;--s:104px;--r:8deg;--o:.17" viewBox="0 0 100 100">
-              <circle cx="50" cy="50" r="20"/>
-              <circle cx="82" cy="50" r="18"/><circle cx="73" cy="73" r="18"/>
-              <circle cx="50" cy="82" r="18"/><circle cx="27" cy="73" r="18"/>
-              <circle cx="18" cy="50" r="18"/><circle cx="27" cy="27" r="18"/>
-              <circle cx="50" cy="18" r="18"/><circle cx="73" cy="27" r="18"/>
-            </svg>
-            <svg class="yr-shape" style="--x:6%;--y:20%;--s:62px;--r:-6deg;--o:.34" viewBox="0 0 100 100">
-              <path d="M50 0C55 31 69 45 100 50C69 55 55 69 50 100C45 69 31 55 0 50C31 45 45 31 50 0Z"/>
-            </svg>
-            <svg class="yr-shape" style="--x:16%;--y:77%;--s:42px;--o:.3" viewBox="0 0 100 100">
-              <rect x="16" y="16" width="68" height="68" rx="16" transform="rotate(45 50 50)"/>
-            </svg>
-            <svg class="yr-shape" style="--x:33%;--y:11%;--s:20px;--o:.28" viewBox="0 0 100 100">
-              <circle cx="50" cy="50" r="50"/>
-            </svg>
-            <svg class="yr-shape" style="--x:3%;--y:55%;--s:66px;--r:38deg;--o:.26" viewBox="0 0 100 100">
-              <rect x="30" y="0" width="40" height="100" rx="20"/>
-            </svg>
-            <svg class="yr-shape" style="--x:71%;--y:8%;--s:26px;--r:14deg;--o:.28" viewBox="0 0 100 100">
-              <rect x="8" y="8" width="84" height="84" rx="26"/>
-            </svg>
-            <svg class="yr-shape" style="--x:89%;--y:70%;--s:54px;--r:-10deg;--o:.3" viewBox="0 0 100 100">
-              <path d="M8 100V50a42 42 0 0 1 84 0v50Z"/>
-            </svg>
-            <svg class="yr-shape" style="--x:63%;--y:90%;--s:46px;--r:18deg;--o:.24" viewBox="0 0 100 100">
-              <circle cx="50" cy="50" r="28"/>
-              <circle cx="28" cy="28" r="26"/><circle cx="72" cy="28" r="26"/>
-              <circle cx="72" cy="72" r="26"/><circle cx="28" cy="72" r="26"/>
-            </svg>
-            <svg class="yr-shape" style="--x:45%;--y:93%;--s:18px;--r:180deg;--o:.3" viewBox="0 0 100 100">
-              <path d="M0 100a50 50 0 0 1 100 0Z"/>
-            </svg>
-            <svg class="yr-shape" style="--x:24%;--y:90%;--s:18px;--o:.26" viewBox="0 0 100 100">
-              <rect x="8" y="8" width="84" height="84" rx="26"/>
-            </svg>
-            <svg class="yr-shape" style="--x:57%;--y:9%;--s:20px;--r:12deg;--o:.3" viewBox="0 0 100 100">
-              <path d="M50 0C55 31 69 45 100 50C69 55 55 69 50 100C45 69 31 55 0 50C31 45 45 31 50 0Z"/>
-            </svg>
-            <svg class="yr-shape" style="--x:97%;--y:38%;--s:44px;--r:90deg;--o:.22" viewBox="0 0 100 100">
-              <rect x="30" y="0" width="40" height="100" rx="20"/>
-            </svg>
-          </span>
-          <span class="yr-banner-title">Resonance '26</span>
-        </button>
-
         <!-- 区块标题**不复用任何私有样式** —— 直接用全局
              .section-heading / .section-title / .section-count
              （与专辑页 / 所有音乐页同名同档）。
@@ -111,7 +62,17 @@
             <span class="section-title" data-i18n="yourMix.featured">今日精选</span>
             <span class="section-count" data-i18n="yourMix.featuredDesc"></span>
           </div>
-          <div class="ym-hero" id="ym-hero"></div>
+          <div class="ym-rail-wrap ym-hero-wrap" data-rail-wrap>
+            <div class="ym-hero" id="ym-hero"></div>
+            <button class="ym-rail-btn ym-rail-btn--prev" type="button" tabindex="-1"
+                    aria-label="${App.i18n.t('yourMix.scrollPrev')}">
+              <span class="material-symbols-rounded">chevron_right</span>
+            </button>
+            <button class="ym-rail-btn ym-rail-btn--next" type="button" tabindex="-1"
+                    aria-label="${App.i18n.t('yourMix.scrollNext')}">
+              <span class="material-symbols-rounded">chevron_right</span>
+            </button>
+          </div>
         </section>
 
         <!-- 与 AutoMix 契合：异步后台规划，拿到足够候选后才显示，不拖慢首屏 -->
@@ -170,15 +131,10 @@
       </div>
     `;
 
-    ['ym-mix-rail', 'ym-automix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(_initRail);
+    ['ym-hero', 'ym-mix-rail', 'ym-automix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(_initRail);
 
     _renderGreeting();
     _initSearch();
-
-    var bannerEl = document.getElementById('yr-banner');
-    if (bannerEl) {
-      bannerEl.addEventListener('click', function () { App.navigate('yearly_report'); });
-    }
 
     _loadData();
     _loadAutomixMix();
@@ -511,6 +467,9 @@
     });
     _heroTookExplore = shown.some(function (p) { return p.type === 'explore'; });
     _heroTookRecs = shown.filter(function (p) { return p.type === 'recommend'; }).length;
+    // 今日精选在手机上也是横滑轨道，渲染完要重算箭头可见性
+    _syncRail('ym-hero');
+    requestAnimationFrame(function () { _syncRail('ym-hero'); });
 
     return true;
   }

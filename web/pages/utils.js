@@ -2001,9 +2001,8 @@
   utils.hasOpenModal = function () {
     if (utils.hasOpenDialog()) return true;
     if (document.querySelector('.context-menu-layer.open, .nav-submenu:not([hidden])')) return true;
-    // 年度回顾的故事回放 / 新手引导：整块界面接管了输入，快捷键不该在背后动播放器
-    return !!(document.body && (document.body.classList.contains('onboarding-active') ||
-      document.body.classList.contains('yr-story-open')));
+    // 新手引导：整块界面接管了输入，快捷键不该在背后动播放器
+    return !!(document.body && document.body.classList.contains('onboarding-active'));
   };
 
   utils.confirmDialog = function (opts) {

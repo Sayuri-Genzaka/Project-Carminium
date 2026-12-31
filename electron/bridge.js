@@ -720,7 +720,7 @@ class Bridge extends EventEmitter {
     this._currentTransitionPlan = null;
     this._cacheMigrating = false;
 
-    // AutoMix 基础设施全部改为按需初始化：未开启 AutoMix（也没有打开年度回顾/分析类功能）
+    // AutoMix 基础设施全部改为按需初始化：未开启 AutoMix（也没有打开分析类功能）
     // 时不打开档案库、不建分析/规划/渲染服务，避免常驻内存与启动时 DB 工作。
     this._profiles = null;
     this._analysis = null;
@@ -1956,28 +1956,6 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       this._player.playTracks(tracks, index);
     });
 
-    // 指定进度起播：年度故事用它在每幕跳到配乐的过渡点，同时保持
-    // 队列、进度、媒体会话与底栏都是真实播放状态。
-    ipcMain.handle('play_tracks_at', (_e, tracksJson, index, positionMs, paused) => {
-      const tracks = JSON.parse(tracksJson);
-      if (!Array.isArray(tracks) || !tracks.length) return;
-      this._player.playTracksAt(tracks, parseInt(index, 10) || 0,
-        parseInt(positionMs, 10) || 0, !!paused);
-    });
-
-    // 年度短片需要绕开播放队列，单独读取一首库内曲目做背景音乐。
-    // 远端曲目（subsonic/webdav）由播放器解析成可读的本地代理地址。
-    ipcMain.handle('resolve_playable_path', (_e, track) => {
-      if (!track) return '';
-      try {
-        return this._player
-          ? (this._player._resolvePlayablePath(track) || track.path || '')
-          : (track.path || '');
-      } catch {
-        return track.path || '';
-      }
-    });
-
     ipcMain.handle('play_dropped_files', async (_e, paths) => {
       let list = paths;
       if (typeof list === 'string') {
@@ -2628,10 +2606,6 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('get_play_stats', () => {
       return _dump(this._lib.getPlayStats());
     });
-    ipcMain.handle('get_yearly_report', (_e, year) => {
-      const y = parseInt(year, 10) || new Date().getFullYear();
-      return this._queryLibrary('yearly_report', () => this._lib.getYearlyReport(y), [y]);
-    });
     ipcMain.handle('get_daily_mixes', () => {
       return this._queryLibrary('daily_mixes', () => this._lib.getDailyMixes());
     });
@@ -2743,13 +2717,6 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       const added = this._lib.addTracksToPlaylist(parseInt(playlistId, 10), trackIds);
       this._emitPlaylistsChanged();
       return _dump({ added });
-    });
-    ipcMain.handle('ensure_recap_playlist', (_e, name, trackIdsJson) => {
-      let trackIds = [];
-      try { trackIds = JSON.parse(trackIdsJson || '[]'); } catch {  }
-      const playlist = this._lib.ensureRecapPlaylist(name, Array.isArray(trackIds) ? trackIds : []);
-      if (playlist && (playlist.created || playlist.added > 0)) this._emitPlaylistsChanged();
-      return _dump(playlist);
     });
     ipcMain.handle('remove_from_playlist', (_e, playlistId, trackId) => {
       this._lib.removeFromPlaylist(parseInt(playlistId, 10), trackId);

@@ -2164,10 +2164,22 @@
       left = Math.max(8, viewportWidth - menuWidth - 8);
     }
     playlistsMenuEl.style.left = left + 'px';
+    // 底部避让迷你播放器：收起播放面板时迷你条浮在窗口底部，浮层不能压住/被它截住
+    const mini = document.getElementById('mini-player');
+    let bottomLimit = window.innerHeight - 8;
+    let avoidMini = false;
+    if (mini && document.body.classList.contains('player-collapsed')) {
+      const miniRect = mini.getBoundingClientRect();
+      if (miniRect.height > 0) {
+        bottomLimit = Math.min(bottomLimit, miniRect.top - 8);
+        avoidMini = true;
+      }
+    }
+    playlistsMenuEl.style.maxHeight = avoidMini ? Math.max(160, bottomLimit - 8) + 'px' : '';
     const menuHeight = playlistsMenuEl.offsetHeight || 320;
     let top = rect.top + rect.height / 2 - 24;
-    if (top + menuHeight > window.innerHeight - 8) {
-      top = window.innerHeight - menuHeight - 8;
+    if (top + menuHeight > bottomLimit) {
+      top = bottomLimit - menuHeight;
     }
     if (top < 8) top = 8;
     playlistsMenuEl.style.top = top + 'px';
@@ -2284,8 +2296,7 @@
     item.setAttribute('aria-label', pl.name || '');
 
     item.addEventListener('click', function () {
-      if (_isPlaylistsMenuMode()) _closePlaylistsMenu();
-      navigate('playlists', { playlist_id: pl.id, playlist_name: pl.name, source: pl.source, server_id: pl.server_id, remote_id: pl.remote_id, server_name: pl.server_name, cover_art_id: pl.cover_art_id, owner: pl.owner, owner_email: pl.owner_email });
+      App.playlists.open(pl);
     });
 
     item.addEventListener('dragover', function (e) {
@@ -2412,6 +2423,13 @@
     if (mode !== 'menu') _closePlaylistsMenu();
     _renderPlaylistsNav(_playlistsData.length ? _playlistsData : (App.state.allPlaylists || []));
   };
+  App.playlists.open = function (pl) {
+    if (!pl) return;
+    if (_isPlaylistsMenuMode()) _closePlaylistsMenu();
+    navigate('playlists', { playlist_id: pl.id, playlist_name: pl.name, source: pl.source, server_id: pl.server_id, remote_id: pl.remote_id, server_name: pl.server_name, cover_art_id: pl.cover_art_id, owner: pl.owner, owner_email: pl.owner_email });
+  };
+  App.playlists.promptCreate = _promptCreatePlaylist;
+  App.playlists.promptImport = _promptImportSubsonicPlaylists;
   App.playlists.getMode = function () { return _playlistsMode; };
 
   if (playlistsNavBtn) {

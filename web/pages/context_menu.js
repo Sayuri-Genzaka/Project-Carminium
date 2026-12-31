@@ -10,6 +10,12 @@
   let menuContainer;
   let submenuEl;
   let submenuGeneration = 0;
+  // 紧凑布局（手机/平板）下菜单以底部弹层（bottom sheet）呈现：
+  // 不再按点按位置定位，而是贴窗口底边铺开、限高滚动；子菜单改为弹层内子页
+  let _sheetOpen = false;
+  let _sheetCloseTimer = 0;
+  let _sheetSubEl = null;     // 弹层子页容器（倍速 / 艺人 / 歌单等）
+  let _sheetSubList = null;   // 子页打开时被隐藏的主列表
 
   const SUBMENU_HIDE_DELAY = 380;
   const SUBMENU_GRACE = 320;
@@ -57,6 +63,7 @@
   }
 
   function _armSubmenuHide() {
+    if (_sheetOpen) return;
     if (submenuTickTimer) { clearTimeout(submenuTickTimer); submenuTickTimer = null; }
     submenuAnchor = { x: lastMouse.x, y: lastMouse.y };
     submenuArmTime = performance.now();
@@ -145,7 +152,7 @@
     document.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape' || !overlayEl.classList.contains('open')) return;
       if (App.utils && App.utils.hasOpenDialog && App.utils.hasOpenDialog()) return;
-      if (submenuEl && submenuEl.style.display !== 'none') _hideSubmenu();
+      if ((submenuEl && submenuEl.style.display !== 'none') || _sheetSubOpen()) _hideSubmenu();
       else hide();
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -155,7 +162,15 @@
   function hide() {
     if (!overlayEl || overlayEl.style.display === 'none') { _hideSubmenu(); return; }
     _vocalUi = null;
-    _hideSubmenu();
+    // 弹层子页（倍速 / 歌单等）随壳一起滑出：等 _hardHide 再拆子页，
+    // 否则滑出途中会先闪回主菜单内容
+    if (_sheetSubOpen()) {
+      _cancelSubmenuHide();
+      submenuGeneration++;
+      if (submenuEl) { submenuEl.style.display = 'none'; submenuEl.innerHTML = ''; }
+    } else {
+      _hideSubmenu();
+    }
     // 清掉已随菜单/子菜单卸载的取色等待节点引用
     if (_tintPending && _tintPending.size) {
       _tintPending.forEach(function (nodes, key) {
@@ -172,12 +187,13 @@
     _closing = true;
     // 收起动画一开始就撤压暗层（0.18s 淡出，和壳缩回同时结束），不跟到 _hardHide
     if (scrimEl) scrimEl.classList.remove('open');
-    // 收起途中不摘 .open：遮罩的点击拦截要留到收起结束，
-    // 否则收起途中点按会穿透到页面
-    if (_reducedMotion() || !_lastRect) {
-      _hardHide();
+    if (_reducedMotion()) { _hardHide(); return; }
+    if (_sheetOpen) {
+      if (_fadeMotion()) { _fadeClose(); return; }
+      _closeSheet();
       return;
     }
+    if (!_lastRect) { _hardHide(); return; }
     if (_fadeMotion()) {
       _fadeClose();
       return;
@@ -244,6 +260,11 @@
   function _reducedMotion() {
     return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   }
+  // 与 responsive.css 的断点一致：phone / tablet 走底部弹层，desktop 仍走锚点液滴动画
+  function _isSheetLayout() {
+    var l = document.documentElement.getAttribute('data-layout');
+    return l === 'phone' || l === 'tablet';
+  }
   // 设置里的「减弱动画效果」单独走淡入淡出，不再跑下面那套逐帧弹簧形变。
   function _fadeMotion() {
     return !!(window.Motion && window.Motion.isSettingEnabled && window.Motion.isSettingEnabled());
@@ -304,6 +325,121 @@
   function _stopMorph() {
     if (_morphState) { cancelAnimationFrame(_morphState.raf); _morphState = null; }
   }
+  // ── 紧凑布局底部弹层（bottom sheet）──────────────────────────────────
+  // 桌面路径：锚点定位（_placeMenu）+ 液滴形变（_pour）。
+  // 紧凑路径：清掉内联几何，位置/宽度/圆角交给 responsive.css 的 .is-sheet 规则，
+  // 入场与退场用 transform 过渡（.sheet-open / .sheet-closing），子菜单在弹层内换页。
+  function _openSheet(list) {
+    _sheetOpen = true;
+    _closing = false;
+    _lastRect = null;
+    _lastSource = null;
+    _lastList = list;
+    if (_sheetCloseTimer) { clearTimeout(_sheetCloseTimer); _sheetCloseTimer = 0; }
+    _cancelFade();
+    _stopMorph();
+    menuContainer.classList.remove('sheet-closing');
+    menuContainer.style.left = '';
+    menuContainer.style.top = '';
+    menuContainer.style.transform = '';
+    menuContainer.style.transformOrigin = '';
+    menuContainer.style.opacity = '';
+    menuContainer.style.padding = '';
+    _clearShellSize();
+    _clearListInline(list);
+    if (!menuContainer.querySelector('.context-sheet-handle')) {
+      var handle = document.createElement('div');
+      handle.className = 'context-sheet-handle';
+      handle.setAttribute('aria-hidden', 'true');
+      menuContainer.insertBefore(handle, menuContainer.firstChild);
+    }
+    if (_reducedMotion()) {
+      menuContainer.classList.add('sheet-open');
+      return;
+    }
+    if (_fadeMotion()) {
+      menuContainer.classList.add('sheet-open');
+      _fadeOpen();
+      return;
+    }
+    // 先按未滑入态落一帧，再加 .sheet-open 触发滑入（与压暗层淡入同步）
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        if (_sheetOpen && menuContainer.classList.contains('is-sheet')) {
+          menuContainer.classList.add('sheet-open');
+        }
+      });
+    });
+  }
+
+  function _closeSheet() {
+    menuContainer.classList.remove('sheet-open');
+    menuContainer.classList.add('sheet-closing');
+    var done = false;
+    function finish() {
+      if (done) return;
+      done = true;
+      if (_sheetCloseTimer) { clearTimeout(_sheetCloseTimer); _sheetCloseTimer = 0; }
+      menuContainer.removeEventListener('transitionend', onEnd);
+      _hardHide();
+    }
+    function onEnd(ev) {
+      if (ev.target !== menuContainer || ev.propertyName !== 'transform') return;
+      finish();
+    }
+    menuContainer.addEventListener('transitionend', onEnd);
+    // 兜底：过渡被样式覆盖/暂停时也能收尾
+    _sheetCloseTimer = setTimeout(finish, 420);
+  }
+
+  // 落位入口：紧凑布局走底部弹层，桌面走锚点定位 + 液滴形变
+  function _present(list, morphAnchor, placeAnchor, posW, posH, placement) {
+    if (menuContainer.classList.contains('is-sheet')) {
+      _openSheet(list);
+      return;
+    }
+    var pos = _placeMenu(posW, posH, placeAnchor, placement);
+    menuContainer.style.left = pos.left + 'px';
+    menuContainer.style.top = pos.top + 'px';
+    _pour({ left: pos.left, top: pos.top, width: posW, height: posH }, list, morphAnchor);
+  }
+
+  // 弹层内子页：把 submenuEl 里已建好的内容搬进主壳，顶上放一行返回，
+  // 并把主列表暂时隐藏（避免两层内容叠在同一个弹层里）
+  function _enterSheetSubpage() {
+    if (!submenuEl || !submenuEl.childNodes.length) return;
+    // 上一张子页还在时先摘掉（不能走 _hideSubmenu：会把刚建好的 submenuEl 清空）
+    if (_sheetSubEl) {
+      if (_sheetSubEl.parentNode) _sheetSubEl.parentNode.removeChild(_sheetSubEl);
+      _sheetSubEl = null;
+      if (_sheetSubList) _sheetSubList.style.display = '';
+      _sheetSubList = null;
+    }
+    _sheetSubList = _lastList;
+    if (_sheetSubList) _sheetSubList.style.display = 'none';
+
+    var page = document.createElement('div');
+    page.className = 'context-sheet-subpage';
+
+    var backWrap = document.createElement('div');
+    backWrap.className = 'md-seglist context-sheet-backwrap';
+    var back = document.createElement('div');
+    back.className = 'context-menu-item context-sheet-back';
+    back.dataset.itemId = 'sheet_back';
+    back.innerHTML =
+      '<span class="material-symbols-rounded">arrow_back</span>' +
+      '<span class="context-menu-text">' + App.utils.esc(App.i18n.t('common.back')) + '</span>';
+    back.addEventListener('click', function () { _hideSubmenu(); });
+    backWrap.appendChild(back);
+    page.appendChild(backWrap);
+
+    while (submenuEl.firstChild) page.appendChild(submenuEl.firstChild);
+    submenuEl.style.display = 'none';
+    submenuEl.innerHTML = '';
+    menuContainer.appendChild(page);
+    _sheetSubEl = page;
+  }
+
   function _clearShellSize() {
     menuContainer.style.width = '';
     menuContainer.style.height = '';
@@ -545,6 +681,7 @@
     _cancelFade();
     _stopMorph();
     _dropGhost();
+    _hideSubmenu();
     overlayEl.classList.remove('open');
     overlayEl.style.display = 'none';
     if (scrimEl) scrimEl.classList.remove('open');
@@ -552,6 +689,9 @@
     menuContainer.style.transformOrigin = '';
     menuContainer.style.opacity = '';
     menuContainer.style.padding = '';
+    menuContainer.classList.remove('sheet-open', 'sheet-closing');
+    _sheetOpen = false;
+    if (_sheetCloseTimer) { clearTimeout(_sheetCloseTimer); _sheetCloseTimer = 0; }
     _clearShellSize();
     _clearListInline(_lastList);
     _card = null;
@@ -820,14 +960,20 @@
     _stopMorph();
     // 上一场没收干净时先把真控件还回去，别让它一直是 opacity 0
     _dropGhost();
+    _hideSubmenu();
     _closing = false;
     _card = null;
     _openT = 0;
-    menuContainer.classList.remove('is-compact');
+    _sheetOpen = false;
+    if (_sheetCloseTimer) { clearTimeout(_sheetCloseTimer); _sheetCloseTimer = 0; }
+    menuContainer.classList.remove('is-compact', 'sheet-open', 'sheet-closing');
+    menuContainer.classList.toggle('is-sheet', _isSheetLayout());
     menuContainer.style.transform = '';
     menuContainer.style.transformOrigin = '';
     menuContainer.style.opacity = '';
     menuContainer.style.padding = '';
+    menuContainer.style.left = '';
+    menuContainer.style.top = '';
     _lastPad = _shellPad();
     _clearShellSize();
     _clearListInline(_lastList);
@@ -847,12 +993,25 @@
     };
   }
 
+  function _sheetSubOpen() {
+    return !!_sheetSubEl;
+  }
+
   function _hideSubmenu() {
     _cancelSubmenuHide();
     submenuGeneration++;
     if (submenuEl) {
       submenuEl.style.display = 'none';
       submenuEl.innerHTML = '';
+    }
+    // 拆掉弹层子页，还原被它顶替的主列表（桌面布局下这两个引用恒为空）
+    if (_sheetSubEl) {
+      if (_sheetSubEl.parentNode) _sheetSubEl.parentNode.removeChild(_sheetSubEl);
+      _sheetSubEl = null;
+    }
+    if (_sheetSubList) {
+      _sheetSubList.style.display = '';
+      _sheetSubList = null;
     }
   }
 
@@ -916,6 +1075,11 @@
 
   // ── 选项型子菜单（倍速 / 播放顺序）：单选，当前项带勾 ──
   function _positionSubmenu(itemEl) {
+    // 紧凑布局弹层：子菜单不浮在主菜单旁边，改成弹层内换一页（带返回行）
+    if (_sheetOpen) {
+      _enterSheetSubpage();
+      return;
+    }
     // 🔴 主菜单在展开途中壳子尺寸是临时值，统一用「名义框」+ 行自身的 rect 来定位
     var base = _menuLayoutRect();
     var left = base.left;
@@ -1528,7 +1692,7 @@
       ${coverHtml}
       ${headerInfo}
       <button class="icon-btn" title="${App.i18n.t('cm.copyInfo')}">
-        <span class="material-symbols-rounded" style="font-size:20px; color:var(--md-primary)">content_copy</span>
+        <span class="material-symbols-rounded">content_copy</span>
       </button>
     `;
 
@@ -1641,8 +1805,32 @@
       items.push({ id: 'info', icon: 'info', text: App.i18n.t('cm.fileInfo'), color: 'var(--md-tertiary)' });
     }
 
+    function openSub(item, el) {
+      _cancelSubmenuHide();
+      if (item.submenuType === 'artist') {
+        _showArtistSubmenu(trackArtists, el);
+      } else if (item.submenuType === 'speed') {
+        _showSpeedSubmenu(el);
+      } else if (item.submenuType === 'pitch') {
+        _showPitchSubmenu(el);
+      } else if (item.submenuType === 'order') {
+        _showOrderSubmenu(el);
+      } else if (item.submenuType === 'vocal') {
+        _showVocalSubmenu(el);
+      } else {
+        _showPlaylistSubmenu(selectedTracks, el);
+      }
+    }
+
     function runItem(item) {
-      if (item.hasSubmenu) return;
+      if (item.hasSubmenu) {
+        // 紧凑布局（弹层）没有 hover：点按子菜单行 = 打开弹层子页
+        if (_sheetOpen) {
+          var subEl = list.querySelector('.context-menu-item[data-item-id="' + item.id + '"]');
+          if (subEl) openSub(item, subEl);
+        }
+        return;
+      }
       hide();
 
     if (item.id === 'shuffle') {
@@ -1719,21 +1907,26 @@
     }
     }
 
-    // 立即播放 / 下一首播放 / 添加到队列 → 方形平铺一组
+    // 立即播放 / 下一首播放 / 添加到队列 → 直接复用详情页的主操作按钮组件：
+    // 主操作 = .detail-play-btn（填充胶囊），其余 = .detail-icon-btn（圆形 tonal 图标钮）。
+    // 桌面浮层与紧凑弹层共用这一套，不再自造磁贴样式。
     var QUICK_IDS = { play: 1, play_next: 1, add_queue: 1 };
     var quick = document.createElement('div');
     quick.className = 'context-menu-quick';
     items.forEach(function (item) {
       if (!QUICK_IDS[item.id]) return;
-      var tile = document.createElement('button');
-      tile.type = 'button';
-      tile.className = 'context-menu-quick-item' + (item.color ? ' is-primary' : '');
-      tile.title = item.text;
-      tile.innerHTML =
-        '<span class="material-symbols-rounded">' + item.icon + '</span>' +
-        '<span class="context-menu-quick-label">' + App.utils.esc(item.text) + '</span>';
-      tile.addEventListener('click', function () { runItem(item); });
-      quick.appendChild(tile);
+      var primary = !!item.color;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = primary ? 'detail-play-btn' : 'detail-icon-btn';
+      btn.title = item.text;
+      btn.setAttribute('aria-label', item.text);
+      btn.innerHTML = primary
+        ? '<span class="material-symbols-rounded">' + item.icon + '</span>' +
+          '<span class="context-menu-quick-label">' + App.utils.esc(item.text) + '</span>'
+        : '<span class="material-symbols-rounded">' + item.icon + '</span>';
+      btn.addEventListener('click', function () { runItem(item); });
+      quick.appendChild(btn);
     });
     if (quick.childElementCount > 0) list.appendChild(quick);
 
@@ -1766,29 +1959,19 @@
 
       if (item.hasSubmenu) {
         el.addEventListener('mouseenter', function () {
+          if (_sheetOpen) return;
           _cancelSubmenuHide();
           requestAnimationFrame(function () {
-            if (item.submenuType === 'artist') {
-              _showArtistSubmenu(trackArtists, el);
-            } else if (item.submenuType === 'speed') {
-              _showSpeedSubmenu(el);
-            } else if (item.submenuType === 'pitch') {
-              _showPitchSubmenu(el);
-            } else if (item.submenuType === 'order') {
-              _showOrderSubmenu(el);
-            } else if (item.submenuType === 'vocal') {
-              _showVocalSubmenu(el);
-            } else {
-              _showPlaylistSubmenu(selectedTracks, el);
-            }
+            if (_sheetOpen) return;
+            openSub(item, el);
           });
         });
         el.addEventListener('mouseleave', function () {
-          _armSubmenuHide();
+          if (!_sheetOpen) _armSubmenuHide();
         });
       } else {
         el.addEventListener('mouseenter', function () {
-          _armSubmenuHide();
+          if (!_sheetOpen) _armSubmenuHide();
         });
       }
 
@@ -1817,18 +2000,13 @@
     const posW = menuContainer.offsetWidth || rect.width;
     const posH = menuContainer.offsetHeight || rect.height;
     // 定位：有锚点按钮 → overAnchorEnd（右对齐、压在按钮上，顶边 = 锚顶 − 8）；
-    // 右键点按 → belowPoint
+    // 右键点按 → belowPoint。紧凑布局由 _present 切到底部弹层，不使用锚点
     const placeAnchor = _sourceRect(x, y, opts);
     // 形态锚点：从哪个条目弹出来就用它（隐藏 + 快照 + 缩回它）；拿不到元素时退化成点
     const morphAnchor = _elementRect(opts && opts.sourceEl, placeAnchor,
       opts && opts.sourceHide);
-    const pos = _placeMenu(posW, posH, placeAnchor,
+    _present(list, morphAnchor, placeAnchor, posW, posH,
       opts.anchorRect ? 'overAnchorEnd' : 'belowPoint');
-
-    menuContainer.style.left = pos.left + 'px';
-    menuContainer.style.top = pos.top + 'px';
-
-    _pour({ left: pos.left, top: pos.top, width: posW, height: posH }, list, morphAnchor);
   }
 
   function _getAlbumTracks(album) {
@@ -1913,22 +2091,31 @@
 
       if (item.hasSubmenu) {
         el.addEventListener('mouseenter', function () {
+          if (_sheetOpen) return;
           _cancelSubmenuHide();
           requestAnimationFrame(function () {
+            if (_sheetOpen) return;
             _showPlaylistSubmenu(tracks, el);
           });
         });
         el.addEventListener('mouseleave', function () {
-          _armSubmenuHide();
+          if (!_sheetOpen) _armSubmenuHide();
         });
       } else {
         el.addEventListener('mouseenter', function () {
-          _armSubmenuHide();
+          if (!_sheetOpen) _armSubmenuHide();
         });
       }
 
       el.addEventListener('click', function () {
-        if (item.hasSubmenu) return;
+        if (item.hasSubmenu) {
+          // 紧凑布局（弹层）没有 hover：点按子菜单行 = 打开弹层子页
+          if (_sheetOpen) {
+            _cancelSubmenuHide();
+            _showPlaylistSubmenu(tracks, el);
+          }
+          return;
+        }
         hide();
         if (item.id === 'album_view_art') {
           App.artworkViewer.openAlbum(album);
@@ -1962,11 +2149,7 @@
     var posH = menuContainer.offsetHeight;
     var placeAnchor = _sourceRect(x, y);
     var morphAnchor = _elementRect(sourceEl, placeAnchor);
-    var pos = _placeMenu(posW, posH, placeAnchor, 'belowPoint');
-
-    menuContainer.style.left = pos.left + 'px';
-    menuContainer.style.top = pos.top + 'px';
-    _pour({ left: pos.left, top: pos.top, width: posW, height: posH }, list, morphAnchor);
+    _present(list, morphAnchor, placeAnchor, posW, posH, 'belowPoint');
   }
 
   function showCover(x, y, track, sourceEl) {
@@ -2026,11 +2209,7 @@
     var posH = menuContainer.offsetHeight;
     var placeAnchor = _sourceRect(x, y);
     var morphAnchor = _elementRect(sourceEl, placeAnchor);
-    var pos = _placeMenu(posW, posH, placeAnchor, 'belowPoint');
-
-    menuContainer.style.left = pos.left + 'px';
-    menuContainer.style.top = pos.top + 'px';
-    _pour({ left: pos.left, top: pos.top, width: posW, height: posH }, list, morphAnchor);
+    _present(list, morphAnchor, placeAnchor, posW, posH, 'belowPoint');
   }
 
   function _copyCoverToClipboard(url) {
@@ -2103,10 +2282,7 @@
     var posH = menuContainer.offsetHeight || rect.height;
     var placeAnchor = _sourceRect(0, 0, { anchorRect: anchorRect, sourceEl: sourceEl });
     var morphAnchor = _elementRect(sourceEl, placeAnchor, true);
-    var pos = _placeMenu(posW, posH, placeAnchor, 'overAnchorEnd');
-    menuContainer.style.left = pos.left + 'px';
-    menuContainer.style.top = pos.top + 'px';
-    _pour({ left: pos.left, top: pos.top, width: posW, height: posH }, list, morphAnchor);
+    _present(list, morphAnchor, placeAnchor, posW, posH, 'overAnchorEnd');
   }
 
   function showArtist(x, y, artist, imageUrl, sourceEl) {
@@ -2163,11 +2339,7 @@
     var posH = menuContainer.offsetHeight;
     var placeAnchor = _sourceRect(x, y);
     var morphAnchor = _elementRect(sourceEl, placeAnchor);
-    var pos = _placeMenu(posW, posH, placeAnchor, 'belowPoint');
-
-    menuContainer.style.left = pos.left + 'px';
-    menuContainer.style.top = pos.top + 'px';
-    _pour({ left: pos.left, top: pos.top, width: posW, height: posH }, list, morphAnchor);
+    _present(list, morphAnchor, placeAnchor, posW, posH, 'belowPoint');
   }
 
   // 通用操作菜单：条目由调用方传入（标题栏菜单就挂在这里）。
@@ -2214,11 +2386,7 @@
     var posH = menuContainer.offsetHeight;
     var placeAnchor = _sourceRect(0, 0, { anchorRect: anchorRect });
     var morphAnchor = _elementRect(opts.sourceEl || null, placeAnchor, opts.sourceHide);
-    var pos = _placeMenu(posW, posH, placeAnchor, 'overAnchorEnd');
-
-    menuContainer.style.left = pos.left + 'px';
-    menuContainer.style.top = pos.top + 'px';
-    _pour({ left: pos.left, top: pos.top, width: posW, height: posH }, list, morphAnchor);
+    _present(list, morphAnchor, placeAnchor, posW, posH, 'overAnchorEnd');
   }
 
   cm.init = init;

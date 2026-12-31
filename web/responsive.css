@@ -57,6 +57,34 @@ html:not([data-layout="phone"]) .ios-settings-chevron {
   overflow: hidden;
   box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.32);
 }
+/* 1.2.1 漫游（body.roam-active）在紧凑布局下按 Now Playing Sheet 组织：
+   整窗流体铺底但面板本身透明、去掉桌面给内容岛叠的 .np-bg::after 半透明底；
+   底栏 / 平板导航轨道照常保留（与桌面漫游保留侧栏一致），抬到面板之上，
+   点底栏其它项即可离开漫游——所以顶栏不再放返回键，只留内容切换与队列按钮。 */
+:is(html[data-layout="phone"], html[data-layout="tablet"]) body.roam-active .now-playing-pane.fullscreen {
+  background: transparent !important;
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) body.roam-active .np-bg::after {
+  content: none !important;
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) body.roam-active .nav-drawer {
+  z-index: 1150 !important;
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) body.roam-active .now-playing-pane.fullscreen .np-content-switch {
+  display: flex !important;
+}
+/* 漫游里收起键（桌面规则）连同队列钮的样式类一起隐藏了左槽，只剩队列钮一个流内项：
+   改右对齐，队列钮保持在 Sheet 惯常的右上角（内容切换绝对居中不受影响） */
+:is(html[data-layout="phone"], html[data-layout="tablet"]) body.roam-active .now-playing-pane.fullscreen .np-top-bar {
+  justify-content: flex-end;
+}
+/* 保留的底栏（手机）/ 导航轨道（平板）压在面板之上，面板内容让出它们的高度与宽度 */
+html[data-layout="phone"] body.roam-active .now-playing-pane.fullscreen {
+  padding-bottom: calc(var(--ios-bottom-nav-h) + var(--ios-safe-bottom) + 10px) !important;
+}
+html[data-layout="tablet"] body.roam-active .now-playing-pane.fullscreen {
+  padding-left: calc(var(--m3e-nav-rail-width) + 12px) !important;
+}
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen .np-top-bar {
   width: 100% !important;
   min-height: 44px;
@@ -69,26 +97,44 @@ html:not([data-layout="phone"]) .ios-settings-chevron {
   height: 34px !important;
   touch-action: none !important;
 }
+/* 全屏 Sheet 内所有横向行共用同一列宽与左右内缩（20px）：封面 / 信息 / 进度 /
+   主控 / 次控 / 音量左右缘完全对齐，不再出现「文字缩进、按钮通栏」的错位。
+   列宽 360px 与桌面端紧凑全屏视图（np-content-solo 中列 minmax(280px, 360px)）一致，
+   内容宽 320px —— 主控三键 104·96·104、次控分段组 64·56 的比例与桌面紧凑版完全相同 */
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen .np-main-controls,
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen .np-secondary-controls {
   width: 100% !important;
-  max-width: 380px !important;
+  max-width: 360px !important;
   margin-left: auto !important;
   margin-right: auto !important;
-  padding-left: 8px !important;
-  padding-right: 8px !important;
+  padding-left: 20px !important;
+  padding-right: 20px !important;
   box-sizing: border-box !important;
 }
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen .np-secondary-controls {
   margin-top: 0 !important;
   margin-bottom: 6px !important;
 }
+/* 视频背景：桌面规则给 .np-secondary-controls 套了玻璃底板（backdrop + 外圆角），
+   底板只能恰好裹住按钮组。窄屏的 20px 缩进是写在容器 padding 上的，底板会跟着撑宽，
+   视频背景上就变成「两侧各多出一截空白、按钮缩在更宽的胶囊里」。
+   这里把缩进挪到宽度上，容器零内边距，左右缘仍与主控/进度/信息列对齐。 */
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen:has(.np-bg.video-active) .np-secondary-controls {
+  width: calc(100% - 40px) !important;
+  max-width: 320px !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+/* 全屏 Sheet 主控/次控沿用桌面版布局（三颗独立胶囊 pill · play pill · pill；
+   次控为连通分段组），这里不再改写按钮形状，只统一列宽与左右内缩 */
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen .np-volume {
   display: flex !important;
   width: 100% !important;
-  max-width: 380px !important;
+  max-width: 360px !important;
   margin: 0 auto !important;
-  padding: 0 8px 4px !important;
+  /* 左：音量钮 36px 内图标 24px（左侧 6px 内衬）→ 14px 让图标视觉左缘落在 20px；
+     右：数值标签右对齐撑满 24px 槽位 → 20px 让「100」右缘与其余行对齐 */
+  padding: 0 20px 4px 14px !important;
   box-sizing: border-box !important;
 }
 /* 歌词模式按桌面取舍不显示音量与次级控件。
@@ -134,11 +180,12 @@ html:not([data-layout="phone"]) .ios-settings-chevron {
   min-height: 0;
   height: auto !important;
   max-height: none !important;
-  container-type: normal;
+  /* 与桌面紧凑版同一做法：按 cover-wrap 实际可用宽高同时约束封面，始终是正方形 */
+  container-type: size;
 }
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-cover {
-  width: min(82vw, 360px, 40dvh) !important;
-  height: min(82vw, 360px, 40dvh) !important;
+  width: min(100cqw, 100cqh, 320px) !important;
+  height: auto !important;
   max-width: 100%;
   max-height: 100%;
   aspect-ratio: 1;
@@ -146,7 +193,7 @@ html:not([data-layout="phone"]) .ios-settings-chevron {
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-info,
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-progress-wrap {
   width: 100% !important;
-  max-width: 380px;
+  max-width: 360px;
   margin-left: auto;
   margin-right: auto;
   flex: 0 0 auto;
@@ -186,11 +233,11 @@ html:not([data-layout="phone"]) .ios-settings-chevron {
   min-height: 0;
   height: auto !important;
   max-height: none !important;
-  container-type: normal;
+  container-type: size;
 }
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen:not(.np-content-solo):not(.np-content-duo):not(.np-content-lyrics) .np-cover {
-  width: min(82vw, 360px, 40dvh) !important;
-  height: min(82vw, 360px, 40dvh) !important;
+  width: min(100cqw, 100cqh, 320px) !important;
+  height: auto !important;
   max-width: 100%;
   max-height: 100%;
   aspect-ratio: 1;
@@ -198,10 +245,22 @@ html:not([data-layout="phone"]) .ios-settings-chevron {
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen:not(.np-content-solo):not(.np-content-duo):not(.np-content-lyrics) .np-info,
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen:not(.np-content-solo):not(.np-content-duo):not(.np-content-lyrics) .np-progress-wrap {
   width: 100% !important;
-  max-width: 380px;
+  max-width: 360px;
   margin-left: auto;
   margin-right: auto;
   flex: 0 0 auto;
+}
+
+/* 视频背景 / 「漫游」canvas 背景接管画面时隐藏专辑封面（跟随桌面端视频背景规则：
+   封面 display:none、信息区贴底靠住主控）。手机/平板的 solo / 无模式封面规则
+   权重更高且写了 display:flex / justify-content:center，这里必须 !important */
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen:has(.np-bg.video-active) .np-cover-wrap,
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-bg-nomand .np-cover-wrap {
+  display: none !important;
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen:has(.np-bg.video-active) .np-panel--info.active,
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-bg-nomand .np-panel--info.active {
+  justify-content: flex-end !important;
 }
 
 /* lyrics：顶部迷你信息条 + 歌词 + 主控 */
@@ -220,8 +279,9 @@ html:not([data-layout="phone"]) .ios-settings-chevron {
   grid-area: mini;
   align-items: center;
   gap: 12px;
+  /* 去掉胶囊底板：封面与歌词列左缘对齐，文字直接落在面板表面 */
   margin: 0 !important;
-  padding: 4px 2px 6px !important;
+  padding: 0 !important;
   border-radius: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
@@ -334,24 +394,24 @@ html[data-layout="phone"] .app-shell {
 html[data-layout="phone"] .content-pane {
   background: var(--md-surface);
 }
+/* Sheet 展开/收起时背景页只做合成器友好的缩放（transform）；不再动画 border-radius /
+   filter: brightness——整窗重绘（尤其带 backdrop-filter 的子层）是移动端掉帧的主因。
+   圆角随类切换即时生效，Sheet 本身已盖住大部分背景 */
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .content-pane {
   transform-origin: center top;
-  transition: transform 380ms cubic-bezier(0.32, 0.72, 0, 1),
-              border-radius 380ms cubic-bezier(0.32, 0.72, 0, 1),
-              filter 380ms cubic-bezier(0.32, 0.72, 0, 1);
+  transition: transform 360ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 :is(html[data-layout="phone"], html[data-layout="tablet"]) body.np-fullscreen .content-pane {
   transform: scale(0.93) translate3d(0, calc(var(--ios-safe-top) * 0.25 + 6px), 0);
   border-radius: 24px !important;
   overflow: hidden !important;
-  filter: brightness(0.76);
 }
 
 /* 1.3b 窗口标题栏避让：全屏 Sheet 盖住整窗，但窗口栏（拖动 / 最小化 / 最大化 / 关闭）
        必须继续可达——与桌面 body.np-fullscreen 一致：标题栏透明悬浮在 Sheet 之上，
        只保留右侧窗口按钮；Sheet 顶部用 --resp-winbar-h 让出 36px（见 §1.2 padding）。
        全窗口全屏（F11，body.window-fullscreen）时标题栏隐藏、变量归零。 */
-:is(html[data-layout="phone"], html[data-layout="tablet"]) body.np-fullscreen .title-bar {
+:is(html[data-layout="phone"], html[data-layout="tablet"]) body:is(.np-fullscreen, .roam-active) .title-bar {
   display: flex !important;
   position: fixed !important;
   top: 0;
@@ -370,10 +430,10 @@ html[data-layout="phone"] .content-pane {
   box-sizing: border-box;
   z-index: 1200 !important;
 }
-:is(html[data-layout="phone"], html[data-layout="tablet"]) body.np-fullscreen .title-bar-left {
+:is(html[data-layout="phone"], html[data-layout="tablet"]) body:is(.np-fullscreen, .roam-active) .title-bar-left {
   display: none !important;
 }
-:is(html[data-layout="phone"], html[data-layout="tablet"]) body.np-fullscreen .title-bar-right {
+:is(html[data-layout="phone"], html[data-layout="tablet"]) body:is(.np-fullscreen, .roam-active) .title-bar-right {
   display: flex !important;
   align-items: center;
   height: 36px;
@@ -383,6 +443,10 @@ html[data-layout="phone"] .content-pane {
 :is(html[data-layout="phone"], html[data-layout="tablet"]) body.window-fullscreen .title-bar {
   display: none !important;
 }
+/* 紧凑布局标题栏只留应用名：窄屏标题栏空间有限，版本号（关于页仍可查）不占位 */
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .title-bar-version {
+  display: none !important;
+}
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.mobile-sheet-opening {
   animation: none !important;
 }
@@ -390,6 +454,8 @@ html[data-layout="phone"] .content-pane {
   animation: none !important;
   pointer-events: none !important;
 }
+/* 封面共享元素幽灵层：只做合成器属性动画（transform + clip-path 圆角 + opacity）。
+   不做 box-shadow 插值、不用 border-radius 动画——两者都会让整块幽灵每帧重绘 */
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .mobile-am-cover-ghost {
   position: fixed;
   z-index: 10050;
@@ -400,8 +466,7 @@ html[data-layout="phone"] .content-pane {
   align-items: center;
   justify-content: center;
   background: var(--md-surface-container-highest);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.28);
-  will-change: transform, border-radius, opacity;
+  will-change: transform, clip-path, opacity;
 }
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .mobile-am-cover-ghost img {
   width: 100%;
@@ -450,11 +515,111 @@ html[data-layout="phone"] .cmd-dialog {
   max-height: 82dvh !important;
 }
 
+/* 1.6 上下文菜单 bottom sheet：紧凑布局下（曲目 / 专辑 / 封面 / 艺人 / 通用操作）
+   菜单不再浮在点按位置，而是贴窗口底边铺开的底部弹层：
+   - 满宽（平板居中限宽 600）、顶部 28px 圆角、贴底、限高 86dvh 内部滚动
+   - 视觉沿用桌面 .mdx：毛玻璃底板 + 取色光晕（弹层面积大，底板浓度提到 92% 防透花）、
+     卡片外角 16 与桌面菜单一致、行卡 4 静置 → 按压 12 变形。
+     抬头（48 封面 / 15px 标题 / tonal 复制钮）与快速块（24 图标 / 12 标签）的比例在
+     web/style.css 统一改，桌面与移动端同步生效；这里只把外框换成底部弹层几何与滑入滑出
+   - 顶部抓手（.context-sheet-handle，JS 在弹层模式插入）
+   - 子菜单（倍速/歌单/艺人等）不另浮一层，改为弹层内子页 .context-sheet-subpage
+   桌面端（≥1100）不命中这些规则，仍走锚点定位 + 液滴形变 */
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .context-menu-container.is-sheet {
+  position: fixed;
+  top: auto;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: auto;
+  max-width: none;
+  max-height: 86dvh;
+  margin: 0;
+  /* 周圈留白统一 16：左右/底 = 16，顶 = 6 内边距 + 抓手(4 + 下 6) 也正好 16，
+     抓手上下各 6 居中；卡片距弹层上边和侧边内间距相同 */
+  --md-comp-mdx-shell-padding: 16px;
+  padding: calc(var(--md-comp-mdx-shell-padding) - 10px) var(--md-comp-mdx-shell-padding)
+           calc(var(--md-comp-mdx-shell-padding) + var(--ios-safe-bottom));
+  /* 底部弹层外框用 M3 大圆角 28（桌面浮窗 24） */
+  --md-comp-mdx-shape: 28px;
+  /* 卡片外角跟普通菜单一样用 16（不被 28 − 16 的公式压成 12）：抬头 16/16/4/4、末行 4/4/16/16 */
+  --md-comp-seglist-container-shape: 16px;
+  /* 弹层面积是浮窗的数倍，64% 透底会把背后彩色页面大片透进来、底色发花；
+     提到 92% 稳定成 surface-container 底色，只留一点取色玻璃感（暗色见下方 dark 规则） */
+  --md-comp-mdx-plate: color-mix(in srgb, var(--md-surface-container) 92%, transparent);
+  border-radius: 28px 28px 0 0;
+  transform: translate3d(0, 100%, 0);
+  transition: transform 380ms cubic-bezier(0.32, 0.72, 0, 1);
+  will-change: transform;
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .context-menu-container.is-sheet.sheet-open {
+  transform: translate3d(0, 0, 0);
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .context-menu-container.is-sheet.sheet-closing {
+  transition-duration: 220ms;
+  transition-timing-function: cubic-bezier(0.4, 0, 1, 1);
+}
+html[data-theme="dark"] .context-menu-container.is-sheet {
+  --md-comp-mdx-plate: color-mix(in srgb, var(--md-surface-container-high) 92%, transparent);
+}
+/* 平板：弹层居中限宽，不横跨整块大屏 */
+html[data-layout="tablet"] .context-menu-container.is-sheet {
+  width: min(600px, calc(100vw - 32px));
+  margin-inline: auto;
+  max-height: 80dvh;
+}
+/* 弹层抓手：与 .mdx 光晕（::before）区分，用真实元素 */
+.context-menu-container.is-sheet > .context-sheet-handle {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 4px;
+  margin: 0 auto 6px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--md-on-surface-variant) 40%, transparent);
+  pointer-events: none;
+}
+.context-menu-container.is-sheet > .context-menu-list {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+/* 弹层内子页（返回行 + 子菜单内容）：保持同一壳的贴底形态，内容区自行滚动 */
+.context-menu-container.is-sheet > .context-sheet-subpage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--md-comp-seglist-gap);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  animation: ctx-sheet-page-in 280ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+.context-menu-container.is-sheet .context-sheet-subpage > .context-submenu-list {
+  flex: 0 0 auto;
+  min-height: 0;
+  overflow: visible;
+}
+@keyframes ctx-sheet-page-in {
+  from { opacity: 0; transform: translate3d(28px, 0, 0); }
+  to   { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .context-menu-container.is-sheet,
+  .context-menu-container.is-sheet > .context-sheet-subpage {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
 
 /* ── 2. 手机布局（≤767px）───────────────────────────────────────────── */
 html[data-layout="phone"] {
-  --ios-bottom-nav-h: 64px;
-  --ios-mini-h: 92px;
+  /* PixelPlayer 底部栈：导航浮卡 56px（仅图标，无文字标签）+ 底部离屏 10px = 66px 占位；
+     迷你条 60px（M3E List 与底栏连排，无间隙）= 60px 占位（供内容区 padding-bottom 复用） */
+  --ios-bottom-nav-h: 66px;
+  --ios-mini-h: 64px;
   --ios-subbar-h: 36px;
   --ios-page-px: 16px;
   --track-list-inset: var(--ios-page-px);
@@ -497,6 +662,11 @@ html[data-layout="phone"] .title-bar {
 html[data-layout="phone"] .title-bar-left {
   min-width: 0;
   flex: 1 1 auto;
+}
+/* 桌面靠返回键的 40px 占位槽把品牌区顶出边距（logo 距左 44px）；手机非子页隐藏了返回键，
+   若沿用 4px 内边距 logo 会贴死窗口左缘。子页保留 4px（返回键与桌面同位），普通页对齐页面留白 */
+html[data-layout="phone"] body:not(.ios-subpage) .title-bar-left {
+  padding-left: var(--ios-page-px);
 }
 html[data-layout="phone"] body:not(.ios-subpage) .title-bar-back,
 html[data-layout="phone"] body.ios-subpage .title-bar-logo,
@@ -554,51 +724,65 @@ html[data-layout="phone"] body.settings-active .content-pane {
 }
 
 /* 4. Bottom Navigation Bar (moved from left .nav-drawer) */
+  /* 底栏 = 侧边栏的横向变体（M3E List 下行）：不透明 surface、左右 20px 留边、
+     底部离屏 10px；与上方迷你条（M3E List 上行）分割式相邻——中间留 4px 缝，
+     接缝角 4px 小圆角、外角与桌面侧栏/迷你条一致取 --island-radius（16px）。
+     条目与侧栏竖排条目同款：胶囊包图标、文字在下，仅整体横排 */
   html[data-layout="phone"] .nav-drawer,
   html[data-layout="phone"] body.settings-active .nav-drawer,
   html[data-layout="phone"] body.nav-wide .nav-drawer {
     display: flex !important;
     position: fixed !important;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    width: 100% !important;
-    height: calc(var(--ios-bottom-nav-h) + var(--ios-safe-bottom));
+    left: 20px;
+    right: 20px;
+    width: auto !important;
+    bottom: calc(var(--ios-safe-bottom) + 10px);
+    height: 56px;
     margin: 0 !important;
-    padding: 4px 8px var(--ios-safe-bottom) !important;
-    border-radius: 0 !important;
+    padding: 4px 10px !important;
+    border-radius: 4px 4px var(--island-radius) var(--island-radius) !important;
     clip-path: none !important;
     flex-direction: row !important;
     align-items: center !important;
-    justify-content: center;
-    background: color-mix(in srgb, var(--md-surface-container) 92%, transparent);
-    -webkit-backdrop-filter: blur(22px) saturate(1.4);
-    backdrop-filter: blur(22px) saturate(1.4);
-    border-top: 1px solid color-mix(in srgb, var(--md-outline-variant) 45%, transparent);
-    z-index: 800;
+    /* 悬浮玻璃底栏：半透明 surface-container + 背景模糊，滚动内容从条后透出；
+       描边取 outline-variant 低透明度做玻璃边，避免纯色块压住画面 */
+    background: color-mix(in srgb, var(--md-surface-container) 72%, transparent);
+    -webkit-backdrop-filter: blur(18px) saturate(1.5);
+    backdrop-filter: blur(18px) saturate(1.5);
+    border: 1px solid color-mix(in srgb, var(--md-outline-variant) 28%, transparent) !important;
     box-sizing: border-box;
+    z-index: 800;
+  }
+  /* 迷你条不存在的页面（设置/引导）：底栏是独行，补齐顶角 */
+  html[data-layout="phone"] body.settings-active .nav-drawer,
+  html[data-layout="phone"] body.onboarding-active .nav-drawer {
+    border-radius: var(--island-radius) !important;
   }
 
   html[data-layout="phone"] .nav-drawer .nav-section.nav-main {
     flex-direction: row !important;
     align-items: center !important;
-    justify-content: space-around;
-    gap: 2px;
+    justify-content: space-evenly;
+    gap: 6px;
     width: 100%;
     height: 100%;
   }
 
+  /* 条目 = 侧栏条目原样（胶囊包图标、文字在下），仅整体横排：
+     选中项 secondaryContainer 胶囊 + 亮色 label，未选中灰 icon+label */
   html[data-layout="phone"] .nav-drawer .nav-item,
   html[data-layout="phone"] body.nav-wide .nav-drawer .nav-item {
-    flex: 1 1 0;
+    flex: 1 1 0 !important;
+    width: auto !important;
     min-width: 0;
-    min-height: 52px;
+    min-height: 44px;
     height: 100%;
     padding: 4px 2px !important;
     flex-direction: column !important;
     justify-content: center !important;
     align-items: center !important;
-    gap: 3px !important;
+    gap: 0 !important;
+    background: transparent;
   }
 
   html[data-layout="phone"] .nav-drawer .nav-item-ios-only {
@@ -610,15 +794,17 @@ html[data-layout="phone"] body.settings-active .content-pane {
   }
 
   html[data-layout="phone"] .nav-drawer .nav-indicator {
-    width: 52px;
-    height: 30px;
+    width: 56px;
+    height: 32px;
+    background: transparent;
+  }
+  html[data-layout="phone"] .nav-drawer .nav-item.active .nav-indicator {
+    background: var(--md-secondary-container);
   }
 
+  /* 暂时隐藏文字标签：底栏只留图标（胶囊包选中项），条高压到 56px */
   html[data-layout="phone"] .nav-drawer .nav-label {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 100%;
+    display: none !important;
   }
 
   html[data-layout="phone"] body.np-fullscreen .nav-drawer {
@@ -647,19 +833,19 @@ html[data-layout="phone"] body.settings-active .content-pane {
   html[data-layout="phone"] .nav-drawer .nav-item.nav-playlists-nav-item.ios-nav-hidden {
     display: none !important;
   }
-  /* 5. 迷你播放器：沿用桌面组件（92px：进度条行 + 主行：信息 / prev·play·next / 展开），
-        只改摆位（悬浮在底栏上方）。窄宽按需删减控件：次级功能区在放不下时隐藏（见下方容器查询），
-        完整功能在播放 Sheet 内 */
+  /* 5. 迷你播放器：沿用桌面组件（92px：进度条行 + 主行：信息 / prev·play·next），
+        只改摆位（悬浮在底栏上方）。次级功能区在手机宽度放不下时隐藏（见下方容器查询），
+        完整功能在播放 Sheet 内；展开不设独立 caret 按钮——整条迷你播放器主体点击/上滑即展开 */
   html[data-layout="phone"] .mini-player,
   html[data-layout="phone"] body:not(.player-collapsed) .mini-player {
     display: flex !important;
     flex-direction: column !important;
     align-items: stretch !important;
     position: fixed !important;
-    left: 8px;
-    right: 8px;
-    bottom: calc(var(--ios-bottom-nav-h) + 8px + var(--ios-safe-bottom)) !important;
-    height: var(--ios-mini-h);
+    left: 20px;
+    right: 20px;
+    bottom: calc(var(--ios-safe-bottom) + var(--ios-bottom-nav-h) + 4px) !important;
+    height: 60px;
     z-index: 810;
   }
   html[data-layout="phone"] body.settings-active .mini-player,
@@ -674,25 +860,95 @@ html[data-layout="phone"] body.settings-active .content-pane {
     gap: 8px;
     padding: 0 10px 4px;
   }
-  html[data-layout="phone"] .mini-player-left {
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-left {
     gap: 10px;
   }
-  html[data-layout="phone"] .mini-player-center {
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-center {
     flex: 0 0 auto;
     min-width: 0;
     max-width: none;
     width: auto;
   }
   /* 触摸没有 hover：歌词层不切换，播放控制常显（歌词元素保留在 DOM） */
-  html[data-layout="phone"] .mini-player-center .mini-lrc {
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-center .mini-lrc {
     display: none !important;
   }
-  html[data-layout="phone"] .mini-player-center.has-lyric .mini-player-controls {
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-center.has-lyric .mini-player-controls {
     opacity: 1 !important;
     pointer-events: auto !important;
   }
-  html[data-layout="phone"] .mini-player-right {
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-right {
     flex: 0 0 auto;
+  }
+  /* 紧凑迷你条不摆次级功能区（shuffle/repeat/like/音频模式/cast 都在展开的 Sheet / 全屏里） */
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player .mini-secondary-controls {
+    display: none !important;
+  }
+  /* 手机悬浮迷你条整条复刻 Pixel Player（源码/截图实测：条高 ≈59dp、
+     圆封面 ≈44dp、prev/next/play 三键全部 ≈34dp 圆、键距 7-8dp）：
+     纯封面主色条底（JS 取色 --mini-dominant，--mini-dominant-ink 为其对比墨色）、
+     无进度行。未取到色（无封面/取色失败）时全部退回原半透明表面样式 */
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player {
+    height: 60px;
+    /* M3E List 分割式：上下行之间留 4px 缝，接缝处小圆角 4，外角与桌面迷你条同为 --island-radius */
+    border-radius: var(--island-radius) var(--island-radius) 4px 4px;
+    background: var(--mini-dominant, color-mix(in srgb, var(--md-surface-container-low) 88%, transparent));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-progress-inline {
+    display: none !important;
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-main {
+    gap: 10px;
+    padding: 0 12px;
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-cover {
+    width: 44px;
+    height: 44px;
+    /* 圆角矩形封面（与桌面迷你条同 12px 圆角，不再用圆形裁切） */
+    border-radius: 12px;
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-title {
+    font-size: 15px;
+    color: var(--mini-dominant-ink, var(--md-on-surface));
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-artist {
+    color: color-mix(in srgb, var(--mini-dominant-ink, var(--md-on-surface-variant)) 68%, transparent);
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-controls {
+    gap: 8px;
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-controls .mini-btn {
+    width: 34px;
+    height: 34px;
+    background: color-mix(in srgb, var(--mini-dominant, var(--md-surface-container-high)) 55%, black);
+    color: color-mix(in srgb, var(--mini-dominant, var(--md-on-surface)) 18%, white);
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-controls .mini-btn .material-symbols-rounded {
+    font-size: 18px;
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-controls .mini-btn:hover,
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player-controls .mini-btn:active {
+    background: color-mix(in srgb, var(--mini-dominant, var(--md-surface-container-high)) 65%, black);
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-btn-play,
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-btn-play.playing {
+    flex: 0 0 auto;
+    width: 34px;
+    min-width: 34px;
+    max-width: 34px;
+    height: 34px;
+    border-radius: 9999px;
+    background: color-mix(in srgb, var(--mini-dominant, var(--md-primary)) 30%, white);
+    color: color-mix(in srgb, var(--mini-dominant, var(--md-on-primary)) 55%, black);
+  }
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-btn-play .material-symbols-rounded {
+    font-size: 20px;
+  }
+  /* 展开钮只属于桌面布局：手机/平板点整条迷你播放器主体即展开 Sheet */
+  :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-btn-expand {
+    display: none !important;
   }
   /* 手机不再把「漫游」当桌面沉浸视图排除：底栏 / 更多里都能进 */
 
@@ -777,6 +1033,93 @@ html[data-layout="phone"] body.settings-active .content-pane {
   }
   html[data-layout="phone"] .ym-page {
     --ym-gutter: var(--ios-page-px) !important;
+    /* 手机浏览轨道里的一张卡片：比「刚好两张」略窄，右侧露出下一张的边缘提示可横滑 */
+    --ym-phone-card: calc((100cqw - var(--ios-page-px) * 2 - 16px) / 2.25);
+  }
+  /* 区块标题对齐 16px 页面留白（桌面 .section-heading 是 28px，手机会比卡片多缩进 12px） */
+  html[data-layout="phone"] .ym-section .section-heading {
+    padding-left: var(--ios-page-px);
+    padding-right: var(--ios-page-px);
+  }
+  /* 首页改为手机浏览节奏：卡片轨道略缩，区块间距收紧 */
+  html[data-layout="phone"] .ym-section {
+    margin-top: 24px;
+  }
+  html[data-layout="phone"] .ym-section:first-of-type {
+    margin-top: 16px;
+  }
+  /* 今日精选（bento 栅格）在手机上是整屏高的大方块，改成和其它合集同款横滑轨道：
+     首卡（featured）大卡占 ~78% 宽、16:10 图，其余常规卡与轨道卡同宽 */
+  html[data-layout="phone"] .ym-hero {
+    display: flex !important;
+    grid-template-columns: none !important;
+    align-items: flex-start;
+    gap: 16px;
+    padding: 10px var(--ios-page-px) 6px;
+    margin-top: -6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scroll-snap-type: x mandatory;
+    scroll-padding-left: var(--ios-page-px);
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  html[data-layout="phone"] .ym-hero::-webkit-scrollbar {
+    height: 0;
+  }
+  html[data-layout="phone"] .ym-hero > .ym-card {
+    scroll-snap-align: start;
+  }
+  html[data-layout="phone"] .ym-hero > .ym-card--featured {
+    width: calc(100cqw - var(--ios-page-px) * 2 - 44px) !important;
+    grid-column: auto !important;
+    grid-row: auto !important;
+  }
+  html[data-layout="phone"] .ym-hero > .ym-card--featured .ym-card-art {
+    aspect-ratio: 16 / 10;
+  }
+  html[data-layout="phone"] .ym-hero > .ym-card--featured .ym-card-name {
+    font-size: 18px;
+    line-height: 24px;
+  }
+  html[data-layout="phone"] .ym-hero > .ym-card--solo {
+    width: calc(100cqw - var(--ios-page-px) * 2) !important;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+  html[data-layout="phone"] .ym-hero > .ym-card--solo .ym-card-art {
+    width: 100%;
+    aspect-ratio: 16 / 10;
+  }
+  html[data-layout="phone"] .ym-rail {
+    gap: 16px;
+    scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+  html[data-layout="phone"] .ym-rail > .ym-card,
+  html[data-layout="phone"] .ym-hero > .ym-card:not(.ym-card--featured):not(.ym-card--solo) {
+    width: var(--ym-phone-card) !important;
+    flex: 0 0 auto;
+  }
+  /* 触屏没有鼠标悬停：轨道左右箭头永远不出现（滑动代替），悬停上浮也不保留「粘住」态 */
+  html[data-layout="phone"] .ym-rail-btn {
+    display: none !important;
+  }
+  html[data-layout="phone"] .ym-card:hover {
+    transform: none;
+  }
+  /* 手机断点的窗口不一定真的没有鼠标（桌面窄窗）：有精细指针时恢复悬浮箭头与卡片上浮，
+     鼠标用和桌面相同的箭头翻页，不露出滚动条 */
+  @media (hover: hover) and (pointer: fine) {
+    html[data-layout="phone"] .ym-rail-btn {
+      display: flex !important;
+    }
+    html[data-layout="phone"] .ym-card:hover {
+      transform: translateY(-4px);
+    }
   }
   html[data-layout="phone"] .ym-stats-overview {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
@@ -916,7 +1259,7 @@ html[data-layout="phone"] body.settings-active .content-pane {
         - Top #np-content-switch keeps ONLY solo / lyrics (双栏 is desktop-only); queue via #btn-ios-queue
         - Apple Music mutual-exclusion logic between lyrics and queue
         - Secondary controls strictly match main controls width
-        - Lyrics/Queue top #np-mini-info has NO pill/rounded-rect background */
+        - Lyrics/Queue top #np-mini-info has no container plate (transparent, zero padding, rounded-rect cover) */
   html[data-layout="phone"] .now-playing-pane:not(.fullscreen) {
     display: none !important;
   }
@@ -926,6 +1269,10 @@ html[data-layout="phone"] body.settings-active .content-pane {
   }
 
   html[data-layout="phone"] .now-playing-pane.fullscreen {
+    /* 统一内容列宽：与 .np-main-controls / .np-secondary-controls 的内容区一致
+       （外层 max-width 360、左右各 20 内边距 → 列宽 = min(面板宽, 360) - 40）。
+       封面、信息、歌词胶囊、歌词文字全部收进这一列，两视图视觉内边距一致 */
+    --np-phone-col: calc(min(100%, 360px) - 40px);
     position: fixed !important;
     inset: 0 !important;
     width: 100vw !important;
@@ -1000,12 +1347,14 @@ html[data-layout="phone"] body.settings-active .content-pane {
     align-items: center;
     flex: 1 1 auto;
     min-height: 0;
+    container-type: size;
   }
   html[data-layout="phone"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-cover {
-    width: min(82vw, 360px, 40dvh);
-    height: min(82vw, 360px, 40dvh);
+    width: min(100cqw, 100cqh, var(--np-phone-col, 320px));
+    height: auto;
     max-width: 100%;
     max-height: 100%;
+    aspect-ratio: 1;
   }
   /* Generous touch hit target for progress bar dragging on iPhone */
   html[data-layout="phone"] .now-playing-pane.fullscreen .np-progress-bar {
@@ -1013,15 +1362,15 @@ html[data-layout="phone"] body.settings-active .content-pane {
     touch-action: none !important;
   }
 
-  /* Match exact width & horizontal alignment between main controls and secondary controls */
+  /* 与桌面紧凑版同列宽（360 含 20 内缩 = 内容 320），按钮比例照搬桌面紧凑样式 */
   html[data-layout="phone"] .now-playing-pane.fullscreen .np-main-controls,
   html[data-layout="phone"] .now-playing-pane.fullscreen .np-secondary-controls {
     width: 100% !important;
     max-width: 360px !important;
     margin-left: auto !important;
     margin-right: auto !important;
-    padding-left: 8px !important;
-    padding-right: 8px !important;
+    padding-left: 20px !important;
+    padding-right: 20px !important;
     box-sizing: border-box !important;
   }
   html[data-layout="phone"] .now-playing-pane.fullscreen .np-secondary-controls {
@@ -1029,7 +1378,7 @@ html[data-layout="phone"] body.settings-active .content-pane {
     margin-bottom: 6px !important;
   }
 
-  /* Mode 2: lyrics only — #np-mini-info at top WITHOUT rounded-rect background */
+  /* Mode 2: lyrics only — #np-mini-info at top sits directly on the surface (no plate) */
   html[data-layout="phone"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) {
     grid-template-columns: 1fr !important;
     grid-template-rows: auto auto 1fr auto !important;
@@ -1046,7 +1395,7 @@ html[data-layout="phone"] body.settings-active .content-pane {
     align-items: center;
     gap: 12px;
     margin: 0 !important;
-    padding: 4px 2px 6px !important;
+    padding: 0 !important;
     border-radius: 0 !important;
     background: transparent !important;
     box-shadow: none !important;
@@ -1084,9 +1433,23 @@ html[data-layout="phone"] body.settings-active .content-pane {
     display: flex !important;
     padding-top: 0 !important;
     min-height: 0;
+    /* 歌词列与「正在播放」同宽居中（此前满宽贴 Sheet 18px 内距，比封面页窄一截） */
+    width: var(--np-phone-col);
+    max-width: 100%;
+    margin-left: auto;
+    margin-right: auto;
+  }
+  /* 迷你信息胶囊同列（含队列模式）；此前 margin:0 + 满宽贴边 */
+  html[data-layout="phone"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) .np-mini-info,
+  html[data-layout="phone"] .now-playing-pane.fullscreen.ios-queue-open .np-mini-info {
+    width: var(--np-phone-col);
+    max-width: 100%;
+    margin-left: auto !important;
+    margin-right: auto !important;
+    box-sizing: border-box;
   }
   html[data-layout="phone"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) .np-lyrics:not(:has(.np-lyrics-placeholder)) {
-    padding: 20% 8px 34% !important;
+    padding: 20% 0 34% !important;
   }
   html[data-layout="phone"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) .np-lyrics:has(.np-lyrics-placeholder) {
     width: 100%;
@@ -1246,25 +1609,31 @@ html[data-layout="phone"] body.settings-active .content-pane {
   }
 
   /* 设置行沿用桌面组件与桌面字号；仅当行尾是宽控件（下拉/滑杆/输入）时折成两行，
-     label 在上、控件满宽在下（开关等短控件仍保持桌面单行右对齐） */
+     label 在上、控件满宽在下（开关等短控件仍保持桌面单行右对齐）。
+     纯 chevron 的跳转行（.md-row-btn / .add-lib-row / 关于页条目）不是宽控件，不能折行，
+     否则箭头会被 flex:1 0 100% 挤到标题下方另起一行（歌词搜索结果、艺术家候选、设备列表等全中招） */
   html[data-layout="phone"] .settings-row {
     gap: 12px !important;
   }
-  html[data-layout="phone"] .settings-row:not(:has(.toggle)) {
+  html[data-layout="phone"] .settings-row:not(:has(.toggle)):not(.md-row-btn):not(.add-lib-row):not(.about-action-row):not(.about-panel-row) {
     flex-wrap: wrap !important;
     align-items: center !important;
   }
-  html[data-layout="phone"] .settings-row:not(:has(.toggle)) .settings-row-body {
+  html[data-layout="phone"] .settings-row:not(:has(.toggle)):not(.md-row-btn):not(.add-lib-row):not(.about-action-row):not(.about-panel-row) .settings-row-body {
     flex: 1 1 0 !important;
     min-width: 0 !important;
   }
-  html[data-layout="phone"] .settings-row:not(:has(.toggle)) .settings-row-trailing {
+  html[data-layout="phone"] .settings-row:not(:has(.toggle)):not(.md-row-btn):not(.add-lib-row):not(.about-action-row):not(.about-panel-row) .settings-row-trailing {
     flex: 1 0 100% !important;
     width: 100% !important;
     margin-left: 0 !important;
     padding-top: 2px;
     display: flex !important;
     justify-content: flex-start !important;
+  }
+  /* 歌词搜索结果行：整行可点，移动端不需要行尾箭头 */
+  html[data-layout="phone"] .np-lyrics-search-dialog .settings-row-trailing {
+    display: none !important;
   }
   html[data-layout="phone"] .settings-row .md-dropdown,
   html[data-layout="phone"] .settings-row .md-dropdown-trigger,
@@ -1284,20 +1653,145 @@ html[data-layout="phone"] body.settings-active .content-pane {
     min-width: 0 !important;
   }
 
-  /* 9. iPhone More Popup (.mdx style) & Dedicated More Page */
+  /* 9. iPhone More Popup (bottom sheet, 对齐 .context-menu-container.is-sheet) & Dedicated More Page
+        「更多」从右下浮窗改成贴底 sheet：满宽、顶部 28 圆角、遮罩压暗、抓手、滑入 380/滑出 220。
+        底板沿用 .mdx 玻璃滴，浓度提高到 92%（弹层面积大，64% 透底会发花）。 */
+  .ios-more-scrim { display: none !important; }
+  html[data-layout="phone"] .ios-more-scrim {
+    display: block !important;
+    position: fixed;
+    inset: 0;
+    /* 与 .np-mobile-sheet-scrim 同层：漫游下底栏（1150）/标题栏（1200）/面板（1100）都要被压住 */
+    z-index: 1240;
+    background: rgba(0, 0, 0, 0.32);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms var(--ease-standard);
+  }
+  html[data-layout="phone"] .ios-more-scrim.open {
+    opacity: 1;
+    pointer-events: auto;
+  }
   html[data-layout="phone"] .ios-more-popup {
     position: fixed;
-    right: 12px;
-    bottom: calc(var(--ios-bottom-nav-h) + var(--ios-mini-h) + 18px + var(--ios-safe-bottom));
-    width: min(260px, calc(100vw - 24px));
-    max-height: 62dvh;
-    z-index: 950;
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: auto;
+    max-height: 86dvh;
+    /* 与 .np-mobile-sheet 同层：漫游开启时底栏抬到 1150，这里必须在其上才弹得出来 */
+    z-index: 1250;
     display: flex;
     flex-direction: column;
-    animation: nav-submenu-in var(--motion-spatial-fast);
+    box-sizing: border-box;
+    --md-comp-mdx-shell-padding: 16px;
+    --md-comp-mdx-shape: 28px;
+    --md-comp-seglist-container-shape: 16px;
+    --md-comp-mdx-plate: color-mix(in srgb, var(--md-surface-container) 92%, transparent);
+    padding: calc(var(--md-comp-mdx-shell-padding) - 10px) var(--md-comp-mdx-shell-padding) calc(var(--md-comp-mdx-shell-padding) + var(--ios-safe-bottom));
+    border-radius: 28px 28px 0 0;
+    transform: translate3d(0, 100%, 0);
+    transition: transform 380ms cubic-bezier(0.32, 0.72, 0, 1);
+    will-change: transform;
+  }
+  html[data-theme="dark"] .ios-more-popup {
+    --md-comp-mdx-plate: color-mix(in srgb, var(--md-surface-container-high) 92%, transparent);
   }
   html[data-layout="phone"] .ios-more-popup[hidden] {
     display: none !important;
+  }
+  html[data-layout="phone"] .ios-more-popup.sheet-open {
+    transform: translate3d(0, 0, 0);
+  }
+  html[data-layout="phone"] .ios-more-popup.sheet-closing {
+    transition-duration: 220ms;
+    transition-timing-function: cubic-bezier(0.4, 0, 1, 1);
+  }
+  html[data-layout="phone"] .ios-more-handle {
+    flex: 0 0 auto;
+    width: 32px;
+    height: 4px;
+    margin: 0 auto 6px;
+    border-radius: 9999px;
+    background: color-mix(in srgb, var(--md-on-surface-variant) 40%, transparent);
+    pointer-events: none;
+  }
+  /* 内容滚动容器：根列表（其余页面入口）与歌单区（一级直接铺开 / 二级返回列表）都在里面 */
+  html[data-layout="phone"] .ios-more-body {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  html[data-layout="phone"] .ios-more-body > .md-seglist { flex: 0 0 auto; }
+  html[data-layout="phone"] .ios-playlists-section {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  html[data-layout="phone"] .ios-playlists-head {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 40px;
+    padding: 0 2px;
+  }
+  html[data-layout="phone"] .ios-playlists-back {
+    width: 36px;
+    height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--md-on-surface-variant);
+    border-radius: 9999px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  html[data-layout="phone"] .ios-playlists-back:active { background: var(--md-state-pressed); }
+  html[data-layout="phone"] .ios-playlists-actions {
+    margin-left: auto;
+    display: flex;
+    gap: 6px;
+  }
+  html[data-layout="phone"] .ios-playlists-actions .nav-playlist-action {
+    width: 36px;
+    height: 36px;
+  }
+  html[data-layout="phone"] .ios-playlist-row > .pl-art { flex: 0 0 auto; }
+  html[data-layout="phone"] .ios-playlists-empty {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 12px;
+    color: var(--md-on-surface-variant);
+    font-size: 14px;
+    line-height: 20px;
+  }
+  html[data-layout="phone"] .ios-more-page .ios-playlists-section {
+    padding: 0;
+    margin-top: 10px;
+  }
+  html[data-layout="phone"] .ios-more-page .ios-playlists-section > .ios-playlists-head {
+    padding-left: var(--ios-page-px);
+    padding-right: var(--ios-page-px);
+  }
+  html[data-layout="phone"] .ios-more-page .ios-playlists-section > .md-seglist {
+    --md-comp-seglist-inset: var(--ios-page-px);
+    margin-inline: 0 !important;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html[data-layout="phone"] .ios-more-popup,
+    html[data-layout="phone"] .ios-more-scrim { transition: none !important; }
   }
   html[data-layout="phone"] .ios-more-page {
     padding: 0 0 24px;
@@ -1316,6 +1810,46 @@ html[data-layout="phone"] body.settings-active .content-pane {
   html[data-layout="phone"] .track-row .track-more-btn {
     opacity: 1 !important;
     visibility: visible !important;
+  }
+  /* 触摸没有 hover（与上面曲目行 more 钮同一约定）：
+     发现页/首页媒体卡的播放钮、统计柱的数值标签桌面靠 hover 显现 → 手机常显 */
+  html[data-layout="phone"] .ym-card-play,
+  html[data-layout="phone"] .ym-chart-bar-count {
+    opacity: 1;
+  }
+  html[data-layout="phone"] .ym-card-play {
+    transform: none;
+    /* 触屏点按目标放大到 44px（常规卡）/ 48px（featured 大卡） */
+    width: 44px;
+    height: 44px;
+    right: 8px;
+    bottom: 8px;
+  }
+  html[data-layout="phone"] .ym-card-play .material-symbols-rounded {
+    font-size: 24px;
+  }
+  html[data-layout="phone"] .ym-card--featured .ym-card-play {
+    width: 48px;
+    height: 48px;
+    right: 12px;
+    bottom: 12px;
+  }
+  html[data-layout="phone"] .ym-card--featured .ym-card-play .material-symbols-rounded {
+    font-size: 28px;
+  }
+  /* Toast（Snackbar）让出底部栈（迷你条 + 底栏），否则会压住正在播放控件和底栏 */
+  html[data-layout="phone"] .toast-snackbar {
+    bottom: calc(var(--ios-safe-bottom) + var(--ios-bottom-nav-h) + var(--ios-mini-h) + 12px);
+    max-width: calc(100vw - 32px);
+    box-sizing: border-box;
+  }
+  /* 迷你条 / 底栏不在的状态：设置页与引导页仍留底栏（仅让出底栏），全屏 Sheet 与收起态只留安全区 */
+  html[data-layout="phone"] body.settings-active .toast-snackbar,
+  html[data-layout="phone"] body.onboarding-active .toast-snackbar {
+    bottom: calc(var(--ios-safe-bottom) + var(--ios-bottom-nav-h) + 12px);
+  }
+  html[data-layout="phone"] body.np-fullscreen .toast-snackbar {
+    bottom: calc(var(--ios-safe-bottom) + 12px);
   }
   html[data-layout="phone"] .settings-modal-wrap,
   html[data-layout="phone"] .dialog-box,
@@ -1348,27 +1882,7 @@ html[data-layout="phone"] body.settings-active .content-pane {
     to   { transform: translate3d(0, 0, 0); opacity: 1; }
   }
 
-  /* 12. Yearly Report / Story & Artwork Viewer Mobile Safe-Area Polish */
-  html[data-layout="phone"] .yr-report-body {
-    padding: 0 var(--ios-page-px) 28px !important;
-  }
-  html[data-layout="phone"] body.yr-story-open .nav-drawer,
-  html[data-layout="phone"] body.yr-story-open .mini-player {
-    display: none !important;
-  }
-  html[data-layout="phone"] body.yr-story-open .content-pane {
-    padding-top: 0 !important;
-    padding-bottom: 0 !important;
-  }
-  html[data-layout="phone"] .yr-story {
-    padding-top: var(--ios-safe-top);
-    padding-bottom: var(--ios-safe-bottom);
-    box-sizing: border-box;
-  }
-  html[data-layout="phone"] .yr-story-close {
-    top: calc(12px + var(--ios-safe-top)) !important;
-    right: 14px !important;
-  }
+  /* 12. Artwork Viewer Mobile Safe-Area Polish */
   html[data-layout="phone"] .artwork-viewer-layer {
     padding: calc(16px + var(--ios-safe-top)) 16px calc(16px + var(--ios-safe-bottom)) !important;
   }
@@ -1397,7 +1911,7 @@ html[data-layout="phone"] body.settings-active .content-pane {
    右侧播放面板收起：迷你播放器悬浮在内容区下方，点击展开全屏 Now Playing Sheet；
    设置页仍为分类 + 内容双栏。 */
 html[data-layout="tablet"] {
-  --ios-mini-h: 92px;
+  --ios-mini-h: 60px;
   --ios-subbar-h: 36px;
   --ios-page-px: 28px;
   --track-list-inset: 28px;
@@ -1416,6 +1930,15 @@ html[data-layout="tablet"] body.settings-active .app-root {
 }
 html[data-layout="tablet"] .nav-drawer-handle {
   display: none !important;
+}
+/* 平板导航轨道按内容收高：默认 stretch + 桌面 player-collapsed 的固定高度会把
+   轨道一直撑到窗口底部，歌单在菜单模式（导航只有九项）时底部空出一整块空壳。
+   歌单铺侧栏时内容超高由 max-height 封顶，nav-scroll 内部滚动 */
+html[data-layout="tablet"] .nav-drawer,
+html[data-layout="tablet"] body.player-collapsed .nav-drawer {
+  align-self: start;
+  height: auto;
+  max-height: calc(100% - 12px);
 }
 html[data-layout="tablet"] .app-shell,
 html[data-layout="tablet"] body.player-collapsed .app-shell,
@@ -1446,8 +1969,8 @@ html[data-layout="tablet"] body.settings-active .content-pane {
   margin: 0 !important;
 }
 
-/* 平板迷你播放器：直接用桌面组件（进度条行 + 信息 / 控制 / 次级控件 + 展开，92px 高），
-   只把位置让开左侧导航轨道、贴内容区底边 */
+/* 平板迷你播放器：与手机同一套紧凑条（60px 主色底 + 封面/信息/prev·play·next，无进度行、
+   无次级控件），只把位置让开左侧导航轨道、贴内容区底边 */
 html[data-layout="tablet"] .mini-player,
 html[data-layout="tablet"] body:not(.player-collapsed) .mini-player {
   display: flex !important;
@@ -1457,6 +1980,9 @@ html[data-layout="tablet"] body:not(.player-collapsed) .mini-player {
   bottom: 8px !important;
   height: var(--ios-mini-h);
   z-index: 810;
+  /* 平板上方没有底栏承托、四边都留 8px 浮空的独立岛：四角同为 --island-radius，
+     不再沿用手机上「顶圆 16 / 底 4」去对接底栏的分割式圆角 */
+  border-radius: var(--island-radius);
 }
 html[data-layout="tablet"] body.settings-active .mini-player,
 html[data-layout="tablet"] body.np-fullscreen .mini-player,
@@ -1465,7 +1991,7 @@ html[data-layout="tablet"] body.onboarding-active .mini-player {
 }
 
 /* 迷你播放器按需删减控件：宽度放不下时隐藏次级功能区（shuffle/repeat/like/audio_mode/cast），
-   只保留进度条 + 信息 + prev·play·next + 展开；完整功能在播放 Sheet 内。
+   只保留进度条 + 信息 + prev·play·next；完整功能在播放 Sheet 内。
    手机布局恒 < 760px 命中，平板窄窗同样命中，宽窗恢复桌面全量控件。 */
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .mini-player {
   container-type: inline-size;
@@ -1480,7 +2006,8 @@ html[data-layout="tablet"] body.onboarding-active .mini-player {
   }
 }
 
-/* 平板全屏 Sheet：更宽的控制与稍大的封面 */
+/* 平板全屏 Sheet：沿用桌面紧凑版列宽（360 含 20 内缩 = 内容 320），
+   主控 104·96·104 / 次控 64·56 的比例与桌面紧凑样式一致；封面同宽 320 */
 html[data-layout="tablet"] .now-playing-pane.fullscreen {
   padding: calc(var(--resp-winbar-h) + 20px) 28px 20px !important;
   gap: 14px !important;
@@ -1488,15 +2015,15 @@ html[data-layout="tablet"] .now-playing-pane.fullscreen {
 html[data-layout="tablet"] .now-playing-pane.fullscreen .np-main-controls,
 html[data-layout="tablet"] .now-playing-pane.fullscreen .np-secondary-controls,
 html[data-layout="tablet"] .now-playing-pane.fullscreen .np-volume {
-  max-width: 460px !important;
+  max-width: 360px !important;
 }
 html[data-layout="tablet"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-cover {
-  width: min(56vh, 360px) !important;
-  height: min(56vh, 360px) !important;
+  width: min(100cqw, 100cqh, 320px) !important;
+  height: auto !important;
 }
 html[data-layout="tablet"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-info,
 html[data-layout="tablet"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-progress-wrap {
-  max-width: 460px;
+  max-width: 360px;
 }
 html[data-layout="tablet"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) .np-lyrics:not(:has(.np-lyrics-placeholder)) {
   padding: 14% 32px 30% !important;
@@ -1520,4 +2047,336 @@ html[data-layout="tablet"] .folder-list {
 }
 html[data-layout="tablet"] .ym-page {
   --ym-gutter: var(--ios-page-px);
+}
+
+/* ══ 手机端「歌词和背景设置」上滑 Sheet ══════════════════════════════════
+   手机歌词页底部不再摆来源胶囊与工具条按钮：全部收进底部 Sheet（顶栏 tune 按钮打开）。
+   Sheet 内直接复用原控件（打开时搬入、关闭搬回），这里只负责版式与「常显」覆盖。 */
+.np-ios-sheet-btn { display: none !important; }
+html[data-layout="phone"] .now-playing-pane.fullscreen .np-ios-sheet-btn {
+  display: inline-flex !important;
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface);
+  margin-left: auto;
+  margin-right: 8px;
+}
+html[data-layout="phone"] .now-playing-pane.fullscreen .np-ios-sheet-btn:hover {
+  background: var(--md-surface-container-highest);
+}
+
+/* 手机：歌词页原地不再显示来源胶囊、工具条、歌词设置弹层、背景模式菜单（改由 Sheet 承载） */
+html[data-layout="phone"] .np-panel--lyrics .np-lyrics-source,
+html[data-layout="phone"] .np-panel--lyrics .np-lyrics-toolbar,
+html[data-layout="phone"] .np-panel--lyrics .np-lyrics-settings-popup,
+html[data-layout="phone"] .np-panel--lyrics .np-bg-mode-menu,
+html[data-layout="phone"] .np-bg-mode-submenu {
+  display: none !important;
+}
+
+/* Sheet 壳：默认隐藏，仅手机布局加 .open 时显示 */
+.np-mobile-sheet,
+.np-mobile-sheet-scrim { display: none !important; }
+
+html[data-layout="phone"] .np-mobile-sheet-scrim {
+  display: block !important;
+  position: fixed;
+  inset: 0;
+  z-index: 1240;
+  /* 遮罩色值与时长对齐 .context-menu-scrim（「更多」底部弹层） */
+  background: rgba(0, 0, 0, 0.32);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms var(--ease-standard);
+}
+html[data-layout="phone"] .np-mobile-sheet-scrim.open {
+  opacity: 1;
+  pointer-events: auto;
+}
+/* 壳＝与「更多」底部弹层同一个 .mdx 玻璃滴：取色光晕(::before) + 毛玻璃底板(::after)。
+   几何/底板/动效逐项对齐 .context-menu-container.is-sheet，不再用纯色容器底。 */
+html[data-layout="phone"] .np-mobile-sheet {
+  display: flex !important;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1250;
+  flex-direction: column;
+  max-height: 86dvh;
+  box-sizing: border-box;
+  padding: 0;
+  --md-comp-mdx-shell-padding: 16px;
+  --md-comp-mdx-shape: 28px;
+  --md-comp-seglist-container-shape: 16px;
+  --md-comp-mdx-plate: color-mix(in srgb, var(--md-surface-container) 92%, transparent);
+  border-radius: 28px 28px 0 0;
+  overflow: hidden;
+  transform: translate3d(0, 105%, 0);
+  visibility: hidden;
+  transition: transform 380ms cubic-bezier(0.32, 0.72, 0, 1), visibility 0s linear 380ms;
+}
+html[data-theme="dark"] .np-mobile-sheet {
+  --md-comp-mdx-plate: color-mix(in srgb, var(--md-surface-container-high) 92%, transparent);
+}
+html[data-layout="phone"] .np-mobile-sheet.open {
+  transform: translate3d(0, 0, 0);
+  visibility: visible;
+  transition: transform 380ms cubic-bezier(0.32, 0.72, 0, 1), visibility 0s;
+}
+html[data-layout="phone"] .np-mobile-sheet.closing {
+  transform: translate3d(0, 105%, 0);
+  visibility: visible;
+  transition: transform 220ms cubic-bezier(0.4, 0, 1, 1);
+}
+
+html[data-layout="phone"] .np-mobile-sheet-handle {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 4px;
+  margin: 6px auto 2px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--md-on-surface-variant) 40%, transparent);
+}
+html[data-layout="phone"] .np-mobile-sheet-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 12px 6px 24px;
+}
+html[data-layout="phone"] .np-mobile-sheet-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 600;
+  color: var(--md-on-surface);
+}
+html[data-layout="phone"] .np-mobile-sheet-close {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  cursor: pointer;
+  transition: background var(--motion-effects-fast);
+}
+html[data-layout="phone"] .np-mobile-sheet-close .material-symbols-rounded { font-size: 22px; }
+html[data-layout="phone"] .np-mobile-sheet-close:hover { background: var(--md-surface-container-high); }
+html[data-layout="phone"] .np-mobile-sheet-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 0 16px calc(20px + env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--md-comp-seglist-gap, 2px);
+}
+html[data-layout="phone"] .np-mobile-sheet-sec {
+  flex: 0 0 auto;
+  padding: 14px 6px 6px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--md-primary);
+}
+html[data-layout="phone"] .np-mobile-sheet-slot { flex: 0 0 auto; min-width: 0; }
+html[data-layout="phone"] .np-mobile-sheet-slot:empty { display: none; }
+
+/* 搬进 Sheet 的 .mdx 浮层一律拍平：去掉玻璃底板/模糊/投影/绝对定位，只留下 .md-seglist 行 */
+html[data-layout="phone"] #np-mobile-sheet .mdx {
+  --md-comp-seglist-container-shape: 16px;
+  position: static !important;
+  inset: auto !important;
+  width: 100% !important;
+  max-width: none !important;
+  min-width: 0 !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+  transform: none !important;
+  opacity: 1 !important;
+  z-index: auto !important;
+  animation: none !important;
+  transition: none !important;
+}
+html[data-layout="phone"] #np-mobile-sheet .mdx::before,
+html[data-layout="phone"] #np-mobile-sheet .mdx::after { display: none !important; }
+
+/* 歌词工具条 → 快捷操作行（同 .context-menu-quick：胶囊主按钮 + 圆形 tonal 图标钮）
+   卡片底 = --md-comp-mdx-row + 8px 内边距；搜索＝主色填充胶囊（同「立即播放」），
+   翻译 / 罗马音 / 振假名＝48px 圆形 tonal 按钮（同 quick 里的图标钮），激活态为 secondary-container。 */
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-toolbar {
+  position: static !important;
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 8px !important;
+  width: 100% !important;
+  height: auto !important;
+  padding: 8px !important;
+  border-radius: var(--md-comp-seglist-container-shape, 16px) !important;
+  background: var(--md-comp-mdx-row) !important;
+  box-shadow: none !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  overflow: visible !important;
+  z-index: auto !important;
+  box-sizing: border-box;
+  transition: none !important;
+}
+html[data-layout="phone"] #np-mobile-sheet #np-lyrics-settings-btn,
+html[data-layout="phone"] #np-mobile-sheet #np-bg-mode-btn { display: none !important; }
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-tool-btn {
+  position: static;
+  flex: 0 0 auto;
+  width: 48px;
+  height: 48px;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--md-sys-shape-corner-full, 9999px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: color-mix(in srgb, var(--md-on-surface) 8%, transparent);
+  color: var(--md-on-surface-variant);
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  cursor: pointer;
+  box-sizing: border-box;
+  transition: background-color var(--motion-effects-fast), color var(--motion-effects-fast),
+              filter var(--motion-short) var(--ease-standard), transform var(--motion-spatial-quick);
+}
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-tool-btn:hover {
+  background: color-mix(in srgb, var(--md-on-surface) 14%, transparent);
+  color: var(--md-on-surface);
+  filter: brightness(1.05);
+}
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-tool-btn:active { transform: scale(0.94); }
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-tool-btn .material-symbols-rounded {
+  font-size: 22px;
+  color: inherit;
+  flex-shrink: 0;
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+}
+/* 搜索歌词：主色填充胶囊（同 .detail-play-btn），标签取自 title */
+html[data-layout="phone"] #np-mobile-sheet #np-lyrics-search-btn {
+  flex: 1 1 auto;
+  width: auto;
+  padding: 0 20px;
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  justify-content: center;
+  transition: filter var(--motion-short) var(--ease-standard), transform var(--motion-spatial-quick);
+}
+html[data-layout="phone"] #np-mobile-sheet #np-lyrics-search-btn:hover {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  filter: brightness(1.05);
+}
+html[data-layout="phone"] #np-mobile-sheet #np-lyrics-search-btn:active { transform: scale(0.98); }
+html[data-layout="phone"] #np-mobile-sheet #np-lyrics-search-btn::after {
+  content: attr(title);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-layout="phone"] #np-mobile-sheet #np-lyrics-search-btn .material-symbols-rounded {
+  font-size: 22px;
+  font-variation-settings: 'FILL' 1, 'wght' 500, 'GRAD' 0, 'opsz' 22;
+}
+/* 切换钮激活态 = quick 行同款 tonal 圆钮（secondary-container + on-secondary-container） */
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-tool-btn.active {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+  font-variation-settings: normal;
+}
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-tool-btn.active:hover {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+  filter: brightness(1.05);
+}
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-tool-btn.active .material-symbols-rounded {
+  font-variation-settings: 'FILL' 1, 'wght' 500, 'GRAD' 0, 'opsz' 24;
+}
+
+/* 歌词设置弹层：去掉浮层定位/尺寸，常显（其内部本来就是 .md-seglist 设置行） */
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-settings-popup { display: block !important; }
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-settings-body {
+  max-height: none !important;
+  overflow: visible !important;
+}
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-settings-popup.closing,
+html[data-layout="phone"] #np-mobile-sheet .np-bg-mode-menu.closing {
+  animation: none !important;
+  opacity: 1 !important;
+  transform: none !important;
+}
+
+/* 背景模式菜单常显；漫游效果子列表展开时接在其下方 */
+html[data-layout="phone"] #np-mobile-sheet .np-bg-mode-menu { display: block !important; }
+html[data-layout="phone"] #np-mobile-sheet .np-bg-mode-submenu { display: none !important; }
+html[data-layout="phone"] #np-mobile-sheet .np-bg-mode-submenu.open {
+  display: block !important;
+  margin-top: var(--md-comp-seglist-gap, 2px) !important;
+}
+html[data-layout="phone"] #np-mobile-sheet .np-bg-mode-submenu-header { display: none !important; }
+
+/* 歌词来源：隐藏胶囊头，下拉列表直接常显成 .md-seglist 列表 */
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-source {
+  position: static !important;
+  inset: auto !important;
+  display: block !important;
+  width: 100% !important;
+  max-width: none !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  opacity: 1 !important;
+  cursor: default;
+  overflow: visible !important;
+  z-index: auto !important;
+  transition: none !important;
+}
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-source-icon,
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-source-label,
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-source-arrow { display: none !important; }
+html[data-layout="phone"] #np-mobile-sheet .np-lyrics-source .np-lyrics-source-dropdown {
+  display: flex !important;
+  position: static !important;
+  flex-direction: column !important;
+  gap: var(--md-comp-seglist-gap, 2px) !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  transform: none !important;
+  opacity: 1 !important;
+  overflow: visible !important;
+  z-index: auto !important;
 }

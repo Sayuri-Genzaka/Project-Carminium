@@ -233,6 +233,9 @@
             <span class="np-content-seg-label"><span data-i18n="np.content.lyricsShort">歌词</span></span>
           </button>
         </div>
+        <button class="np-collapse-btn np-ios-sheet-btn" id="btn-ios-lyrics-sheet" data-i18n-title="np.lyricsBgSheet" data-i18n-aria-label="np.lyricsBgSheet" aria-haspopup="dialog" aria-expanded="false">
+          <span class="material-symbols-rounded">tune</span>
+        </button>
         <button class="np-collapse-btn np-ios-queue-btn" id="btn-ios-queue" data-i18n-title="np.tab.queue" data-i18n-aria-label="np.tab.queue">
           <span class="material-symbols-rounded">queue_music</span>
         </button>
@@ -647,6 +650,28 @@
     </div>
   </div>
 
+  <!-- 手机端「歌词和背景设置」上滑 Sheet：打开时由 now_playing.js 把歌词工具条 / 歌词设置 /
+       歌词来源 / 背景模式菜单原样搬进对应 slot，关闭时搬回原位（逻辑与状态完全复用） -->
+  <div class="np-mobile-sheet-scrim" id="np-mobile-sheet-scrim" aria-hidden="true"></div>
+  <div class="np-mobile-sheet mdx" id="np-mobile-sheet" role="dialog" aria-modal="true" aria-labelledby="np-mobile-sheet-title" aria-hidden="true">
+    <div class="np-mobile-sheet-handle" aria-hidden="true"></div>
+    <div class="np-mobile-sheet-head">
+      <span class="np-mobile-sheet-title" id="np-mobile-sheet-title" data-i18n="np.lyricsBgSheet">歌词和背景设置</span>
+      <button class="np-mobile-sheet-close" id="np-mobile-sheet-close" type="button" data-i18n-aria-label="common.close" data-i18n-title="common.close">
+        <span class="material-symbols-rounded">close</span>
+      </button>
+    </div>
+    <div class="np-mobile-sheet-body" id="np-mobile-sheet-body">
+      <div class="np-mobile-sheet-sec" data-i18n="np.tab.lyrics">歌词</div>
+      <div class="np-mobile-sheet-slot" id="np-mobile-sheet-slot-toolbar"></div>
+      <div class="np-mobile-sheet-slot" id="np-mobile-sheet-slot-settings"></div>
+      <div class="np-mobile-sheet-sec" data-i18n="np.lyricsSourceSection">歌词来源</div>
+      <div class="np-mobile-sheet-slot" id="np-mobile-sheet-slot-source"></div>
+      <div class="np-mobile-sheet-sec" data-i18n="np.bgMode">背景模式</div>
+      <div class="np-mobile-sheet-slot" id="np-mobile-sheet-slot-bg"></div>
+    </div>
+  </div>
+
   <script src="app_identity.js"></script>
 
   <script src="bridge.js"></script>
@@ -678,7 +703,6 @@
     <script src="pages/now_playing.js"></script>
   <script src="pages/roam.js"></script>
   <script src="pages/your_mix.js"></script>
-  <script src="pages/yearly_report.js"></script>
   <script src="pages/search.js"></script>
   <script src="pages/music.js"></script>
   <script src="pages/albums.js"></script>

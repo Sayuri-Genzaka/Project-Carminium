@@ -26,12 +26,18 @@
     { id: 'playlists', btnId: 'nav-playlists-btn', icon: 'queue_music',  labelKey: 'nav.playlists', fallback: '歌单' },
     { id: 'settings',  btnId: 'nav-settings',      icon: 'settings',     labelKey: 'nav.settings', fallback: '设置' },
   ];
-  var DEFAULT_NAV_ITEMS = ['your_mix', 'music', 'albums', 'settings'];
+  var DEFAULT_NAV_ITEMS = ['your_mix', 'music', 'roam'];
+  // 旧默认（升级前）：保存值与其一致视为「从未自定义」，自动升到新默认
+  var LEGACY_NAV_ITEMS = ['your_mix', 'music', 'albums', 'settings'];
   var MAX_NAV_ITEMS = 4;
 
   var _navItems = DEFAULT_NAV_ITEMS.slice();
   var _moreStyle = 'popup'; // 'popup' | 'page'
   var _morePopupEl = null;
+  var _moreScrimEl = null;
+  var _morePopupCloseTimer = 0;
+  // 当前「更多」Sheet 展示的层级：'nav' 根列表 / 'nav-playlists' 二级歌单 / 'playlists' 底部栏歌单入口
+  var _moreView = '';
   var _lastLayout = null;
   var _desktopNavOrder = null;
 
@@ -70,6 +76,11 @@
     isPhone: _isPhone,
     isCompact: _isCompact,
     closeSheet: function (immediate) { _closePhoneNowPlaying(immediate); },
+    // 漫游进入/退出后让子页面状态重新对齐（漫游时标题栏归窗口按钮与面板顶栏，
+    // 退出后底下的子页面若仍是详情页要把返回标题栏还回去）
+    syncSubpage: function () {
+      if (_isCompact()) _syncSubpageState({ skipAnim: true });
+    },
   };
 
   function _normalizeNavItems(list) {
@@ -83,6 +94,13 @@
       out.push(id);
     });
     return out.length ? out : DEFAULT_NAV_ITEMS.slice();
+  }
+
+  function _applyNavItemsSetting(list) {
+    // 旧默认（发现/音乐/专辑/设置）视为「从未自定义」：升级为新默认（发现/音乐/漫游），
+    // 专辑/设置收进「更多」
+    if (JSON.stringify(list) === JSON.stringify(LEGACY_NAV_ITEMS)) return DEFAULT_NAV_ITEMS.slice();
+    return _normalizeNavItems(list);
   }
 
   function _getHiddenNavItems() {
@@ -244,7 +262,7 @@
     if (!container || !section) return;
     if (settings) {
       if (Array.isArray(settings.ios_nav_items)) {
-        _navItems = _normalizeNavItems(settings.ios_nav_items);
+        _navItems = _applyNavItemsSetting(settings.ios_nav_items);
       }
       if (settings.ios_nav_more_style) {
         _moreStyle = settings.ios_nav_more_style === 'page' ? 'page' : 'popup';
@@ -257,10 +275,28 @@
 
   // ── 2. 底部导航（手机）与「更多」────────────────────────────────────
 
-  function _closeMorePopup() {
-    if (_morePopupEl) _morePopupEl.hidden = true;
+  function _hideMorePopupNow() {
+    if (_morePopupCloseTimer) { clearTimeout(_morePopupCloseTimer); _morePopupCloseTimer = 0; }
+    if (_morePopupEl) {
+      _morePopupEl.hidden = true;
+      _morePopupEl.classList.remove('sheet-open', 'sheet-closing');
+    }
+    if (_moreScrimEl) _moreScrimEl.classList.remove('open');
+    _moreView = '';
     var moreBtn = document.getElementById('nav-more');
     if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function _closeMorePopup() {
+    if (!_morePopupEl || _morePopupEl.hidden) return;
+    if (_morePopupEl.classList.contains('sheet-closing')) return;
+    var moreBtn = document.getElementById('nav-more');
+    if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
+    if (!_isPhone()) { _hideMorePopupNow(); return; }
+    _morePopupEl.classList.remove('sheet-open');
+    _morePopupEl.classList.add('sheet-closing');
+    if (_moreScrimEl) _moreScrimEl.classList.remove('open');
+    _morePopupCloseTimer = setTimeout(_hideMorePopupNow, 420);
   }
 
   function _navIdForButton(btn) {
@@ -275,6 +311,13 @@
   }
 
   function _navigateToNavItem(id) {
+    // 手机端「歌单」不是独立页面（desktop 里由侧栏铺开或展开菜单承载）：
+    // 统一弹歌单 Sheet；已在该 Sheet 时再点一次关闭
+    if (id === 'playlists' && _isPhone() && window.App && App.playlists) {
+      _morePageOpen = false;
+      _openPlaylistsSheet();
+      return;
+    }
     _closeMorePopup();
     _morePageOpen = false;
     if (!window.App) return;
@@ -319,42 +362,223 @@
     });
   }
 
-  function _openMorePopup() {
-    if (!_morePopupEl) {
-      _morePopupEl = document.createElement('div');
-      _morePopupEl.className = 'ios-more-popup mdx';
-      _morePopupEl.id = 'ios-more-popup';
-      _morePopupEl.hidden = true;
-      document.body.appendChild(_morePopupEl);
-      document.addEventListener('click', function (e) {
-        if (!_morePopupEl || _morePopupEl.hidden) return;
-        var moreBtn = document.getElementById('nav-more');
-        if (_morePopupEl.contains(e.target) || (moreBtn && moreBtn.contains(e.target))) return;
-        _closeMorePopup();
+  // ── 手机端歌单列表（对齐桌面「歌单显示方式」两种模式）─────────────────
+  // 「铺在侧边栏」→ 歌单列表直接摆在「更多」一级菜单里；
+  // 「展开菜单」  → 「更多」里保留「歌单」行，点开是二级菜单（同一 Sheet 内返回）。
+
+  function _phonePlaylists() {
+    return (window.App && App.state && App.state.allPlaylists) || [];
+  }
+
+  function _phonePlaylistsModeIsMenu() {
+    return !!(window.App && App.playlists && typeof App.playlists.getMode === 'function' && App.playlists.getMode() === 'menu');
+  }
+
+  function _escHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+
+  function _phonePlaylistArtHtml(pl) {
+    try {
+      var covers = App.utils && App.utils.playlistCovers ? App.utils.playlistCovers(pl, 128) : [];
+      return App.utils.playlistArt({
+        seed: pl.name || ('pl' + pl.id),
+        covers: covers,
       });
+    } catch (e) { return ''; }
+  }
+
+  function _phonePlaylistRowsHtml() {
+    var all = _phonePlaylists();
+    if (!all.length) {
+      return '' +
+        '<div class="ios-playlists-empty">' +
+          '<span class="material-symbols-rounded">queue_music</span>' +
+          '<span>' + _escHtml(_t('cm.noPlaylists', '还没有歌单')) + '</span>' +
+        '</div>';
     }
+    return all.map(function (pl, i) {
+      return '' +
+        '<button type="button" class="nav-submenu-item ios-playlist-row" data-ios-pl="' + i + '">' +
+          _phonePlaylistArtHtml(pl) +
+          '<span class="nav-submenu-item-name">' + _escHtml(pl.name || '') + '</span>' +
+        '</button>';
+    }).join('');
+  }
 
-    var hidden = _getHiddenNavItems();
-    _morePopupEl.innerHTML =
-      '<div class="md-seglist">' +
-      hidden.map(function (item) {
-        return '' +
-          '<button type="button" class="nav-submenu-item" data-ios-more-id="' + item.id + '">' +
-            '<span class="material-symbols-rounded nav-submenu-item-icon">' + item.icon + '</span>' +
-            '<span class="nav-submenu-item-name">' + _t(item.labelKey, item.fallback) + '</span>' +
-          '</button>';
-      }).join('') +
+  function _phonePlaylistsHeadHtml(showBack) {
+    return '' +
+      '<div class="ios-playlists-head">' +
+        (showBack
+          ? '<button type="button" class="ios-playlists-back" data-ios-pl-back aria-label="' + _escHtml(_t('common.back', '返回')) + '">' +
+              '<span class="material-symbols-rounded">arrow_back</span>' +
+            '</button>'
+          : '') +
+        '<span class="nav-playlists-panel-title">' + _escHtml(_t('nav.playlists', '歌单')) + '</span>' +
+        '<div class="ios-playlists-actions">' +
+          '<button type="button" class="nav-playlist-action" data-ios-pl-action="add" aria-label="' + _escHtml(_t('cm.newPlaylist', '新建歌单')) + '">' +
+            '<span class="material-symbols-rounded">add</span>' +
+          '</button>' +
+          '<button type="button" class="nav-playlist-action" data-ios-pl-action="import" aria-label="' + _escHtml(_t('nav.importPlaylists', '导入歌单')) + '">' +
+            '<span class="material-symbols-rounded">cloud_download</span>' +
+          '</button>' +
+        '</div>' +
       '</div>';
+  }
 
-    _morePopupEl.querySelectorAll('[data-ios-more-id]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        _navigateToNavItem(this.getAttribute('data-ios-more-id'));
+  function _phonePlaylistsSectionHtml(showBack) {
+    return '' +
+      '<div class="ios-playlists-section">' +
+        _phonePlaylistsHeadHtml(showBack) +
+        '<div class="md-seglist">' + _phonePlaylistRowsHtml() + '</div>' +
+      '</div>';
+  }
+
+  function _bindPhonePlaylistInteractions(root) {
+    if (!root) return;
+    root.querySelectorAll('[data-ios-pl]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var list = _phonePlaylists();
+        var pl = list[parseInt(this.getAttribute('data-ios-pl'), 10)];
+        if (!pl) return;
+        _closeMorePopup();
+        if (window.App && App.playlists && App.playlists.open) App.playlists.open(pl);
       });
     });
+    root.querySelectorAll('[data-ios-pl-action]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var act = this.getAttribute('data-ios-pl-action');
+        _closeMorePopup();
+        if (!window.App || !App.playlists) return;
+        if (act === 'add' && App.playlists.promptCreate) App.playlists.promptCreate();
+        else if (act === 'import' && App.playlists.promptImport) App.playlists.promptImport();
+      });
+    });
+    root.querySelectorAll('[data-ios-pl-back]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        // 重渲染会把点击目标从 DOM 摘掉，冒泡到 document 的「点外面」逻辑会误判成外部点击把 Sheet 关掉
+        e.stopPropagation();
+        _moreView = 'nav';
+        _renderMoreRoot();
+      });
+    });
+    if (window.App && App.utils && App.utils.tintPlaylistArt) App.utils.tintPlaylistArt(root);
+    if (window.App && App.i18n && App.i18n.applyToDOM) App.i18n.applyToDOM(root);
+  }
 
+  function _ensureMorePopupEls() {
+    if (_morePopupEl) return;
+    _moreScrimEl = document.createElement('div');
+    _moreScrimEl.className = 'ios-more-scrim';
+    _moreScrimEl.id = 'ios-more-scrim';
+    _moreScrimEl.addEventListener('click', function () { _closeMorePopup(); });
+    document.body.appendChild(_moreScrimEl);
+    _morePopupEl = document.createElement('div');
+    _morePopupEl.className = 'ios-more-popup mdx';
+    _morePopupEl.id = 'ios-more-popup';
+    _morePopupEl.hidden = true;
+    document.body.appendChild(_morePopupEl);
+    document.addEventListener('click', function (e) {
+      if (!_morePopupEl || _morePopupEl.hidden) return;
+      // 点击目标已因重渲染被摘出 DOM：不算外部点击（否则二级菜单一开就被关掉）
+      if (!e.target || !document.documentElement.contains(e.target)) return;
+      var moreBtn = document.getElementById('nav-more');
+      var plBtn = document.getElementById('nav-playlists-btn');
+      if (_morePopupEl.contains(e.target) ||
+          (moreBtn && moreBtn.contains(e.target)) ||
+          (_moreView === 'playlists' && plBtn && plBtn.contains(e.target))) return;
+      _closeMorePopup();
+    });
+  }
+
+  function _showMorePopupEl() {
+    if (!_morePopupEl) return;
+    if (_morePopupCloseTimer) { clearTimeout(_morePopupCloseTimer); _morePopupCloseTimer = 0; }
+    _morePopupEl.classList.remove('sheet-closing', 'sheet-open');
     _morePopupEl.hidden = false;
+    if (_moreScrimEl) _moreScrimEl.classList.add('open');
     var moreBtn = document.getElementById('nav-more');
     if (moreBtn) moreBtn.setAttribute('aria-expanded', 'true');
+    // 先按未滑入态落一帧，再加 .sheet-open 触发上滑（与遮罩淡入同步）
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        if (_morePopupEl && !_morePopupEl.hidden && !_morePopupEl.classList.contains('sheet-closing')) {
+          _morePopupEl.classList.add('sheet-open');
+        }
+      });
+    });
+  }
+
+  // 根列表：其余页面入口 +（「铺在侧边栏」模式）歌单区直接列在同一层
+  function _renderMoreRoot() {
+    if (!_morePopupEl) return;
+    var hidden = _getHiddenNavItems();
+    var menuMode = _phonePlaylistsModeIsMenu();
+    var hasPlaylistEntry = hidden.some(function (h) { return h.id === 'playlists'; });
+    var rowsHtml = hidden.map(function (item) {
+      // 铺在侧边栏模式：不用「歌单」入口行，歌单本身直接渲染成列表
+      if (item.id === 'playlists' && !menuMode) return '';
+      return '' +
+        '<button type="button" class="nav-submenu-item" data-ios-more-id="' + item.id + '">' +
+          '<span class="material-symbols-rounded nav-submenu-item-icon">' + item.icon + '</span>' +
+          '<span class="nav-submenu-item-name">' + _t(item.labelKey, item.fallback) + '</span>' +
+        '</button>';
+    }).join('');
+    var inlinePlaylists = hasPlaylistEntry && !menuMode;
+    _morePopupEl.innerHTML =
+      '<div class="ios-more-handle" aria-hidden="true"></div>' +
+      '<div class="ios-more-body">' +
+        (rowsHtml ? '<div class="md-seglist">' + rowsHtml + '</div>' : '') +
+        (inlinePlaylists ? _phonePlaylistsSectionHtml(false) : '') +
+      '</div>';
+    _morePopupEl.querySelectorAll('[data-ios-more-id]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        var id = this.getAttribute('data-ios-more-id');
+        if (id === 'playlists') {
+          e.stopPropagation();
+          _renderMorePlaylistsLevel();
+          return;
+        }
+        _navigateToNavItem(id);
+      });
+    });
+    _bindPhonePlaylistInteractions(_morePopupEl);
+  }
+
+  // 二级菜单（「展开菜单」模式）：同一 Sheet 内换成带返回键的歌单列表
+  function _renderMorePlaylistsLevel() {
+    if (!_morePopupEl) return;
+    _moreView = 'nav-playlists';
+    _morePopupEl.innerHTML =
+      '<div class="ios-more-handle" aria-hidden="true"></div>' +
+      '<div class="ios-more-body">' + _phonePlaylistsSectionHtml(true) + '</div>';
+    _bindPhonePlaylistInteractions(_morePopupEl);
+  }
+
+  // 底部栏「歌单」入口（或页面式更多列表里的歌单入口）：直接弹歌单 Sheet，再点关闭
+  function _openPlaylistsSheet() {
+    if (_moreView === 'playlists' && _morePopupEl && !_morePopupEl.hidden && !_morePopupEl.classList.contains('sheet-closing')) {
+      _closeMorePopup();
+      return;
+    }
+    _ensureMorePopupEls();
+    _moreView = 'playlists';
+    _morePopupEl.innerHTML =
+      '<div class="ios-more-handle" aria-hidden="true"></div>' +
+      '<div class="ios-more-body">' + _phonePlaylistsSectionHtml(false) + '</div>';
+    _bindPhonePlaylistInteractions(_morePopupEl);
+    _showMorePopupEl();
+  }
+
+  function _openMorePopup() {
+    _ensureMorePopupEls();
+    _moreView = 'nav';
+    _renderMoreRoot();
+    _showMorePopupEl();
   }
 
   function _openMorePage() {
@@ -364,6 +588,17 @@
     _morePageOpen = true;
     document.body.classList.remove('settings-active');
     var hidden = _getHiddenNavItems();
+    var menuMode = _phonePlaylistsModeIsMenu();
+    var hasPlaylistEntry = hidden.some(function (h) { return h.id === 'playlists'; });
+    var rowsHtml = hidden.map(function (item) {
+      if (item.id === 'playlists' && !menuMode) return '';
+      return '' +
+        '<button type="button" class="nav-submenu-item" data-ios-more-id="' + item.id + '">' +
+          '<span class="material-symbols-rounded nav-submenu-item-icon">' + item.icon + '</span>' +
+          '<span class="nav-submenu-item-name">' + _t(item.labelKey, item.fallback) + '</span>' +
+        '</button>';
+    }).join('');
+    var inlinePlaylists = hasPlaylistEntry && !menuMode;
     container.innerHTML = '' +
       '<div class="ios-more-page">' +
         '<div class="page-top">' +
@@ -373,21 +608,15 @@
             '</div>' +
           '</div>' +
         '</div>' +
-        '<div class="md-seglist ios-more-list">' +
-          hidden.map(function (item) {
-            return '' +
-              '<button type="button" class="nav-submenu-item" data-ios-more-id="' + item.id + '">' +
-                '<span class="material-symbols-rounded nav-submenu-item-icon">' + item.icon + '</span>' +
-                '<span class="nav-submenu-item-name">' + _t(item.labelKey, item.fallback) + '</span>' +
-              '</button>';
-          }).join('') +
-        '</div>' +
+        '<div class="md-seglist ios-more-list">' + rowsHtml + '</div>' +
+        (inlinePlaylists ? _phonePlaylistsSectionHtml(false) : '') +
       '</div>';
     container.querySelectorAll('[data-ios-more-id]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         _navigateToNavItem(this.getAttribute('data-ios-more-id'));
       });
     });
+    if (inlinePlaylists) _bindPhonePlaylistInteractions(container);
     _syncNavActiveState('__more__');
   }
 
@@ -462,6 +691,7 @@
     el.style.transition = '';
     el.style.transform = '';
     el.style.borderRadius = '';
+    el.style.clipPath = '';
     el.style.opacity = '';
     el.style.visibility = '';
     el.classList.remove('mobile-swipe-dragging');
@@ -527,11 +757,12 @@
   function _detectSubpage() {
     if (!_isPhone()) return false;
     if (document.body.classList.contains('np-fullscreen')) return false;
+    if (document.body.classList.contains('roam-active')) return false;
     if (document.body.classList.contains('ios-settings-detail')) return true;
 
     var curPage = (window.App && App.state && App.state.currentPage) || '';
     var curParams = (window.App && App.state && App.state.currentPageParams) || null;
-    if (curPage === 'search' || curPage === 'about' || curPage === 'yearly_report') return true;
+    if (curPage === 'search' || curPage === 'about') return true;
     if (curPage === 'playlists' && curParams && curParams.playlist_id) return true;
     if (curPage === 'your_mix' && curParams && curParams.mix_detail) return true;
 
@@ -570,8 +801,6 @@
           titleEl.textContent = _t('common.search', '搜索');
         } else if (curPage === 'about') {
           titleEl.textContent = _t('settings.section.about', '关于');
-        } else if (curPage === 'yearly_report') {
-          titleEl.textContent = _t('yearlyReport.title', '年度周报');
         } else {
           var h = document.querySelector('#page-container .detail-name, #page-container .ym-mix-detail-title, #page-container .playlist-title');
           titleEl.textContent = h ? (h.textContent || '').trim() : '';
@@ -793,25 +1022,46 @@
     return isFinite(r) ? r : fallback;
   }
 
-  function _spawnCoverGhost(sourceEl, targetRect, targetRadius) {
+  // 选分辨率最高的「已落到元素上」的封面图源：从迷你封面（128/192）撑大做共享元素会糊，
+  // 优先复用正在播放页已解码的大封面 blob（同一首曲目，不额外发请求）。
+  function _pickHiResCoverSrc(preferEl) {
+    var best = '';
+    var bestW = 0;
+    var list = [];
+    if (preferEl && preferEl.querySelector) {
+      var pi = preferEl.querySelector('img');
+      if (pi) list.push(pi);
+    }
+    ['np-cover-img', 'np-mini-cover-img', 'mini-cover-img'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el && list.indexOf(el) < 0) list.push(el);
+    });
+    for (var i = 0; i < list.length; i++) {
+      var im = list[i];
+      if (!im || im.style.display === 'none') continue;
+      var src = im.getAttribute('src');
+      if (!src) continue;
+      var w = im.naturalWidth || im.naturalHeight || 0;
+      if (w > bestW) { bestW = w; best = src; }
+    }
+    return best;
+  }
+
+  function _spawnCoverGhost(sourceEl, targetRect, targetRadius, preferredSrc) {
     var ghost = document.createElement('div');
     ghost.className = 'mobile-am-cover-ghost';
     ghost.style.left = targetRect.left + 'px';
     ghost.style.top = targetRect.top + 'px';
     ghost.style.width = targetRect.width + 'px';
     ghost.style.height = targetRect.height + 'px';
-    ghost.style.borderRadius = targetRadius + 'px';
+    ghost.style.clipPath = 'inset(0px round ' + targetRadius + 'px)';
 
-    var img = sourceEl && sourceEl.querySelector('img');
-    var src = img && img.style.display !== 'none' ? img.getAttribute('src') : '';
-    if (!src) {
-      var fallbackImg = document.getElementById('np-cover-img') || document.getElementById('mini-cover-img');
-      if (fallbackImg && fallbackImg.style.display !== 'none') src = fallbackImg.getAttribute('src') || '';
-    }
+    var src = preferredSrc || _pickHiResCoverSrc(sourceEl);
     if (src) {
       var gImg = document.createElement('img');
       gImg.src = src;
       gImg.alt = '';
+      gImg.decoding = 'sync';
       ghost.appendChild(gImg);
     } else {
       var icon = document.createElement('span');
@@ -824,7 +1074,7 @@
     return ghost;
   }
 
-  function _morphCover(fromRect, fromRadius, toEl, sourceEl, durationMs, easing, premeasuredToRect, premeasuredToRadius) {
+  function _morphCover(fromRect, fromRadius, toEl, sourceEl, durationMs, easing, premeasuredToRect, premeasuredToRadius, preferredSrc) {
     if (_reducedMotion() || !fromRect || !toEl || !toEl.animate) return false;
     if (fromRect.width < 4 || fromRect.height < 4) return false;
     var toRect = premeasuredToRect || toEl.getBoundingClientRect();
@@ -836,7 +1086,7 @@
     var growing = toRect.width >= fromRect.width;
     var baseRect = growing ? toRect : fromRect;
     var baseRadius = growing ? toRadius : fromRadius;
-    var ghost = _spawnCoverGhost(sourceEl || toEl, baseRect, baseRadius);
+    var ghost = _spawnCoverGhost(sourceEl || toEl, baseRect, baseRadius, preferredSrc);
     _amCoverGhost = ghost;
     _amHiddenTarget = toEl;
     toEl.style.opacity = '0';
@@ -851,13 +1101,11 @@
       frames = [
         {
           transform: 'translate3d(' + dx.toFixed(1) + 'px, ' + dy.toFixed(1) + 'px, 0) scale(' + sx.toFixed(4) + ', ' + sy.toFixed(4) + ')',
-          borderRadius: startRadius + 'px',
-          boxShadow: '0 6px 18px rgba(0, 0, 0, 0.18)'
+          clipPath: 'inset(0px round ' + startRadius + 'px)'
         },
         {
           transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
-          borderRadius: toRadius + 'px',
-          boxShadow: '0 16px 40px rgba(0, 0, 0, 0.28)'
+          clipPath: 'inset(0px round ' + toRadius + 'px)'
         }
       ];
     } else {
@@ -869,13 +1117,11 @@
       frames = [
         {
           transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
-          borderRadius: fromRadius + 'px',
-          boxShadow: '0 16px 40px rgba(0, 0, 0, 0.28)'
+          clipPath: 'inset(0px round ' + fromRadius + 'px)'
         },
         {
           transform: 'translate3d(' + sdx.toFixed(1) + 'px, ' + sdy.toFixed(1) + 'px, 0) scale(' + ssx.toFixed(4) + ', ' + ssy.toFixed(4) + ')',
-          borderRadius: endRadius + 'px',
-          boxShadow: '0 4px 12px rgba(0, 0, 0, 0.14)'
+          clipPath: 'inset(0px round ' + endRadius + 'px)'
         }
       ];
     }
@@ -962,7 +1208,7 @@
 
     // 1. 封面共享元素 morph：solo 大封面 ⇄ 歌词/队列顶部迷你封面
     if (snap.fromIsCompact !== toIsCompact && snap.fromCoverRect && toCover) {
-      _morphCover(snap.fromCoverRect, snap.fromCoverRadius, toCover, snap.fromCoverEl, 400, _AM_SPRING);
+      _morphCover(snap.fromCoverRect, snap.fromCoverRadius, toCover, snap.fromCoverEl, 360, _AM_SPRING);
     }
 
     // 2. 底部主控制条 FLIP 滑移
@@ -1041,6 +1287,8 @@
     document.body.classList.remove('player-collapsed');
     document.body.classList.add('np-fullscreen');
     _syncSubpageState({ skipAnim: true });
+    // 在 _notifySheet 触发封面尺寸重载之前先快照最高分辨率图源，避免幽灵层拿到迷你封面的小图
+    var hiCoverSrc = _pickHiResCoverSrc(miniCover || null);
     _notifySheet(true);
 
     if (!_reducedMotion() && pane.animate) {
@@ -1050,9 +1298,11 @@
       var targetCoverRadius = _readRadiusPx(targetCover, 16);
 
       var startY = miniRect ? Math.max(0, miniRect.top) : window.innerHeight;
+      // 只动画 transform / opacity / clip-path（合成器属性）；圆角用 inset() clip-path 而不是
+      // border-radius，避免整窗 Sheet 每帧重绘
       pane.animate([
-        { transform: 'translate3d(0, ' + startY.toFixed(0) + 'px, 0)', borderRadius: '22px', opacity: 0.65 },
-        { transform: 'translate3d(0, 0, 0)', borderRadius: '0px', opacity: 1 }
+        { transform: 'translate3d(0, ' + startY.toFixed(0) + 'px, 0)', clipPath: 'inset(0px round 22px)', opacity: 0.65 },
+        { transform: 'translate3d(0, 0, 0)', clipPath: 'inset(0px round 0px)', opacity: 1 }
       ], {
         duration: 360,
         easing: _AM_SHEET_EASE,
@@ -1060,7 +1310,7 @@
       });
 
       if (miniCoverRect && targetCover && targetCoverRect) {
-        _morphCover(miniCoverRect, miniCoverRadius, targetCover, miniCover, 400, _AM_SPRING, targetCoverRect, targetCoverRadius);
+        _morphCover(miniCoverRect, miniCoverRadius, targetCover, miniCover, 360, _AM_SPRING, targetCoverRect, targetCoverRadius, hiCoverSrc);
       }
 
       _animateStaggerIn([
@@ -1097,6 +1347,11 @@
   function _closePhoneNowPlaying(immediate) {
     var pane = document.getElementById('now-playing-pane');
     if (!pane) return;
+    // 漫游占着全屏面板时「收起」只退出漫游（回到底下页面），别把它当普通 Sheet 关掉
+    if (window.App && App.roam && typeof App.roam.isActive === 'function' && App.roam.isActive()) {
+      App.roam.exit();
+      return;
+    }
     if (_npSheetCloseTimer) {
       clearTimeout(_npSheetCloseTimer);
       _npSheetCloseTimer = null;
@@ -1125,7 +1380,7 @@
 
     if (fromCoverRect && miniCover && miniCoverRect && miniCoverRect.width >= 4 && miniCoverRect.height >= 4) {
       if (fromCover) fromCover.style.visibility = 'hidden';
-      _morphCover(fromCoverRect, fromCoverRadius, miniCover, fromCover, 360, _AM_SHEET_EASE, miniCoverRect, miniCoverRadius);
+      _morphCover(fromCoverRect, fromCoverRadius, miniCover, fromCover, 310, _AM_SHEET_EASE, miniCoverRect, miniCoverRadius);
     }
 
     var endY = miniRect && miniRect.height > 0 ? Math.max(window.innerHeight * 0.72, miniRect.top) : window.innerHeight;
@@ -1133,8 +1388,8 @@
     pane.style.transition = 'none';
 
     var sheetAnim = pane.animate([
-      { transform: 'translate3d(0, 0, 0)', borderRadius: '0px', opacity: 1 },
-      { transform: 'translate3d(0, ' + endY.toFixed(0) + 'px, 0)', borderRadius: '24px', opacity: 0 }
+      { transform: 'translate3d(0, 0, 0)', clipPath: 'inset(0px round 0px)', opacity: 1 },
+      { transform: 'translate3d(0, ' + endY.toFixed(0) + 'px, 0)', clipPath: 'inset(0px round 24px)', opacity: 0 }
     ], {
       duration: 310,
       easing: _AM_SHEET_EASE,
@@ -1421,7 +1676,7 @@
         if (btn.id === 'nav-more') {
           if (_moreStyle === 'page') {
             _openMorePage();
-          } else if (_morePopupEl && !_morePopupEl.hidden) {
+          } else if (_morePopupEl && !_morePopupEl.hidden && !_morePopupEl.classList.contains('sheet-closing')) {
             _closeMorePopup();
           } else {
             _openMorePopup();
@@ -1518,6 +1773,7 @@
     document.addEventListener('touchstart', function (e) {
       if (!_isPhone() || e.touches.length !== 1) return;
       if (document.body.classList.contains('np-fullscreen')) return;
+      if (document.body.classList.contains('roam-active')) return;
       if (e.target && e.target.closest && e.target.closest('#mini-player')) return;
       var t = e.touches[0];
       var target = _getActiveSubpageDragTarget();
@@ -1696,7 +1952,7 @@
   function _applyNavSettings(s) {
     if (!s) return;
     if (Array.isArray(s.ios_nav_items)) {
-      _navItems = _normalizeNavItems(s.ios_nav_items);
+      _navItems = _applyNavItemsSetting(s.ios_nav_items);
     }
     if (s.ios_nav_more_style) {
       _moreStyle = s.ios_nav_more_style === 'page' ? 'page' : 'popup';

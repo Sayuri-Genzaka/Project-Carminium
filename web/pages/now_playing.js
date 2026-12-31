@@ -104,6 +104,18 @@
     lyricsSourceDropdown: document.getElementById('np-lyrics-source-dropdown'),
     lyricsSourceOptions: document.querySelectorAll('.np-lyrics-source-option'),
     secondaryControls: document.getElementById('np-secondary-controls'),
+    // 手机「歌词和背景设置」上滑 Sheet
+    mobileSheetBtn: document.getElementById('btn-ios-lyrics-sheet'),
+    mobileSheet: document.getElementById('np-mobile-sheet'),
+    mobileSheetScrim: document.getElementById('np-mobile-sheet-scrim'),
+    mobileSheetClose: document.getElementById('np-mobile-sheet-close'),
+    mobileSheetBody: document.getElementById('np-mobile-sheet-body'),
+    mobileSheetSlots: {
+      toolbar: document.getElementById('np-mobile-sheet-slot-toolbar'),
+      settings: document.getElementById('np-mobile-sheet-slot-settings'),
+      source: document.getElementById('np-mobile-sheet-slot-source'),
+      bg: document.getElementById('np-mobile-sheet-slot-bg')
+    },
   };
 
   // 歌词字号滑块：把当前值换算成轨道填充比例（复用设置页 .settings-slider 的 --slider-val）
@@ -1191,6 +1203,172 @@ let _lyricsCascadePlaying = false;
     }
   }
 
+  // ── 手机「歌词和背景设置」上滑 Sheet ────────────────────────────────────
+  // 不新造控件：打开时把 歌词工具条 / 歌词设置弹层 / 歌词来源 / 背景模式菜单（含漫游效果）
+  // 原样搬进 Sheet 的 slot，关闭再搬回原位。事件、可访问性、开关与来源高亮全部沿用原实现。
+  var _sheetNodes = null;
+  var _sheetCloseTimer = null;
+
+  function _sheetIsPhone() {
+    return document.documentElement.getAttribute('data-layout') === 'phone';
+  }
+
+  function _sheetFullscreenActive() {
+    var pane = document.getElementById('now-playing-pane');
+    return document.body.classList.contains('np-fullscreen') && (!pane || pane.classList.contains('fullscreen'));
+  }
+
+  // 壳是 .mdx 玻璃滴：取色种子 --mdx-tint 从当前封面抽（与「更多」菜单 _menuTint 同算法），
+  // 保证同一屏下两张底部弹层的取色光晕一致，无封面时回落主题调色板
+  function _sheetTintHsl(rgb) {
+    var r = rgb[0] / 255, g = rgb[1] / 255, b = rgb[2] / 255;
+    var max = Math.max(r, g, b), min = Math.min(r, g, b);
+    var l = (max + min) / 2, h = 0, s = 0;
+    if (max !== min) {
+      var d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+      else if (max === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h *= 60;
+    }
+    s = Math.max(42, Math.min(Math.round(s * 100), 80));
+    l = Math.max(46, Math.min(Math.round(l * 100), 66));
+    return 'hsl(' + Math.round(h) + ', ' + s + '%, ' + l + '%)';
+  }
+
+  function _applySheetTint() {
+    if (!els.mobileSheet) return;
+    els.mobileSheet.style.removeProperty('--mdx-tint');
+    var img = els.coverImg;
+    if (!img || !img.complete || !img.naturalWidth) return;
+    var rgb = null;
+    try { rgb = App.utils.extractDominantColor(img); } catch (e) { rgb = null; }
+    if (rgb) els.mobileSheet.style.setProperty('--mdx-tint', _sheetTintHsl(rgb));
+  }
+
+  // 手机迷你条底色：封面主色往往高饱和（如纯红 HSL S≈93%），整条铺满非常刺眼。
+  // 按 M3 表面容器色调收敛：保留封面色相，饱和度封顶 32%，明度取主题的表面档位
+  // （暗色 ~22% / 浅色 ~88%），墨色用同色相的近白/近黑，与弹性色板观感一致。
+  function _miniBarTone(rgb, isDark) {
+    var r = rgb[0] / 255, g = rgb[1] / 255, b = rgb[2] / 255;
+    var max = Math.max(r, g, b), min = Math.min(r, g, b);
+    var l = (max + min) / 2, h = 0, s = 0;
+    if (max !== min) {
+      var d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+      else if (max === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h *= 60;
+    }
+    h = Math.round(h);
+    var sat = Math.min(Math.round(s * 100), 32);
+    // 墨色的色相饱和度跟着底色走：灰封面色相不可靠，墨色也保持近中性
+    var inkSat = Math.min(sat + 10, 44);
+    return {
+      bg: 'hsl(' + h + ', ' + sat + '%, ' + (isDark ? 22 : 88) + '%)',
+      ink: isDark
+        ? 'hsl(' + h + ', ' + inkSat + '%, 92%)'
+        : 'hsl(' + h + ', ' + inkSat + '%, 14%)'
+    };
+  }
+
+  function _applyMiniBarTone(el) {
+    if (!el || !el._miniBarRgb) return;
+    var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    var tone = _miniBarTone(el._miniBarRgb, isDark);
+    el.style.setProperty('--mini-dominant', tone.bg);
+    el.style.setProperty('--mini-dominant-ink', tone.ink);
+  }
+
+  function _openMobileSheet() {
+    if (!els.mobileSheet || !els.mobileSheetBody || !_sheetIsPhone()) return;
+    if (_sheetCloseTimer) {
+      clearTimeout(_sheetCloseTimer);
+      _sheetCloseTimer = null;
+      els.mobileSheet.classList.remove('closing');
+      if (_mobileSheetOpen) {
+        els.mobileSheet.classList.add('open');
+        if (els.mobileSheetScrim) els.mobileSheetScrim.classList.add('open');
+        if (els.mobileSheetBtn) els.mobileSheetBtn.setAttribute('aria-expanded', 'true');
+        return;
+      }
+    }
+    if (_mobileSheetOpen) return;
+    var slots = els.mobileSheetSlots || {};
+    if (!_sheetNodes) {
+      _sheetNodes = [
+        { el: els.lyricsToolbar, to: slots.toolbar },
+        { el: els.lyricsSettingsPopup, to: slots.settings },
+        { el: els.lyricsSource, to: slots.source },
+        { el: els.bgModeMenu, to: slots.bg },
+        { el: els.bgModeSubmenu, to: slots.bg }
+      ].filter(function (n) { return n.el && n.to; }).map(function (n) {
+        return { el: n.el, parent: n.el.parentNode, next: n.el.nextSibling, to: n.to };
+      });
+    }
+    _mobileSheetOpen = true;
+    _applySheetTint();
+    // 走一遍原有打开流程：同步歌词设置各项当前值、背景模式/漫游效果高亮、来源高亮。
+    // 两者会互相「打开一个就收起另一个」，但 Sheet 内由 CSS 强制常显，这里只要状态赋值。
+    _openBgModeMenu();
+    _openLyricsSettings();
+    _updateSourceDropdownActive();
+    if (typeof _updateEmbeddedOptionVisibility === 'function') _updateEmbeddedOptionVisibility();
+    _sheetNodes.forEach(function (n) { n.to.appendChild(n.el); });
+    els.mobileSheet.classList.remove('closing');
+    els.mobileSheet.classList.add('open');
+    els.mobileSheet.setAttribute('aria-hidden', 'false');
+    if (els.mobileSheetScrim) els.mobileSheetScrim.classList.add('open');
+    if (els.mobileSheetBtn) els.mobileSheetBtn.setAttribute('aria-expanded', 'true');
+    if (els.bgModeBtn) els.bgModeBtn.setAttribute('aria-expanded', 'true');
+  }
+
+  function _closeMobileSheet(immediate) {
+    if (!els.mobileSheet || !_mobileSheetOpen) return;
+    var finish = function () {
+      if (!_mobileSheetOpen) return;
+      _mobileSheetOpen = false;
+      if (_sheetNodes) {
+        _sheetNodes.forEach(function (n) {
+          if (n.next && n.next.parentNode === n.parent) n.parent.insertBefore(n.el, n.next);
+          else n.parent.appendChild(n.el);
+        });
+      }
+      // 搬回原位后这些浮层都该是收起状态（Sheet 内是 CSS 强制常显）
+      if (els.lyricsSettingsPopup) {
+        els.lyricsSettingsPopup.style.display = 'none';
+        els.lyricsSettingsPopup.classList.remove('closing');
+      }
+      if (els.bgModeMenu) {
+        els.bgModeMenu.style.display = 'none';
+        els.bgModeMenu.classList.remove('closing');
+      }
+      if (els.bgModeSubmenu) els.bgModeSubmenu.classList.remove('open');
+      if (els.bgModeBtn) els.bgModeBtn.setAttribute('aria-expanded', 'false');
+      _bgModeNomandExpanded = false;
+      els.mobileSheet.classList.remove('open', 'closing');
+      els.mobileSheet.setAttribute('aria-hidden', 'true');
+      if (els.mobileSheetScrim) els.mobileSheetScrim.classList.remove('open');
+      if (els.mobileSheetBtn) els.mobileSheetBtn.setAttribute('aria-expanded', 'false');
+    };
+    if (immediate) { finish(); return; }
+    els.mobileSheet.classList.remove('open');
+    els.mobileSheet.classList.add('closing');
+    if (els.mobileSheetScrim) els.mobileSheetScrim.classList.remove('open');
+    if (els.mobileSheetBtn) els.mobileSheetBtn.setAttribute('aria-expanded', 'false');
+    _sheetCloseTimer = setTimeout(function () {
+      _sheetCloseTimer = null;
+      finish();
+    }, 300);
+  }
+
+  function _syncMobileSheetButton() {
+    if (!els.mobileSheetBtn) return;
+    els.mobileSheetBtn.setAttribute('aria-expanded', _mobileSheetOpen ? 'true' : 'false');
+  }
+
   function _openLyricsSettings() {
     if (!els.lyricsSettingsPopup) return;
     if (els.bgModeMenu && els.bgModeMenu.style.display !== 'none') _closeBgModeMenu();
@@ -1221,6 +1399,9 @@ let _lyricsCascadePlaying = false;
   }
 
   var _bgModeNomandExpanded = false;
+  // 手机「歌词和背景设置」Sheet 是否打开：打开时背景菜单被 CSS 强制常显，
+  // 即使 inline display 已被收起逻辑写成 none，漫游效果子列表也该继续展开
+  var _mobileSheetOpen = false;
 
   function _positionBgModeSubmenu() {
     var menu = els.bgModeMenu;
@@ -1267,7 +1448,7 @@ let _lyricsCascadePlaying = false;
       }
     }
     if (els.bgModeSubmenu) {
-      var canShow = !!(expanded && els.bgModeMenu && els.bgModeMenu.style.display !== 'none');
+      var canShow = !!(expanded && els.bgModeMenu && (els.bgModeMenu.style.display !== 'none' || _mobileSheetOpen));
       els.bgModeSubmenu.classList.toggle('open', canShow);
       els.bgModeSubmenu.setAttribute('aria-hidden', canShow ? 'false' : 'true');
       if (canShow) _positionBgModeSubmenu();
@@ -1616,6 +1797,12 @@ let _lyricsCascadePlaying = false;
         _miniLrcResync();
       }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
     }
+    // 主题切换（浅/暗）时迷你条底色要换到对应的表面档位
+    if (typeof MutationObserver !== 'undefined' && document.documentElement && els.miniPlayer) {
+      new MutationObserver(function () {
+        _applyMiniBarTone(els.miniPlayer);
+      }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    }
 
     if (els.miniProgressBar) {
       els.miniProgressBar.addEventListener('click', function (e) {
@@ -1692,6 +1879,38 @@ let _lyricsCascadePlaying = false;
         }
       });
     }
+    if (els.mobileSheetBtn) {
+      els.mobileSheetBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        if (_mobileSheetOpen) _closeMobileSheet(); else _openMobileSheet();
+      });
+    }
+    if (els.mobileSheetClose) {
+      els.mobileSheetClose.addEventListener('click', function () { _closeMobileSheet(); });
+    }
+    if (els.mobileSheetScrim) {
+      els.mobileSheetScrim.addEventListener('click', function () { _closeMobileSheet(); });
+    }
+    if (els.mobileSheet) {
+      // 点「搜索歌词」会弹独立搜索对话框，先把 Sheet 收起
+      els.mobileSheet.addEventListener('click', function (e) {
+        if (e.target.closest('#np-lyrics-search-btn')) _closeMobileSheet();
+      });
+    }
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && _mobileSheetOpen) {
+        e.stopPropagation();
+        _closeMobileSheet();
+      }
+    }, true);
+    // 布局切走 / 退出全屏时立即收起（节点同步搬回，避免留在 Sheet 里）
+    var _sheetWatcher = new MutationObserver(function () {
+      if (_mobileSheetOpen && (!_sheetIsPhone() || !_sheetFullscreenActive())) {
+        _closeMobileSheet(true);
+      }
+    });
+    _sheetWatcher.observe(document.documentElement, { attributes: true, attributeFilter: ['data-layout'] });
+    _sheetWatcher.observe(document.body, { attributes: true, attributeFilter: ['class'] });
     if (els.bgModeBtn) {
       els.bgModeBtn.addEventListener('click', function (e) {
         e.stopPropagation();
@@ -2420,6 +2639,12 @@ let _lyricsCascadePlaying = false;
     _syncSecondaryActions();
 
     if (!track) {
+      if (els.miniPlayer) {
+        els.miniPlayer.style.removeProperty('--mini-cover-bg');
+        els.miniPlayer._miniBarRgb = null;
+        els.miniPlayer.style.removeProperty('--mini-dominant');
+        els.miniPlayer.style.removeProperty('--mini-dominant-ink');
+      }
       _setTitle(els.miniTitle, App.i18n.t('common.notPlaying'));
       els.miniArtist.textContent = '—';
       els.miniCoverImg.style.display = 'none';
@@ -2433,14 +2658,44 @@ let _lyricsCascadePlaying = false;
             if (np._lastTrackId !== track.id) return;
             els.miniCoverImg.style.display = 'none';
             els.miniCoverIcon.style.display = '';
+            if (els.miniPlayer) {
+              els.miniPlayer.style.removeProperty('--mini-cover-bg');
+              els.miniPlayer._miniBarRgb = null;
+              els.miniPlayer.style.removeProperty('--mini-dominant');
+              els.miniPlayer.style.removeProperty('--mini-dominant-ink');
+            }
           };
-          App.utils.loadCover(els.miniCoverImg, track.id, 128);
+          // 迷你封面 48px：3x/4x 屏需要 ≥144/192 物理像素，128 在高 DPR 手机上会发糊
+          App.utils.loadCover(els.miniCoverImg, track.id, 192);
+          // 悬浮迷你条底面：平板用封面模糊氛围层（responsive.css ::before）；
+          // 手机整条复刻 Pixel Player——直接以封面主色为条底，文字/按钮用对比墨色。
+          if (els.miniPlayer) {
+            if (window.coverUrl) {
+              els.miniPlayer.style.setProperty('--mini-cover-bg', 'url("' + window.coverUrl(track.id, 192) + '")');
+            }
+            els.miniCoverImg.onload = function() {
+              if (np._lastTrackId !== track.id) return;
+              try {
+                var rgb = App.utils.extractDominantColor(els.miniCoverImg);
+                if (rgb && rgb.length >= 3) {
+                  els.miniPlayer._miniBarRgb = rgb;
+                  _applyMiniBarTone(els.miniPlayer);
+                }
+              } catch (e) { /* 取色失败保持原表面 */ }
+            };
+          }
         }
         els.miniCoverImg.style.display = '';
         els.miniCoverIcon.style.display = 'none';
       } else {
         els.miniCoverImg.style.display = 'none';
         els.miniCoverIcon.style.display = '';
+        if (els.miniPlayer) {
+          els.miniPlayer.style.removeProperty('--mini-cover-bg');
+          els.miniPlayer._miniBarRgb = null;
+          els.miniPlayer.style.removeProperty('--mini-dominant');
+          els.miniPlayer.style.removeProperty('--mini-dominant-ink');
+        }
       }
     }
 
@@ -2462,7 +2717,8 @@ let _lyricsCascadePlaying = false;
               els.miniInfoCoverImg.style.display = 'none';
               els.miniInfoCoverIcon.style.display = '';
             };
-            App.utils.loadCover(els.miniInfoCoverImg, track.id, 128);
+            // 歌词/队列顶部迷你信息胶囊封面 48px 圆形：同样给 192 物理像素
+            App.utils.loadCover(els.miniInfoCoverImg, track.id, 192);
           }
           els.miniInfoCoverImg.style.display = '';
           els.miniInfoCoverIcon.style.display = 'none';
@@ -7433,10 +7689,18 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       _roamPrevTab = tab ? tab.getAttribute('data-tab') : 'info';
       _clearExpandTimers();
       if (pane.classList.contains('theater')) _exitTheater();
-      pane.classList.remove('collapsed', 'expanding', 'collapsing', 'fs-transitioning');
+      pane.classList.remove('collapsed', 'expanding', 'collapsing', 'fs-transitioning', 'ios-queue-open');
+      var qPanel = pane.querySelector('.np-panel--queue');
+      if (qPanel) qPanel.classList.remove('active');
       document.body.classList.remove('player-collapsed', 'player-expanding', 'player-collapsing', 'np-fullscreen');
       document.body.classList.add('roam-active');
       pane.classList.add('fs-transitioning', 'fullscreen');
+      // 紧凑布局只有 solo / lyrics 两种内容模式：没有有效类时落到 solo，
+      // 否则顶栏内容切换没有选中项（桌面双栏模式在紧凑下不适用）
+      if (_isCompactLayout() && !pane.classList.contains('np-content-solo') && !pane.classList.contains('np-content-lyrics')) {
+        setContentMode('solo', false);
+      }
+      if (App.responsive && typeof App.responsive.syncSubpage === 'function') App.responsive.syncSubpage();
       _applyContentModePanels(true);
       _startBeatLoop();
       _startMeshBg();
@@ -7454,6 +7718,9 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
     if (pane.classList.contains('theater')) _exitTheater();
     document.body.classList.remove('roam-active');
+    pane.classList.remove('ios-queue-open');
+    var qPanelExit = pane.querySelector('.np-panel--queue');
+    if (qPanelExit) qPanelExit.classList.remove('active');
     if (prev && prev.fullscreen) {
       document.body.classList.add('np-fullscreen');
     } else {
@@ -7465,6 +7732,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       pane.classList.add('collapsed');
       document.body.classList.add('player-collapsed');
     }
+    if (App.responsive && typeof App.responsive.syncSubpage === 'function') App.responsive.syncSubpage();
     if (_videoBg) _videoBg.onFullscreenChange();
     _syncBgActivity();
     _resyncLyricsScroll();
