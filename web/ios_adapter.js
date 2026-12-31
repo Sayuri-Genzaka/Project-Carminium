@@ -11,7 +11,7 @@
     { id: 'folders',   btnId: 'nav-folders',   icon: 'folder_open',  labelKey: 'nav.folders',   fallback: '文件夹' },
     { id: 'history',   btnId: 'nav-history',   icon: 'history',      labelKey: 'nav.history',   fallback: '历史' },
     { id: 'liked',     btnId: 'nav-liked',     icon: 'favorite',     labelKey: 'nav.liked',     fallback: '喜爱' },
-    { id: 'playlists', btnId: 'nav-playlists', icon: 'queue_music',  labelKey: 'nav.playlists', fallback: '歌单' },
+    { id: 'playlists', btnId: 'nav-playlists-btn', icon: 'queue_music',  labelKey: 'nav.playlists', fallback: '歌单' },
     { id: 'settings',  btnId: 'nav-settings',  icon: 'settings',     labelKey: 'nav.settings',  fallback: '设置' },
   ];
   var DEFAULT_NAV_ITEMS = ['your_mix', 'music', 'albums', 'settings'];
@@ -446,7 +446,7 @@
   function _navigateToNavItem(id) {
     _closeMorePopup();
     if (id === 'playlists') {
-      var plBtn = document.getElementById('nav-playlists');
+      var plBtn = document.getElementById('nav-playlists-btn');
       if (plBtn) {
         plBtn.click();
         return;
@@ -572,6 +572,10 @@
     _navItems.forEach(function (id) { shownSet[id] = 1; });
 
     // Reorder visible buttons in user-configured order, hide the rest into "More"
+    var plInd = document.getElementById('nav-playlists-indicator');
+    if (plInd && !plInd.childNodes.length) {
+      plInd.innerHTML = '<span class="material-symbols-rounded">queue_music</span>';
+    }
     _navItems.forEach(function (id) {
       var item = NAV_CATALOG.find(function (c) { return c.id === id; });
       var el = item && document.getElementById(item.btnId);
