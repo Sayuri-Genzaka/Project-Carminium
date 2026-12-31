@@ -1010,6 +1010,7 @@ let _lyricsCascadePlaying = false;
     if (wantsLoop && !_motionReduced()) _startBeatLoop();
     else _stopBeatLoop();
   }
+  np.syncBgActivity = _syncBgActivity;
 
   // 换曲 / 清空背景：只记下想要的封面，渲染器在跑才立刻换；不可见时等面板重新显示再补
   function _setBgCover(url) {

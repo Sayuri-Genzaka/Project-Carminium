@@ -1163,6 +1163,9 @@
     document.body.classList.remove('player-collapsed');
     document.body.classList.add('np-fullscreen');
     _syncSubpageState({ skipAnim: true });
+    if (window.App && App.nowPlaying && typeof App.nowPlaying.syncBgActivity === 'function') {
+      App.nowPlaying.syncBgActivity();
+    }
 
     if (!_reducedMotion() && pane.animate) {
       // 2. Measure target cover at its TRUE final resting position BEFORE starting pane.animate()!
@@ -1213,6 +1216,9 @@
     document.body.classList.remove('np-fullscreen');
     document.body.classList.add('player-collapsed');
     _syncSubpageState({ skipAnim: true });
+    if (window.App && App.nowPlaying && typeof App.nowPlaying.syncBgActivity === 'function') {
+      App.nowPlaying.syncBgActivity();
+    }
   }
 
   function _closePhoneNowPlaying(immediate) {
