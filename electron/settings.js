@@ -16,6 +16,8 @@ const DEFAULTS = {
   shuffle: false,
   repeat: 'off',
   theme: 'system',
+  // 减弱动画效果：开启后所有界面动效统一降级为透明度淡入淡出，见 web/motion.js
+  reduce_motion: false,
   // Windows 11 22H2+：DWM acrylic 材质 + 取色 Tinted（web/style.css 的 html.acrylic-window）
   acrylic_background: false,
   // Windows 11 标题栏窗口控制按钮（三大键）图标风格：'segoe'（默认）或 'material'
@@ -30,10 +32,6 @@ const DEFAULTS = {
   // 缓冲有界且不丢音频。人声分离、扩展特效、变速/变调这些依赖整段缓冲的
   // 功能会自动回退到整曲解码。
   stream_local_decode: true,
-  // AutoMix 行为自定义：分别控制专辑连续曲无缝、变速对齐、自动查找过渡点。
-  automix_album_gapless: true,
-  automix_tempo_match: true,
-  automix_auto_transition: true,
   lyrics_progressive_blur: false,
   lyrics_center: false,
   lyrics_font_size: 16,
@@ -45,6 +43,8 @@ const DEFAULTS = {
   circular_cover: false,
   // 歌曲信息与专辑图的上下顺序：'below_cover' = 专辑图在上（默认），'above_cover' = 歌曲信息在上
   np_info_position: 'below_cover',
+  // 全窗口视图布局：'compact' = 内容居中紧凑，'fill' = 铺满窗口（封面+控件靠左、歌词靠右）
+  np_fullscreen_layout: 'compact',
   wave_progress: true,
   video_background: false,
   ui_font: DEFAULT_FONT_STACK_CN,
@@ -53,6 +53,8 @@ const DEFAULTS = {
   custom_font_enabled: true,
   mini_player_lyrics: true,
   np_background_mode: 'cover',
+  // 「漫游」背景的效果：dithering | halftone-dots | fluted-glass | lens-distortion | paper-texture
+  nomand_bg_effect: 'dithering',
   color_scheme: 'tonal_spot',
   color_spec: '2021',
   monet_source: 'album_cover',
@@ -65,6 +67,8 @@ const DEFAULTS = {
   smtc_lyrics: false,
 
   taskbar_thumb_controls: true,
+  // 任务栏悬停预览：开启时用专辑封面替换实时窗口缩略图
+  taskbar_cover_preview: true,
   // 关闭主窗口＝收进系统托盘继续播放（后台常驻）。托盘菜单由 electron/tray.js 自绘。
   background_tray: true,
   tray_hint_shown: false,
@@ -112,6 +116,8 @@ const DEFAULTS = {
   eq_enabled: false,
   eq_bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   dynamic_bass: false,
+  vbe_enabled: false,
+  vbe_amount: 100,
   compressor_enabled: false,
   vocal_enhance: false,
   guitar_friendly: false,
@@ -119,10 +125,19 @@ const DEFAULTS = {
   // 人声控制：关闭时播放原音轨；开启后分离人声并单独调音量
   vocal_control: false,
   vocal_volume: 100,
+  vocal_instrumental_volume: 100,
+  vocal_quality_mode: 'balanced',
+  pitch_follow_speed: false,
+  dynamic_cover: true,
 
   volume_normalization: false,
   volume_normalization_target: '-14',
   onboarding_complete: false,
+  // 上次看过 What's New 的版本号（version.json 的 version 原值）；升级后据此判断是否展示更新弹窗
+  whats_new_seen_version: '',
+  // 启动时后台检查更新；发现新版本时是否在应用内提示
+  update_auto_check: true,
+  update_notify: true,
 
   // 多声道空间化（只在 >2 声道素材上生效；立体声/单声道一律旁路）
   spatial_audio: true,
@@ -134,17 +149,6 @@ const DEFAULTS = {
   spatial_reflections: 62,
   spatial_tail: 60,
 
-  vbe_enabled: false,
-  vbe_amount: 52,
-  vbe_cutoff: 120,
-  vbe_harm_low: 120,
-  vbe_harm_high: 400,
-  vbe_attack: 8,
-  vbe_release: 120,
-  vbe_min_gain: 0.08,
-  vbe_oversample: 2,
-  vbe_adaptive: true,
-  vbe_drive: 2.2,
   // Background scans and remote refreshes can be expensive, so opt in.
   library_auto_refresh: false,
   library_auto_watch: true,
@@ -155,15 +159,23 @@ const DEFAULTS = {
 
   np_secondary_actions: [],
   show_quality: true,
-  shortcuts: {
-    play_pause: 'Space',
-    next_track: 'MediaTrackNext',
-    prev_track: 'MediaTrackPrevious',
-    volume_up: 'Ctrl+ArrowUp',
-    volume_down: 'Ctrl+ArrowDown',
-    toggle_like: 'Ctrl+l',
-    toggle_mute: 'Ctrl+m',
-  },
+  // 快捷键：只存用户改过的覆盖项（'' 表示显式解绑，缺省 = 使用内置默认）。
+  // 渲染层持有动作目录与默认值，应用内与全局分开存两份映射。
+  shortcuts: {},
+  shortcuts_global: {},
+  shortcuts_global_enabled: false,
+  shortcuts_v2: 1,
+};
+
+// v1 快捷键默认值（v2 重做默认绑定后，旧存档里仍等于这些默认值的条目应当回落到新默认）
+const LEGACY_SHORTCUT_DEFAULTS = {
+  play_pause: 'Space',
+  next_track: 'MediaTrackNext',
+  prev_track: 'MediaTrackPrevious',
+  volume_up: 'Ctrl+ArrowUp',
+  volume_down: 'Ctrl+ArrowDown',
+  toggle_like: 'Ctrl+l',
+  toggle_mute: 'Ctrl+m',
 };
 
 /**
@@ -176,7 +188,7 @@ function normalizeLegacySettings(data) {
     data.automix = true;
     migrated = true;
   }
-  for (const legacy of ['automix_v2', 'automix_wsola', 'gapless']) {
+  for (const legacy of ['automix_v2', 'automix_wsola', 'gapless', 'vbe_cutoff', 'vbe_harm']) {
     if (legacy in data) {
       delete data[legacy];
       migrated = true;
@@ -219,6 +231,28 @@ function normalizeLegacySettings(data) {
     data.lyrics_jp_use_distinct = true;
     data.custom_font_enabled = true;
     data.fonts_v2 = 1;
+    migrated = true;
+  }
+
+  // 虚拟低音改为基于实测 iPhone 链路的纯线性拟合曲线后，把旧版谐波算法的强度默认值重置为 100%。
+  if (!data.vbe_linear_v1) {
+    data.vbe_amount = DEFAULTS.vbe_amount;
+    data.vbe_linear_v1 = true;
+    migrated = true;
+  }
+
+  // 快捷键 v2：旧版默认绑定清掉，改由渲染层的 v2 默认（应用内/全局双列）生效；
+  // 用户自定义过的组合原样保留。全局地图与开关补齐默认。
+  if (!data.shortcuts_v2) {
+    const oldShortcuts = data.shortcuts && typeof data.shortcuts === 'object' ? data.shortcuts : {};
+    const cleaned = {};
+    for (const action of Object.keys(oldShortcuts)) {
+      if (oldShortcuts[action] !== LEGACY_SHORTCUT_DEFAULTS[action]) cleaned[action] = oldShortcuts[action];
+    }
+    data.shortcuts = cleaned;
+    if (!data.shortcuts_global || typeof data.shortcuts_global !== 'object') data.shortcuts_global = {};
+    if (typeof data.shortcuts_global_enabled !== 'boolean') data.shortcuts_global_enabled = false;
+    data.shortcuts_v2 = 1;
     migrated = true;
   }
 

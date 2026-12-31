@@ -14,110 +14,14 @@
   let _heroTookExplore = false;
   let _heroTookRecs = 0;
   let _heroTookLeadMix = false;
+  let _automixMix = null;
+  let _automixLoadToken = 0;
 
-
-  var _mixPalettes = {
-    artist: [
-      ['#FF6B6B', '#FF8E53', '#FECA57'],
-      ['#5B7FFF', '#3B5BDB', '#7B68EE'],
-      ['#00B894', '#00CEC9', '#55EFC4'],
-      ['#E84393', '#FD79A8', '#FDCB6E'],
-      ['#6C5CE7', '#A29BFE', '#74B9FF'],
-    ],
-    genre: [
-      ['#0984E3', '#74B9FF', '#A8E6FF'],
-      ['#00B894', '#55EFC4', '#B8E994'],
-      ['#E17055', '#FDCB6E', '#FFEAA7'],
-      ['#6C5CE7', '#A29BFE', '#DFE6FD'],
-      ['#E84393', '#FD79A8', '#FDCB6E'],
-    ],
-    album: [
-      ['#2D3436', '#636E72', '#B2BEC3'],
-      ['#6C5CE7', '#341F97', '#5F27CD'],
-      ['#0A3D62', '#3C6E91', '#82CCDD'],
-      ['#B71540', '#C44569', '#F8BBD0'],
-      ['#0F2027', '#203A43', '#2C5364'],
-    ],
-    explore: [
-      ['#FF6B6B', '#7B2FF8', '#F107A3'],
-      ['#00F5A0', '#00D9F5', '#3A47D5'],
-      ['#FC5C7D', '#6A82FB', '#05E1FF'],
-      ['#F7971E', '#FFD200', '#FFE066'],
-    ],
-    recommend: [
-      ['#11998E', '#38EF7D'],
-      ['#4776E6', '#8E54E9'],
-      ['#E44D26', '#F5A623'],
-      ['#1A2980', '#26D0CE'],
-    ],
-  };
-
-  function _hashString(str) {
-    var hash = 0;
-    if (!str) return hash;
-    for (var i = 0; i < str.length; i++) {
-      hash = str.charCodeAt(i) + ((hash << 5) - hash);
-      hash = hash & hash;
-    }
-    return Math.abs(hash);
-  }
-
-  function _getPalette(type, seed) {
-    var palettes = _mixPalettes[type] || _mixPalettes.artist;
-    return palettes[seed % palettes.length];
-  }
-
-  function _generateAbstractArt(name, type) {
-    var seed = _hashString(name + type);
-    var palette = _getPalette(type, seed);
-    var c1 = palette[0];
-    var c2 = palette.length > 1 ? palette[1] : palette[0];
-    var c3 = palette.length > 2 ? palette[2] : palette[1] || palette[0];
-
-    var mode = seed % 4;
-    var shapes = '';
-
-    if (mode === 0) {
-      var cx = 60 + (seed % 40);
-      var cy = 40 + (seed % 50);
-      var r = 35 + (seed % 25);
-      shapes += '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="rgba(255,255,255,0.12)" />';
-      shapes += '<circle cx="' + ((cx + 50) % 160) + '" cy="' + ((cy + 60) % 160) + '" r="' + (r * 0.6) + '" fill="rgba(255,255,255,0.08)" />';
-      shapes += '<circle cx="' + ((cx + 100) % 160) + '" cy="' + ((cy + 30) % 160) + '" r="' + (r * 0.35) + '" fill="' + c3 + '" opacity="0.3" />';
-    } else if (mode === 1) {
-      var offset = seed % 40;
-      for (var i = 0; i < 5; i++) {
-        var y = 20 + i * 28 + offset;
-        shapes += '<path d="M0,' + y + ' Q40,' + (y - 15) + ' 80,' + y + ' T160,' + y + '" stroke="rgba(255,255,255,' + (0.06 + i * 0.03) + ')" stroke-width="' + (6 - i) + '" fill="none" />';
-      }
-    } else if (mode === 2) {
-      var tx = (seed % 60) + 20;
-      var ty = (seed % 40) + 20;
-      shapes += '<polygon points="' + tx + ',' + ty + ' ' + (tx + 70) + ',' + (ty + 50) + ' ' + (tx - 20) + ',' + (ty + 60) + '" fill="rgba(255,255,255,0.1)" />';
-      shapes += '<polygon points="' + (tx + 40) + ',' + (ty + 70) + ' ' + (tx + 100) + ',' + (ty + 20) + ' ' + (tx + 120) + ',' + (ty + 90) + '" fill="' + c3 + '" opacity="0.15" />';
-    } else {
-      shapes += '<defs><radialGradient id="rg' + seed + '" cx="70%" cy="30%" r="60%"><stop offset="0%" stop-color="rgba(255,255,255,0.2)"/><stop offset="100%" stop-color="transparent"/></radialGradient></defs>';
-      shapes += '<rect x="0" y="0" width="160" height="160" fill="url(#rg' + seed + ')" />';
-      shapes += '<path d="M0,' + (80 + seed % 30) + ' Q80,' + (40 + seed % 40) + ' 160,' + (90 + seed % 20) + '" stroke="rgba(255,255,255,0.15)" stroke-width="20" fill="none" stroke-linecap="round" />';
-    }
-
-    var gid = 'amg' + seed;
-
-    return '<svg viewBox="0 0 160 160" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:100%;display:block;">' +
-      '<defs>' +
-        '<linearGradient id="' + gid + '" x1="0" y1="0" x2="1" y2="1">' +
-          '<stop offset="0%" stop-color="' + c1 + '"/>' +
-          '<stop offset="50%" stop-color="' + c2 + '"/>' +
-          '<stop offset="100%" stop-color="' + c3 + '"/>' +
-        '</linearGradient>' +
-      '</defs>' +
-      '<rect width="160" height="160" fill="url(#' + gid + ')"/>' +
-      shapes +
-    '</svg>';
-  }
-
+  var MIN_AUTOMIX_TRACKS = 6;
 
   page.render = function (container, params) {
+    _automixLoadToken++;
+    _automixMix = null;
     if (params && params.mix_detail) {
       _renderMixDetail(container, params);
       return;
@@ -201,13 +105,22 @@
              旧的自造 21px 标题 + 强调色短棒已删除：全站 section 标题是
              13px uppercase 的 quiet label，探新没有理由长成另一副样子。 -->
 
-        <!-- 精选：1 张大卡 + 小卡，同一套 .album-grid 流式栅格 -->
+        <!-- 精选：M3E bento 栅格（第一张 2×2 大卡 + 右侧常规卡） -->
         <section class="ym-section" id="ym-hero-section">
           <div class="section-heading">
             <span class="section-title" data-i18n="yourMix.featured">今日精选</span>
             <span class="section-count" data-i18n="yourMix.featuredDesc"></span>
           </div>
           <div class="ym-hero" id="ym-hero"></div>
+        </section>
+
+        <!-- 与 AutoMix 契合：异步后台规划，拿到足够候选后才显示，不拖慢首屏 -->
+        <section class="ym-section" id="ym-automix-section" style="display:none">
+          <div class="section-heading">
+            <span class="section-title" data-i18n="yourMix.automixFit">与 AutoMix 契合</span>
+            <span class="section-count" data-i18n="yourMix.automixFitDesc"></span>
+          </div>
+          ${_railHTML('ym-automix-rail')}
         </section>
 
         <!-- 每日合集 -->
@@ -257,7 +170,7 @@
       </div>
     `;
 
-    ['ym-mix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(_initRail);
+    ['ym-mix-rail', 'ym-automix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(_initRail);
 
     _renderGreeting();
     _initSearch();
@@ -268,6 +181,7 @@
     }
 
     _loadData();
+    _loadAutomixMix();
   };
 
 
@@ -335,6 +249,8 @@
     `;
   }
 
+  var _railCleanups = [];
+
   function _initRail(railId) {
     var rail = document.getElementById(railId);
     if (!rail) return;
@@ -357,15 +273,28 @@
       wrap.classList.toggle('has-more', over && !atEnd);
     }
 
-    prev.addEventListener('click', function () { rail.scrollLeft -= step(); });
-    next.addEventListener('click', function () { rail.scrollLeft += step(); });
+    function onPrev() { rail.scrollLeft -= step(); }
+    function onNext() { rail.scrollLeft += step(); }
+
+    prev.addEventListener('click', onPrev);
+    next.addEventListener('click', onNext);
     rail.addEventListener('scroll', sync, { passive: true });
+    var ro = null;
     if (window.ResizeObserver) {
-      var ro = new ResizeObserver(sync);
+      ro = new ResizeObserver(sync);
       ro.observe(rail);
     }
     requestAnimationFrame(sync);
     rail._ymSync = sync;
+    // 离开页面时主动断开观察器与监听：ResizeObserver 会强引用被观察的旧 rail，
+    // 不 disconnect 会把整页旧 DOM（卡片、按钮、着色等）一起留在内存里。
+    _railCleanups.push(function () {
+      if (ro) ro.disconnect();
+      rail.removeEventListener('scroll', sync);
+      prev.removeEventListener('click', onPrev);
+      next.removeEventListener('click', onNext);
+      rail._ymSync = null;
+    });
   }
 
   function _syncRail(railId) {
@@ -403,92 +332,122 @@
   function _tintAll() {
     if (!window.CardColor) return;
     var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-    ['ym-hero', 'ym-mix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(function (id) {
+    ['ym-hero', 'ym-mix-rail', 'ym-automix-rail', 'ym-explore-rail', 'ym-recommend-rail'].forEach(function (id) {
       window.CardColor.tintCards(document.getElementById(id), isDark);
     });
   }
 
+  function _loadAutomixMix() {
+    var token = _automixLoadToken;
+    App.utils.call('get_automix_mix').then(function (raw) {
+      if (token !== _automixLoadToken) return;
+      var data = raw;
+      try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (_) { data = null; }
+      if (!data || !Array.isArray(data.tracks) || data.tracks.length < MIN_AUTOMIX_TRACKS) {
+        _hideSection('ym-automix-section');
+        return;
+      }
+      _automixMix = {
+        id: 'automix-fit',
+        type: 'automix',
+        name: App.i18n.t('yourMix.automixFit'),
+        subtitle: App.i18n.t('yourMix.automixFitDesc'),
+        tracks: data.tracks,
+        meta: data.meta || null
+      };
+      _renderAutomixSection();
+    }).catch(function (e) {
+      console.warn('[your_mix] automix mix load failed:', e);
+    });
+  }
+
+  function _renderAutomixSection() {
+    var rail = document.getElementById('ym-automix-rail');
+    var section = document.getElementById('ym-automix-section');
+    if (!rail || !section || !_automixMix || !_automixMix.tracks.length) return;
+    rail.innerHTML = '';
+    rail.appendChild(_buildMixCard(_mixPick(_automixMix)));
+    section.style.display = '';
+    if (window.CardColor) {
+      window.CardColor.tintCards(rail, document.documentElement.getAttribute('data-theme') === 'dark');
+    }
+    _syncRail('ym-automix-rail');
+  }
+
+  // 与 AutoMix 契合的歌单开 AutoMix 播放才有意义：未开启时先走官方 set_automix
+  // （player 会同步通知 audio_engine 并持久化设置），再发起播放，并用 toast 告知。
+  function _withAutoMixEnabled(cb) {
+    var fallback = function () { try { cb(); } catch (_) {} };
+    App.utils.call('get_automix').then(function (enabled) {
+      if (enabled) { cb(); return; }
+      return App.utils.call('set_automix', true).then(function () {
+        if (App.utils.toast) App.utils.toast(App.i18n.t('yourMix.automixToastEnabled'));
+        cb();
+      });
+    }).catch(fallback);
+  }
+
+  function _playMixTracks(mix, shuffle) {
+    var tracks = (mix && mix.tracks) || [];
+    if (!tracks.length) return;
+    var play = function () {
+      var list = tracks;
+      if (shuffle) {
+        list = tracks.slice();
+        for (var i = list.length - 1; i > 0; i--) {
+          var j = Math.floor(Math.random() * (i + 1));
+          var tmp = list[i]; list[i] = list[j]; list[j] = tmp;
+        }
+      }
+      App.backend.play_from_list(JSON.stringify(list), 0);
+    };
+    if (mix.type === 'automix') _withAutoMixEnabled(play);
+    else play();
+  }
+
 
   var _mixTypeConfig = {
+    signature: { icon: 'auto_awesome', label: 'yourMix.recommendBadge' },
+    liked: { icon: 'favorite', label: 'yourMix.recommendBadge' },
+    rediscover: { icon: 'history', label: 'yourMix.recommendBadge' },
+    decade: { icon: 'calendar_today', label: 'yourMix.recommendBadge' },
+    time: { icon: 'schedule', label: 'yourMix.recommendBadge' },
+    fresh: { icon: 'new_releases', label: 'yourMix.recommendBadge' },
+    blend: { icon: 'graphic_eq', label: 'yourMix.recommendBadge' },
+    b_side: { icon: 'library_music', label: 'yourMix.recommendBadge' },
+    short: { icon: 'schedule', label: 'yourMix.recommendBadge' },
+    deep: { icon: 'album', label: 'yourMix.recommendBadge' },
     artist:  { icon: 'person', label: 'yourMix.typeArtist' },
     genre:   { icon: 'graphic_eq', label: 'yourMix.typeGenre' },
     album:   { icon: 'album', label: 'yourMix.typeAlbum' },
     explore: { icon: 'auto_awesome', label: 'yourMix.exploreBadge' },
     recommend: { icon: 'insights', label: 'yourMix.recommendBadge' },
+    automix: { icon: 'graphic_eq', label: 'yourMix.automixBadge' },
   };
 
-  function _firstCoverTrack(tracks) {
-    if (!tracks) return null;
-    for (var i = 0; i < tracks.length; i++) {
-      if (tracks[i].has_cover) return tracks[i];
-    }
-    return null;
-  }
-
-  function _distinctAlbumCoverTracks(tracks, max) {
-    if (!tracks) return [];
+  function _coverUrlsFromTracks(tracks, size) {
+    if (!tracks || !window.coverUrl) return [];
+    var covers = [];
     var seen = {};
-    var result = [];
-    for (var i = 0; i < tracks.length && result.length < (max || 4); i++) {
+    for (var i = 0; i < tracks.length && covers.length < 6; i++) {
       var t = tracks[i];
-      if (!t.has_cover) continue;
-      var key = t.album || ('id_' + t.id);
+      if (!t || !t.has_cover) continue;
+      // 同一张专辑只取一次，让多封面拼版真正呈现合集里的不同作品。
+      var key = t.album ? String(t.album) + '|' + String(t.album_artist || t.artist || '') : String(t.id);
       if (seen[key]) continue;
       seen[key] = true;
-      result.push(t);
+      covers.push(window.coverUrl(t.id, size || 384));
     }
-    return result;
+    return covers;
   }
 
-  function _buildGenreMosaicCover(mix, size, artType) {
-    var fallbackSVG = _generateAbstractArt(mix.name || '', artType || 'genre');
-    if (!mix.tracks || !window.coverUrl) return fallbackSVG;
-
-    var coverTracks = _distinctAlbumCoverTracks(mix.tracks, 4);
-    if (coverTracks.length === 0) return fallbackSVG;
-
-    var sz = size || 256;
-    var onError = 'onerror="this.parentElement.style.display=\'none\'"';
-    var html = '<div class="ym-mosaic-cover">';
-
-    if (coverTracks.length === 1) {
-      html += '<div class="ym-mosaic-cell m1"><img src="' + window.coverUrl(coverTracks[0].id, sz) + '" alt="" loading="lazy" onerror="this.outerHTML=this.closest(\'.ym-mosaic-wrapper\').dataset.fb" ></div>';
-    } else if (coverTracks.length === 2) {
-      html += '<div class="ym-mosaic-cell m2-l"><img src="' + window.coverUrl(coverTracks[0].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-      html += '<div class="ym-mosaic-cell m2-r"><img src="' + window.coverUrl(coverTracks[1].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-    } else if (coverTracks.length === 3) {
-      html += '<div class="ym-mosaic-cell m3-l"><img src="' + window.coverUrl(coverTracks[0].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-      html += '<div class="ym-mosaic-cell m3-tr"><img src="' + window.coverUrl(coverTracks[1].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-      html += '<div class="ym-mosaic-cell m3-br"><img src="' + window.coverUrl(coverTracks[2].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-    } else {
-      for (var i = 0; i < 4; i++) {
-        html += '<div class="ym-mosaic-cell m4-' + ['tl','tr','bl','br'][i] + '"><img src="' + window.coverUrl(coverTracks[i].id, sz) + '" alt="" loading="lazy" ' + onError + '></div>';
-      }
+  function _buildMixArt(mix, size) {
+    var covers = _coverUrlsFromTracks(mix && mix.tracks, size);
+    if (mix && mix.type === 'artist' && mix.name && window.artistImageUrl) {
+      var aurl = window.artistImageUrl(mix.artist || mix.name);
+      if (aurl) covers.unshift(aurl);
     }
-
-    html += '</div>';
-    return '<div class="ym-mosaic-wrapper" data-fb="' + fallbackSVG.replace(/"/g, '&quot;') + '">' + html + '</div>';
-  }
-
-  function _buildMixCoverHTML(mix, artType, size) {
-    var fallbackSVG = _generateAbstractArt(mix.name || '', artType || mix.type);
-    if (mix.type === 'artist' && mix.name && window.artistImageUrl) {
-      var aurl = window.artistImageUrl(mix.name);
-      if (aurl) {
-        return '<img src="' + aurl + '" alt="" loading="lazy" onerror="this.outerHTML=this.dataset.fb" data-fb="' + fallbackSVG.replace(/"/g, '&quot;') + '">';
-      }
-    }
-    if (mix.type === 'genre') {
-      return _buildGenreMosaicCover(mix, size);
-    }
-    if (mix.tracks && mix.tracks.length > 0) {
-      var coverTrack = _firstCoverTrack(mix.tracks);
-      if (coverTrack && window.coverUrl) {
-        var curl = window.coverUrl(coverTrack.id, size || 512);
-        return '<img src="' + curl + '" alt="" loading="lazy" onerror="this.outerHTML=this.dataset.fb" data-fb="' + fallbackSVG.replace(/"/g, '&quot;') + '">';
-      }
-    }
-    return fallbackSVG;
+    return App.utils.playlistArt({ seed: (mix && mix.name) || '', covers: covers, layout: 'auto' });
   }
 
   function _renderDailyMix() {
@@ -515,7 +474,6 @@
     if (!host) return false;
     host.innerHTML = '';
 
-    var recs = _recommendations || [];
     var picks = [];
 
     if (_exploreData && _exploreData.tracks && _exploreData.tracks.length) {
@@ -524,15 +482,14 @@
         type: 'explore',
         name: exName,
         tracks: _exploreData.tracks,
-        coverHTML: _buildGenreMosaicCover(
-          { name: exName, type: 'explore', tracks: _exploreData.tracks }, 512, 'explore'),
-        mix: { type: 'explore', name: exName, tracks: _exploreData.tracks }
+        subtitle: _exploreData.subtitle || '',
+        coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 384),
+        mix: { type: 'explore', name: exName, subtitle: _exploreData.subtitle || '', tracks: _exploreData.tracks }
       });
     }
-    var recPickCount = 0;
+    var recs = _recommendations || [];
     for (var i = 0; i < recs.length; i++) {
       picks.push(_recommendPick(recs[i]));
-      recPickCount++;
     }
 
     if (!picks.length) {
@@ -544,13 +501,16 @@
       }
     }
 
-    var lead = picks[0];
-    var small = picks.slice(1, 5);
-
-    host.appendChild(_buildMixCard(lead, { lead: true }));
-    small.forEach(function (p) { host.appendChild(_buildMixCard(p)); });
-    _heroTookExplore = lead.type === 'explore';
-    _heroTookRecs = Math.min(4, Math.max(0, recPickCount - (_heroTookExplore ? 0 : 1)));
+    var shown = picks.slice(0, 5);
+    host.classList.toggle('ym-hero--few', shown.length < 5);
+    var solo = shown.length === 1;
+    var featured = shown.length >= 5;
+    shown.forEach(function (p, idx) {
+      var cls = solo ? 'ym-card--solo' : (featured && idx === 0 ? 'ym-card--featured' : '');
+      host.appendChild(_buildMixCard(p, cls));
+    });
+    _heroTookExplore = shown.some(function (p) { return p.type === 'explore'; });
+    _heroTookRecs = shown.filter(function (p) { return p.type === 'recommend'; }).length;
 
     return true;
   }
@@ -559,20 +519,22 @@
     return {
       type: m.type,
       name: m.name,
+      subtitle: m.subtitle || '',
       tracks: m.tracks || [],
-      coverHTML: _buildMixCoverHTML(m, m.type, 512),
+      coverHTML: _buildMixArt(m, 384),
       mix: m
     };
   }
 
   function _recommendPick(r) {
-    var fakeMix = { name: r.name, type: 'genre', tracks: r.tracks || [] };
+    var fakeMix = { name: r.name, type: 'recommend', tracks: r.tracks || [] };
     return {
       type: 'recommend',
       name: r.name,
+      subtitle: r.subtitle || '',
       tracks: r.tracks || [],
-      coverHTML: _buildGenreMosaicCover(fakeMix, 512, 'recommend'),
-      mix: { type: 'genre', name: r.name, tracks: r.tracks || [] }
+      coverHTML: _buildMixArt(fakeMix, 384),
+      mix: { type: 'recommend', name: r.name, subtitle: r.subtitle || '', tracks: r.tracks || [] }
     };
   }
 
@@ -587,38 +549,36 @@
     host.innerHTML = _emptyMixHTML(icon, titleKey, subKey);
   }
 
-  function _buildMixCard(pick, opts) {
-    opts = opts || {};
+  function _buildMixCard(pick, extraClass) {
     var tracks = pick.tracks || [];
     var cfg = _mixTypeConfig[pick.type] || { icon: 'auto_awesome', label: 'yourMix.exploreBadge' };
 
     var card = document.createElement('article');
-    card.className = 'album-card ym-card'
-      + (opts.lead ? ' ym-card--lead' : '')
-      + (opts.wide ? ' ym-card--wide' : '');
+    card.className = 'ym-card' + (extraClass ? ' ' + extraClass : '');
     card.tabIndex = 0;
     card.setAttribute('role', 'button');
 
     card.innerHTML = `
-      <div class="album-cover ym-card-art">
+      <div class="ym-card-art">
         ${pick.coverHTML}
-        <span class="ym-card-badge">
-          <span class="material-symbols-rounded">${cfg.icon}</span>
-          ${App.i18n.t(cfg.label)}
-        </span>
         <button class="ym-card-play" type="button" tabindex="-1" aria-label="${App.i18n.t('yourMix.play')}">
           <span class="material-symbols-rounded">play_arrow</span>
         </button>
       </div>
-      <div class="album-info ym-card-text">
-        <p class="album-name ym-card-name">${App.utils.esc(pick.name)}</p>
-        <p class="album-meta ym-card-meta">${App.i18n.t('music.trackCount', { count: tracks.length })}</p>
+      <div class="ym-card-text">
+        <p class="ym-card-name" title="${App.utils.esc(pick.name)}">${App.utils.esc(pick.name)}</p>
+        <p class="ym-card-meta">
+          <span class="ym-card-type"><span class="material-symbols-rounded">${cfg.icon}</span>${App.i18n.t(cfg.label)}</span>
+          <span class="ym-card-sep">·</span>
+          <span class="ym-card-count">${App.i18n.t('music.trackCount', { count: tracks.length })}</span>
+        </p>
       </div>
     `;
+    App.utils.tintPlaylistArt(card);
 
     var play = function (e) {
       e.stopPropagation();
-      if (tracks.length > 0) App.backend.play_from_list(JSON.stringify(tracks), 0);
+      _playMixTracks(pick, false);
     };
     card.querySelector('.ym-card-play').addEventListener('click', play);
 
@@ -666,10 +626,10 @@
       type: 'explore',
       name: exName,
       tracks: _exploreData.tracks,
-      coverHTML: _buildGenreMosaicCover(
-        { name: exName, type: 'explore', tracks: _exploreData.tracks }, 512, 'explore'),
-      mix: { type: 'explore', name: exName, tracks: _exploreData.tracks }
-    }, { wide: true }));
+      subtitle: _exploreData.subtitle || '',
+      coverHTML: _buildMixArt({ name: exName, type: 'explore', tracks: _exploreData.tracks }, 384),
+      mix: { type: 'explore', name: exName, subtitle: _exploreData.subtitle || '', tracks: _exploreData.tracks }
+    }));
     _syncRail('ym-explore-rail');
   }
 
@@ -705,11 +665,29 @@
       return;
     }
 
+    if (mix.type === 'automix') {
+      // 主风格标签（最多 2 个）直接作为副标题前缀，让用户一眼看出这张歌单的风格主轴。
+      var tags = (mix.meta && Array.isArray(mix.meta.styleTags)) ? mix.meta.styleTags.slice(0, 2) : [];
+      var tagLabels = tags.map(function (fam) {
+        var key = 'yourMix.g.' + fam;
+        var label = App.i18n.t(key);
+        return label && label !== key ? label : fam;
+      }).filter(Boolean);
+      mix = Object.assign({}, mix, {
+        name: App.i18n.t('yourMix.automixFit'),
+        subtitle: tagLabels.length ? tagLabels.join(' · ') : App.i18n.t('yourMix.automixFitDesc')
+      });
+    }
     var tracks = mix.tracks || [];
     var cfg = _mixTypeConfig[mix.type] || { icon: 'auto_awesome', label: 'yourMix.exploreBadge' };
-    var artType = mix.type === 'explore' ? 'explore' : (mix.type === 'genre' ? 'recommend' : mix.type);
-    var isDailyMix = (mix.type === 'artist' || mix.type === 'genre' || mix.type === 'album');
-    var coverHTML = isDailyMix ? _buildMixCoverHTML(mix, artType, 512) : _generateAbstractArt(mix.name || '', artType);
+    var coverHTML = _buildMixArt(mix, 384);
+    var detailSub = (mix.subtitle ? mix.subtitle + ' · ' : '') + App.i18n.t('music.trackCount', { count: tracks.length });
+    if (mix.type === 'automix' && mix.meta && Number(mix.meta.transitionLinks) > 0) {
+      detailSub += ' · ' + App.i18n.t('yourMix.automixPairStat', {
+        matched: Number(mix.meta.beatMatchedLinks) || 0,
+        total: Number(mix.meta.transitionLinks)
+      });
+    }
 
     container.innerHTML = `
       <div class="ym-mix-detail-page">
@@ -723,7 +701,7 @@
               ${App.i18n.t(cfg.label)}
             </span>
             <h1 class="ym-mix-detail-title">${App.utils.esc(mix.name)}</h1>
-            <p class="ym-mix-detail-sub">${App.i18n.t('music.trackCount', { count: tracks.length })}</p>
+            <p class="ym-mix-detail-sub">${App.utils.esc(detailSub)}</p>
             <div class="ym-mix-detail-actions">
               <button class="detail-play-btn" id="ym-mix-detail-play">
                 <span class="material-symbols-rounded">play_arrow</span>${App.i18n.t('yourMix.play')}
@@ -732,6 +710,7 @@
                 <span class="material-symbols-rounded">shuffle</span>${App.i18n.t('yourMix.shuffle')}
               </button>
             </div>
+            ${mix.type === 'automix' ? `<p class="ym-mix-detail-automix-hint">${App.utils.esc(App.i18n.t('yourMix.automixPlayHint'))}</p>` : ''}
           </div>
         </div>
         <div class="playlist-search-wrapper">
@@ -743,6 +722,7 @@
         <ul class="track-list az-list" id="ym-mix-detail-list"></ul>
       </div>
     `;
+    App.utils.tintPlaylistArt(container);
 
     var searchInput = document.getElementById('ym-mix-detail-search');
     var filterStr = '';
@@ -757,20 +737,11 @@
     });
 
     document.getElementById('ym-mix-detail-play').addEventListener('click', function () {
-      if (tracks.length > 0) {
-        App.backend.play_from_list(JSON.stringify(tracks), 0);
-      }
+      _playMixTracks(mix, false);
     });
 
     document.getElementById('ym-mix-detail-shuffle').addEventListener('click', function () {
-      if (tracks.length > 0) {
-        var shuffled = tracks.slice();
-        for (var i = shuffled.length - 1; i > 0; i--) {
-          var j = Math.floor(Math.random() * (i + 1));
-          var tmp = shuffled[i]; shuffled[i] = shuffled[j]; shuffled[j] = tmp;
-        }
-        App.backend.play_from_list(JSON.stringify(shuffled), 0);
-      }
+      _playMixTracks(mix, true);
     });
 
     _renderDetailList(tracks, '');
@@ -997,9 +968,50 @@
     }
   };
 
+  var _historyRefreshTimer = 0;
+  var _historyRefreshToken = 0;
+
+  // 播放历史变化（每切一首歌都会来）只增量刷新「最近播放」与统计，
+  // 不重建精选/每日合集整排卡片：那会连带 34 张卡片（含内联 SVG 封面）
+  // 的整棵 DOM、卡片取色画布和全部监听器一起重新生成，切歌越多越卡。
+  function _refreshHistoryLive() {
+    if (_historyRefreshTimer) return;
+    _historyRefreshTimer = setTimeout(function () {
+      _historyRefreshTimer = 0;
+      if (!document.getElementById('ym-mix-rail')) return;
+      var token = ++_historyRefreshToken;
+      Promise.all([
+        App.utils.call('get_play_history', 500),
+        App.utils.call('get_play_stats'),
+      ]).then(function (results) {
+        if (token !== _historyRefreshToken) return;
+        if (!document.getElementById('ym-mix-rail')) return;  // 已离开主页
+        try {
+          _historyTracks = JSON.parse(results[0]);
+          _stats = JSON.parse(results[1]);
+        } catch (e) { return; }
+        _renderRecent();
+        _renderStats();
+      }).catch(function () {});
+    }, 400);
+  }
+
+  page.releaseMemory = function () {
+    _automixLoadToken++;
+    if (_historyRefreshTimer) {
+      clearTimeout(_historyRefreshTimer);
+      _historyRefreshTimer = 0;
+    }
+    _historyRefreshToken++;
+    for (var i = 0; i < _railCleanups.length; i++) {
+      try { _railCleanups[i](); } catch (e) {  }
+    }
+    _railCleanups = [];
+  };
+
   page.onHistoryChanged = function () {
     if (document.getElementById('ym-mix-rail')) {
-      _loadData();
+      _refreshHistoryLive();
     }
   };
 

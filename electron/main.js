@@ -20,7 +20,7 @@ try {
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
 const electron = require('electron');
-const { app, BrowserWindow, Menu, nativeImage, shell, dialog, nativeTheme } = electron;
+const { app, BrowserWindow, Menu, nativeImage, shell, dialog, nativeTheme, powerSaveBlocker } = electron;
 const path = require('path');
 const fs = require('fs');
 const { getInstance: getMemoryManager } = require('./memory_manager');
@@ -63,6 +63,8 @@ const _DISABLE_FEATURES_NORMAL = [
   'ReaderMode',
   'MediaEngagementBypassAutoplayPolicies',
   'NoStatePrefetch',
+  // 注意：不要禁用 AudioServiceOutOfProcess——把 AudioService 塞进主进程会和
+  // macOS AppKit 窗口最小化/恢复动画争抢主线程与进程调度，导致音频必卡一下。
   'LoadingPredictor',
   'TextFragmentAnchor',
   'PasswordManager',
@@ -110,16 +112,21 @@ const _DISABLE_FEATURES_AGGRESSIVE = [
   'AlwaysOpenPdfExternally',
   'Screenshot',
   'SiteEngagement',
+  // 隐藏超过 5 分钟后 setInterval 会被压到每分钟一次，进度/歌词直接冻住。
+  'IntensiveWakeUpThrottling',
 ].join(',');
 
 const _ENABLE_FEATURES_MEM = [
-  'CalculateNativeWinOcclusion',
   'ReduceAcceptLanguage',
-  'BackForwardCache',
 ].join(',');
 
 app.commandLine.appendSwitch('disable-hang-monitor');
 app.commandLine.appendSwitch('disable-notifications');
+// 渲染侧的播放位置计时器与 AudioWorklet PCM 通道在窗口最小化/遮挡/隐藏到托盘后
+// 不能被 Chromium 后台节流或遮挡挂起，否则 200ms 原生环形缓冲会立刻欠载卡顿。
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-presentation-api');
 app.commandLine.appendSwitch('disable-speech-api');
 app.commandLine.appendSwitch('renderer-process-limit', '1');
@@ -142,6 +149,12 @@ require('v8').setFlagsFromString(
 );
 
 app.commandLine.appendSwitch('js-flags', '--expose-gc');
+try {
+  const _v8 = require('v8');
+  const _vm = require('vm');
+  _v8.setFlagsFromString('--expose_gc');
+  global.gc = _vm.runInNewContext('gc');
+} catch {  }
 
 process.on('uncaughtException', (err) => {
   console.error('[main] uncaughtException:', err);
@@ -692,15 +705,67 @@ if (app && process.platform === 'win32') {
   }
 }
 
+const { parseOpenFileArgs } = require('./open_files');
+
+// 通过「打开方式」/文件关联传入的文件：启动参数、二次启动（已运行时双击文件）、
+// macOS open-file 都会先攒到这里，等渲染层就绪后再解析成临时曲目播放。
+let _pendingOpenPaths = [];
+let _rendererReady = false;
+let _didRestorePlayback = false;
+
+try {
+  const bootOpenPaths = parseOpenFileArgs(process.argv);
+  if (bootOpenPaths.length) _pendingOpenPaths.push(...bootOpenPaths);
+} catch (e) {
+  console.warn('[main] parse open file args failed:', e && e.message);
+}
+
+function _enqueueOpenPaths(paths) {
+  if (!Array.isArray(paths) || !paths.length) return;
+  for (const p of paths) {
+    if (typeof p === 'string' && p && !_pendingOpenPaths.includes(p)) _pendingOpenPaths.push(p);
+  }
+  _flushPendingOpenPaths();
+}
+
+function _flushPendingOpenPaths() {
+  if (!bridge || !player || !library || !_rendererReady || !_pendingOpenPaths.length) return;
+  const paths = _pendingOpenPaths.splice(0, _pendingOpenPaths.length);
+  _didRestorePlayback = true;
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
+  } catch {  }
+  bridge.playOpenedFiles(paths).catch((e) => {
+    console.warn('[main] playOpenedFiles failed:', (e && e.message) || e);
+    try {
+      bridge._emit('open_files_result', JSON.stringify({
+        ok: false, count: 0,
+        failed: paths.map((p) => ({ path: p, reason: 'unreadable' })),
+      }));
+    } catch {  }
+  });
+}
+
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
+    let files = [];
+    try { files = parseOpenFileArgs(argv); } catch {  }
     // 托盘常驻时主窗可能只是被隐藏：这里统一走「唤起」而不是新建
-    showMainWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
+    if (files.length) _enqueueOpenPaths(files);
   });
 }
+
+// macOS：双击关联文件（运行中或冷启动）走 open-file，而不是 argv。
+app.on('open-file', (event, filePath) => {
+  try { event.preventDefault(); } catch {  }
+  if (!filePath) return;
+  if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
+  _enqueueOpenPaths([filePath]);
+});
 
 let mainWindow = null;
 let settings = null;
@@ -715,6 +780,7 @@ let bridge = null;
 let smtc = null;
 let discordRpc = null;
 let thumbar = null;
+let taskbarCover = null;
 let trayController = null;
 let trackNotify = null;
 let taskbarLyrics = null;
@@ -858,6 +924,7 @@ function showMainWindow(page) {
     if (bridge) bridge.setMainWindow(mainWindow);
     if (smtc) smtc.setMainWindow(mainWindow);
     if (thumbar) thumbar.setWindow(mainWindow);
+    if (taskbarCover) taskbarCover.setWindow(mainWindow);
     if (trackNotify) trackNotify.setWindow(mainWindow);
     if (taskbarLyrics && taskbarLyrics.setMainWindow) taskbarLyrics.setMainWindow(mainWindow);
     return;
@@ -947,10 +1014,14 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      backgroundThrottling: false,
     },
   });
 
-  if (process.argv.includes('--dev')) {
+  // DevTools 是独立的 Chromium 渲染进程，默认常驻会额外占用 100–250MB，
+// 直接吃掉整组 500MB 的内存预算。需要调试时按 F12，或显式设置环境变量
+  // CARMINIUM_OPEN_DEVTOOLS=1 让开发启动自动展开面板。
+  if (process.argv.includes('--dev') && process.env.CARMINIUM_OPEN_DEVTOOLS === '1') {
     mainWindow.webContents.openDevTools({ mode: 'detach' });
   }
 
@@ -982,18 +1053,20 @@ function createMainWindow() {
     if (lastVisibility === state) return;
     lastVisibility = state;
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.webContents.send('bridge:event', 'app:visibility', state);
+    mainWindow.webContents.send('bridge:event', { event: 'app:visibility', payload: state });
   }
 
-  mainWindow.on('blur', () => pushVisibility('background'));
-  mainWindow.on('focus', () => pushVisibility('foreground'));
-
-  // 最小化/隐藏时窗口不一定失焦（被其他窗口盖住时也不失焦），
-  // 这几条一起兜住，保证后台期间的状态变化能在回前台时被对齐。
+  // 仅在窗口真正不可见（minimize / hide）时通知后台暂停渲染；
+  // 窗口仅仅失去焦点（blur）但仍显示在屏幕上时保持流体背景、动态封面与律动正常运行。
   mainWindow.on('minimize', () => pushVisibility('background'));
   mainWindow.on('restore', () => pushVisibility('foreground'));
   mainWindow.on('hide', () => pushVisibility('background'));
   mainWindow.on('show', () => pushVisibility('foreground'));
+  mainWindow.on('focus', () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMinimized() && mainWindow.isVisible()) {
+      pushVisibility('foreground');
+    }
+  });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (bridge && bridge.isFloatingWindowUrl(url)) {
@@ -1104,6 +1177,7 @@ async function initializeApp() {
     const { SmtcController } = require('./smtc');
     const { DiscordRpcController } = require('./discord_rpc');
     const { ThumbarController } = require('./thumbar');
+    const { TaskbarCoverController } = require('./taskbar_cover');
     const { TrackNotifyController } = require('./track_notify');
     const { TaskbarLyricsController } = require('./taskbar_lyrics');
     const { DesktopLyricsController } = require('./desktop_lyrics');
@@ -1148,6 +1222,9 @@ async function initializeApp() {
     thumbar = new ThumbarController(player, settings);
     thumbar.setBridge(bridge);
 
+    taskbarCover = new TaskbarCoverController(player, library, settings);
+    taskbarCover.setBridge(bridge);
+
     trackNotify = new TrackNotifyController(player, library, settings, bridge);
     trackNotify.setBridge(bridge);
 
@@ -1168,6 +1245,7 @@ async function initializeApp() {
     bridge.setMainWindow(mainWindow);
     smtc.setMainWindow(mainWindow);
     if (thumbar) thumbar.setWindow(mainWindow);
+    if (taskbarCover) taskbarCover.setWindow(mainWindow);
     if (trackNotify) trackNotify.setWindow(mainWindow);
     if (taskbarLyrics) taskbarLyrics.setMainWindow(mainWindow);
 
@@ -1218,6 +1296,8 @@ async function initializeApp() {
 
       function _updateWindowTitle() {
         if (!mainWindow || mainWindow.isDestroyed()) return;
+        // 隐藏/最小化（托盘常驻）时不每秒改标题；show/restore 时补一次
+        if (!mainWindow.isVisible() || mainWindow.isMinimized()) return;
         const track = player.currentTrack;
         if (!track || player.state === 'stopped') {
           mainWindow.setTitle(APP_TITLE);
@@ -1237,6 +1317,34 @@ async function initializeApp() {
 
       player.on('track_changed', _updateWindowTitle);
       player.on('state_changed', _updateWindowTitle);
+      // 播放期间阻止 OS App Nap / 进程挂起，避免窗口最小化或被遮挡时音频欠载卡顿
+      let _psbId = null;
+      const _syncPowerSaveBlocker = () => {
+        try {
+          const playing = player && player.state === 'playing';
+          if (playing) {
+            if (_psbId === null || !powerSaveBlocker.isStarted(_psbId)) {
+              _psbId = powerSaveBlocker.start('prevent-app-suspension');
+            }
+          } else if (_psbId !== null) {
+            if (powerSaveBlocker.isStarted(_psbId)) powerSaveBlocker.stop(_psbId);
+            _psbId = null;
+          }
+        } catch {  }
+      };
+      player.on('state_changed', _syncPowerSaveBlocker);
+      app.once('before-quit', () => {
+        try {
+          if (_psbId !== null && powerSaveBlocker.isStarted(_psbId)) {
+            powerSaveBlocker.stop(_psbId);
+          }
+          _psbId = null;
+        } catch {  }
+      });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.on('show', _updateWindowTitle);
+        mainWindow.on('restore', _updateWindowTitle);
+      }
       if (process.platform !== 'darwin') {
         player.on('position_changed', () => {
           if (_titleTimer) return;
@@ -1273,14 +1381,30 @@ async function initializeApp() {
 
     bridge.startAutoRefresh();
 
-    bridge.once('renderer-ready', () => {
+    bridge.on('renderer-ready', () => {
       try {
         player.emit('audio_control', JSON.stringify({
           action: 'set_output_sink',
           nullSink: player.isExclusive,
         }));
       } catch {  }
-      restorePlaybackState();
+      _rendererReady = true;
+      // 启动结算：首帧/首屏查询产生的临时对象（建库 JSON、首屏列表等）回收掉，
+      // 让空闲基线在启动后几秒就落到最低，而不是等下一个 20s 周期。分两次：
+      // 3s 抓首帧，10s 补抓首屏数据加载完成后的第二波临时对象。
+      for (const delay of [3000, 10000]) {
+        setTimeout(() => {
+          try { getMemoryManager().settle('startup'); } catch {  }
+        }, delay).unref?.();
+      }
+      if (_pendingOpenPaths.length) {
+        // 从文件关联启动：优先播放用户双击的文件，不恢复上次会话的进度。
+        _flushPendingOpenPaths();
+        _didRestorePlayback = true;
+      } else if (!_didRestorePlayback) {
+        _didRestorePlayback = true;
+        restorePlaybackState();
+      }
     });
   } catch (err) {
     console.error('[main] 初始化失败:', err);
@@ -1317,6 +1441,9 @@ function shutdown() {
     if (thumbar) thumbar.dispose();
   } catch {  }
   try {
+    if (taskbarCover) taskbarCover.dispose();
+  } catch {  }
+  try {
     if (trackNotify) trackNotify.dispose();
   } catch {  }
   try {
@@ -1341,6 +1468,14 @@ function shutdown() {
   try {
     if (player) player.close();
   } catch {  }
+  // 退出前主动拆掉所有窗口并回收一次，最后一秒不留待销毁的渲染内容
+  try {
+    const { BrowserWindow } = require('electron');
+    for (const w of BrowserWindow.getAllWindows()) {
+      try { if (!w.isDestroyed()) w.destroy(); } catch {  }
+    }
+  } catch {  }
+  try { if (typeof global.gc === 'function') global.gc(); } catch {  }
   if (process.platform === 'win32') {
     try {
       const { execFileSync: _regExec } = require('child_process');

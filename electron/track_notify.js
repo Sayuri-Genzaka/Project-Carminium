@@ -20,8 +20,11 @@ const ICON_SIZE = 96;
 const LABELS = {
   'zh-CN': { skip: '跳过', unknownTitle: '未知曲目', unknownArtist: '未知艺术家' },
   'zh-TW': { skip: '跳過', unknownTitle: '未知曲目', unknownArtist: '未知藝術家' },
+  'zh-HK': { skip: '跳過', unknownTitle: '未知曲目', unknownArtist: '未知藝人' },
   'ja': { skip: 'スキップ', unknownTitle: '不明な曲', unknownArtist: '不明なアーティスト' },
+  'ko': { skip: '건너뛰기', unknownTitle: '알 수 없는 곡', unknownArtist: '알 수 없는 아티스트' },
   'en': { skip: 'Skip', unknownTitle: 'Unknown Track', unknownArtist: 'Unknown Artist' },
+  'fr': { skip: 'Passer', unknownTitle: 'Piste inconnue', unknownArtist: 'Artiste inconnu' },
   'ru': { skip: 'Пропустить', unknownTitle: 'Неизвестный трек', unknownArtist: 'Неизвестный исполнитель' },
 };
 

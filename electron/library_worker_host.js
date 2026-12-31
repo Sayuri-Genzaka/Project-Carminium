@@ -105,11 +105,14 @@ class LibraryWorkerHost {
     return this._request('scan_folder', { folderPath, incremental: false });
   }
 
-  syncIncremental(folderPath, sizeCheckPaths = null) {
+  syncIncremental(folderPath, opts = {}) {
+    const o = opts || {};
     return this._request('scan_folder', {
       folderPath,
       incremental: true,
-      sizeCheckPaths: sizeCheckPaths || null,
+      sizeCheckPaths: o.sizeCheckPaths || null,
+      lyricPaths: o.lyricPaths || null,
+      refreshLyrics: !!o.refreshLyrics,
     });
   }
 

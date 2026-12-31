@@ -7,6 +7,7 @@ const path = require('path');
 const { makeSortKey, makeFirstLetter } = require('./sortkey');
 const { resolveCacheDir } = require('./cache_dir');
 const osuLibrary = require('./osu_library');
+const { parseLyricLines } = require('./lyrics_parse');
 
 const SCAN_PARSE_PARALLEL = 4;
 const SCAN_FLUSH_SIZE = 200;
@@ -24,7 +25,8 @@ async function _ensureParseFile() {
   return _parseFile;
 }
 
-const SUPPORTED_EXT = new Set(['.mp3', '.flac', '.ogg', '.wav', '.m4a', '.aac', '.opus', '.wma']);
+const { LIBRARY_AUDIO_EXT, OPENABLE_AUDIO_EXT } = require('./audio_formats');
+const SUPPORTED_EXT = LIBRARY_AUDIO_EXT;
 
 const ALIAS_TITLE_KEYS = [
   'ASCII_TITLE', 'LOCALIZED_TITLE', 'TITLE_UNICODE', 'UNICODE_TITLE',
@@ -64,11 +66,18 @@ function normalizeAlbumTitle(raw) {
     .trim();
 }
 
-/** GROUP_CONCAT(DISTINCT year) 出来的 "2023,null" 之类 → [2023]（0/空值丢掉）。 */
+// 拉丁字母结尾的艺人/流派名与中文后缀之间留空格：Aimer 精选、City Pop 漫游。
+function dailyMixLabel(base, suffix) {
+  const name = String(base == null ? '' : base).trim();
+  return /[A-Za-z0-9]$/.test(name) ? name + ' ' + suffix : name + suffix;
+}
+
+/** GROUP_CONCAT(DISTINCT year) 出来的 "2023,null" 之类或已是数组 → [2023]（0/空值丢掉）。 */
 function parseYearList(csv) {
   if (!csv) return [];
+  const parts = Array.isArray(csv) ? csv : String(csv).split(',');
   const out = [];
-  for (const part of String(csv).split(',')) {
+  for (const part of parts) {
     const n = parseInt(part, 10);
     if (n > 0 && out.indexOf(n) < 0) out.push(n);
   }
@@ -205,6 +214,15 @@ CREATE TABLE IF NOT EXISTS track_aliases (
     updated_at REAL NOT NULL
 );
 
+-- 每首歌曲独立的歌词时间偏移（毫秒，正值延后 / 负值提前）。
+-- 单独成表且不绑定 tracks 外键：本地库、外部拖入文件（external_tracks）及
+-- Subsonic/WebDAV/SMB 远程曲目都能按 track_id 持久化，重扫媒体库时也不会被覆盖。
+CREATE TABLE IF NOT EXISTS track_lyrics_offsets (
+    track_id   TEXT PRIMARY KEY,
+    offset_ms  INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+
 -- 歌手链接：只保存「显示名 → 库内歌手名」的映射，不改 tracks 里的原始标签。
 -- 一个链接包含 2–3 个名称；name 必须是 members 之一，避免显示名与库内实体脱节。
 CREATE TABLE IF NOT EXISTS artist_links (
@@ -262,6 +280,74 @@ function subsonicTrackId(serverId, subId) {
   return `s${parseInt(serverId, 10)}_${subId}`;
 }
 
+// 内嵌歌词可能是 TTML（Apple Music / AMLL 逐词格式），统一转成增强 LRC 再给播放器
+const _ttmlLyricsCache = new Map();
+function normalizeLyricsText(text) {
+  if (typeof text !== 'string' || text.indexOf('<') < 0) return text;
+  if (!/<tt(?:\s|>)/i.test(text)) return text;
+  const cached = _ttmlLyricsCache.get(text);
+  if (cached !== undefined) return cached;
+  let out = text;
+  try {
+    const conv = require('./lyrics').ttmlToEnhancedLrc(text);
+    if (conv && conv.lrc) out = conv.lrc;
+  } catch {
+  }
+  if (_ttmlLyricsCache.size >= 64) {
+    _ttmlLyricsCache.delete(_ttmlLyricsCache.keys().next().value);
+  }
+  _ttmlLyricsCache.set(text, out);
+  return out;
+}
+
+// 曲库文件夹里的同名侧车歌词：按格式信息量从高到低优先
+const LYRIC_SIDECAR_EXT = ['.ttml', '.yrc', '.qrc', '.krc', '.lrc', '.srt', '.ass', '.txt'];
+const LYRIC_SIDECAR_RANK = new Map(LYRIC_SIDECAR_EXT.map((ext, i) => [ext, i]));
+const LYRIC_SIDECAR_SET = new Set(LYRIC_SIDECAR_EXT);
+
+function _decodeLyricsBuffer(buf) {
+  if (!buf || buf.length === 0) return '';
+  if (buf.length >= 2) {
+    if (buf[0] === 0xFF && buf[1] === 0xFE) return buf.slice(2).toString('utf16le');
+    if (buf[0] === 0xFE && buf[1] === 0xFF) {
+      const swapped = Buffer.from(buf.slice(2));
+      for (let i = 0; i + 1 < swapped.length; i += 2) {
+        const t = swapped[i];
+        swapped[i] = swapped[i + 1];
+        swapped[i + 1] = t;
+      }
+      return swapped.toString('utf16le');
+    }
+  }
+  if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
+    return buf.slice(3).toString('utf8');
+  }
+  const utf8 = buf.toString('utf8');
+  if (utf8.indexOf('\uFFFD') < 0) return utf8;
+  try {
+    return new TextDecoder('gb18030').decode(buf);
+  } catch {
+    return utf8;
+  }
+}
+
+function _convertSidecarLyrics(buf, ext) {
+  if (!buf || buf.length === 0) return '';
+  const lyrics = require('./lyrics');
+  if (ext === '.krc') return (lyrics.krcBufferToEnhancedLrc(buf) || '').trim();
+  if (ext === '.qrc') return (lyrics.qrcBufferToEnhancedLrc(buf) || '').trim();
+  const text = _decodeLyricsBuffer(buf);
+  if (!text.trim()) return '';
+  if (ext === '.ttml') {
+    const conv = lyrics.ttmlToEnhancedLrc(text);
+    return conv && conv.lrc ? conv.lrc.trim() : '';
+  }
+  if (ext === '.yrc') return (lyrics.yrcToEnhancedLrc(text) || '').trim();
+  if (ext === '.srt') return (lyrics.srtToEnhancedLrc(text) || '').trim();
+  if (ext === '.ass') return (lyrics.assToEnhancedLrc(text) || '').trim();
+  return normalizeLyricsText(text).trim();
+}
+
 class MusicLibrary {
   constructor(settings) {
     this._settings = settings;
@@ -283,6 +369,7 @@ class MusicLibrary {
     this._closed = false;
     this._dedupCache = null;
     this._dedupLocalPathCache = null;
+    this._sidecarDirCache = null;
 
     this._coverDataCache = new Map();
     this._coverDataCacheMax = 24;
@@ -448,6 +535,15 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
 
   async scanFolder(folderPath, opts = {}) {
+    this._sidecarDirCache = new Map();
+    try {
+      return await this._scanFolder(folderPath, opts);
+    } finally {
+      this._sidecarDirCache = null;
+    }
+  }
+
+  async _scanFolder(folderPath, opts = {}) {
     const onProgress = opts.onProgress || null;
     const fid = this._folderId(folderPath);
     if (fid === null) return;
@@ -635,6 +731,15 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   }
 
   async syncFolderIncremental(folderPath, opts = {}) {
+    this._sidecarDirCache = new Map();
+    try {
+      return await this._syncFolderIncremental(folderPath, opts);
+    } finally {
+      this._sidecarDirCache = null;
+    }
+  }
+
+  async _syncFolderIncremental(folderPath, opts = {}) {
     const p = path.resolve(folderPath);
     const fid = this._folderId(p);
     if (fid === null) return null;
@@ -687,7 +792,27 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
       (row) => row.genre !== 'osu!' && osuMap.has(row.path)
     ));
 
-    if (toRemoveIds.length === 0 && toAdd.length === 0 && toUpdate.length === 0 && !needsOsuUpgrade) {
+    // 同名歌词文件刷新：手动重扫检查整库，自动监控只检查事件涉及的曲目
+    const lyricRefreshRows = [];
+    if (opts.refreshLyrics) {
+      for (const row of commonRows) lyricRefreshRows.push(row);
+    } else if (opts.lyricPaths && opts.lyricPaths.length > 0) {
+      const wanted = new Set();
+      for (const lp of opts.lyricPaths) {
+        const abs = path.resolve(lp);
+        const key = path.dirname(abs).toLowerCase() + '\0' +
+          path.basename(abs, path.extname(abs)).toLowerCase();
+        wanted.add(key);
+      }
+      for (const row of commonRows) {
+        const key = path.dirname(row.path).toLowerCase() + '\0' +
+          path.basename(row.path, path.extname(row.path)).toLowerCase();
+        if (wanted.has(key)) lyricRefreshRows.push(row);
+      }
+    }
+
+    if (toRemoveIds.length === 0 && toAdd.length === 0 && toUpdate.length === 0 &&
+        !needsOsuUpgrade && lyricRefreshRows.length === 0) {
       this._db.prepare('UPDATE folders SET last_scan=? WHERE id=?').run(now, fid);
       return { added: 0, removed: 0, updated: 0, total: diskPaths.length, changed: false };
     }
@@ -826,12 +951,40 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
       }
       if (pendingRows.length > 0) updateTx(pendingRows);
     }
+    let lyricsUpdated = 0;
+    if (lyricRefreshRows.length > 0) {
+      const updLyricsStmt = this._db.prepare(
+        'UPDATE tracks SET lyrics=? WHERE id=? AND (lyrics IS NULL OR lyrics <> ?)'
+      );
+      const updLyricsTx = this._db.transaction((items) => {
+        let n = 0;
+        for (const it of items) {
+          n += updLyricsStmt.run(it.lyrics, it.id, it.lyrics).changes;
+        }
+        return n;
+      });
+      const pendingLyrics = [];
+      for (const row of lyricRefreshRows) {
+        try {
+          const sidecar = await this._findSidecarLyricsAsync(row.path);
+          if (sidecar === null) continue;
+          pendingLyrics.push({ id: row.id, lyrics: sidecar });
+          if (pendingLyrics.length >= SCAN_FLUSH_SIZE) {
+            lyricsUpdated += updLyricsTx(pendingLyrics.splice(0));
+          }
+        } catch {
+        }
+      }
+      if (pendingLyrics.length > 0) lyricsUpdated += updLyricsTx(pendingLyrics);
+    }
 
     this._db.prepare('UPDATE folders SET last_scan=? WHERE id=?').run(now, fid);
     this._invalidateDedupCache();
     return {
-      added, removed: toRemoveIds.length, updated: updated + osuUpgraded,
-      total: diskPaths.length, changed: true,
+      added, removed: toRemoveIds.length,
+      updated: updated + osuUpgraded + lyricsUpdated,
+      total: diskPaths.length,
+      changed: added > 0 || toRemoveIds.length > 0 || updated > 0 || osuUpgraded > 0 || lyricsUpdated > 0,
     };
   }
 
@@ -901,15 +1054,15 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
           const id = tag.id.toLowerCase();
           if (id === 'uslt' || id === '©lyr' || id === 'lyrics' || id === 'unsyncedlyrics') {
             if (!tag.value) continue;
+            let raw = null;
             if (typeof tag.value === 'object' && tag.value !== null) {
               if (typeof tag.value.text === 'string' && tag.value.text) {
-                return tag.value.text;
-              }
-              if (typeof tag.value.descriptor === 'string' && tag.value.descriptor) {
-                return tag.value.descriptor;
+                raw = tag.value.text;
+              } else if (typeof tag.value.descriptor === 'string' && tag.value.descriptor) {
+                raw = tag.value.descriptor;
               }
             }
-            return String(tag.value);
+            return normalizeLyricsText(raw != null ? raw : String(tag.value));
           }
         }
       }
@@ -918,22 +1071,78 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     return null;
   }
 
-  async _findSidecarLrcAsync(filePath) {
-    const lrcPath = filePath.replace(/\.[^.]+$/, '.lrc');
-    try {
-      const buf = await fsp.readFile(lrcPath, 'utf-8');
-      return buf;
-    } catch {
-      return null;
+  _sidecarDirIndex(dir) {
+    if (this._sidecarDirCache) {
+      const cached = this._sidecarDirCache.get(dir);
+      if (cached) return cached;
     }
+    const index = new Map();
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!LYRIC_SIDECAR_SET.has(ext)) continue;
+      const base = entry.name.slice(0, entry.name.length - ext.length).toLowerCase();
+      let list = index.get(base);
+      if (!list) {
+        list = [];
+        index.set(base, list);
+      }
+      list.push({
+        path: path.join(dir, entry.name),
+        ext,
+        rank: LYRIC_SIDECAR_RANK.get(ext),
+      });
+    }
+    for (const list of index.values()) {
+      list.sort((a, b) => a.rank - b.rank);
+    }
+    if (this._sidecarDirCache) {
+      if (this._sidecarDirCache.size >= 256) this._sidecarDirCache.clear();
+      this._sidecarDirCache.set(dir, index);
+    }
+    return index;
+  }
+
+  _sidecarCandidates(filePath) {
+    const dir = path.dirname(filePath);
+    const base = path.basename(filePath, path.extname(filePath)).toLowerCase();
+    return this._sidecarDirIndex(dir).get(base) || [];
+  }
+
+  async _findSidecarLyricsAsync(filePath) {
+    for (const cand of this._sidecarCandidates(filePath)) {
+      try {
+        const buf = await fsp.readFile(cand.path);
+        const text = _convertSidecarLyrics(buf, cand.ext);
+        if (text) return text;
+      } catch {
+      }
+    }
+    return null;
+  }
+
+  _findSidecarLyricsSync(filePath) {
+    for (const cand of this._sidecarCandidates(filePath)) {
+      try {
+        const buf = fs.readFileSync(cand.path);
+        const text = _convertSidecarLyrics(buf, cand.ext);
+        if (text) return text;
+      } catch {
+      }
+    }
+    return null;
   }
 
   _extractLrcSync(filePath, metadata = null) {
     try {
-      const lrcPath = filePath.replace(/\.[^.]+$/, '.lrc');
-      if (fs.existsSync(lrcPath)) {
-        return fs.readFileSync(lrcPath, 'utf-8');
-      }
+      const sidecar = this._findSidecarLyricsSync(filePath);
+      if (sidecar !== null) return sidecar;
       return this._extractEmbeddedLyrics(metadata);
     } catch {
       return null;
@@ -941,7 +1150,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   }
 
   async _extractLrcAsync(filePath, metadata = null) {
-    const sidecar = await this._findSidecarLrcAsync(filePath);
+    const sidecar = await this._findSidecarLyricsAsync(filePath);
     if (sidecar !== null) return sidecar;
     return this._extractEmbeddedLyrics(metadata);
   }
@@ -1452,14 +1661,30 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     return { clause: ` AND id NOT IN ${placeholders}`, params: Array.from(dupIds) };
   }
 
+  /**
+   * Track / TrackDetail 分层：列表、搜索、队列只拿不含 lyrics 的轻量列。
+   * 歌词体积大（逐字时间轴、翻译、音译），属于 TrackDetail，只能通过
+   * getLyricsByIds / getTrack 针对当前曲按需读取，不随列表或队列常驻。
+   */
+  _lightCols(table, alias = '') {
+    if (!this._lightColsCache) this._lightColsCache = new Map();
+    const key = table + '|' + alias;
+    let cols = this._lightColsCache.get(key);
+    if (!cols) {
+      const names = this._db.prepare(`PRAGMA table_info(${table})`).all()
+        .map((r) => r.name)
+        .filter((n) => n !== 'lyrics');
+      cols = names.map((n) => (alias ? `${alias}.${n}` : n)).join(', ');
+      this._lightColsCache.set(key, cols);
+    }
+    return cols;
+  }
+
   getAllTracks(opts) {
     const withLyrics = !!(opts && opts.withLyrics);
     const sql = withLyrics
       ? 'SELECT * FROM tracks ORDER BY added_at'
-      : `SELECT id, path, title, artist, album, album_artist, track_number,
-                disc_number, year, duration_ms, file_size, has_cover,
-                alias_title, added_at, source
-         FROM tracks ORDER BY added_at`;
+      : `SELECT ${this._lightCols('tracks')} FROM tracks ORDER BY added_at`;
     const rows = this._db.prepare(sql).all();
     const tracks = this._dedupeTracks(rows);
     const linkMap = this._artistLinkMap();
@@ -1484,7 +1709,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
          WHERE lyrics IS NOT NULL AND lyrics <> ''
            AND id IN (${slice.map(() => '?').join(',')})`
       ).all(...slice);
-      for (const r of rows) out.set(r.id, r.lyrics);
+      for (const r of rows) out.set(r.id, normalizeLyricsText(r.lyrics));
     }
     return out;
   }
@@ -1497,22 +1722,52 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   getAlbums() {
     const { clause, params } = this._dedupExcludeClause();
     const rows = this._db.prepare(
-      `SELECT album, COALESCE(album_artist, artist, '未知艺术家') AS album_artist,
+      `SELECT album,
+              COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), '未知艺术家') AS album_artist,
               COUNT(*) AS track_count,
               GROUP_CONCAT(DISTINCT year) AS years,
               MIN(CASE WHEN has_cover=1 THEN id END) AS cover_track_id
        FROM tracks WHERE album IS NOT NULL${clause}
-       GROUP BY album, COALESCE(album_artist, artist)`
+       GROUP BY album, COALESCE(NULLIF(TRIM(album_artist), ''), NULLIF(TRIM(artist), ''), '未知艺术家')`
     ).all(...params);
 
+    const linkMap = this._artistLinkMap();
+    // 先把自然键按「规范艺人」合并：JJ LIN / 林俊杰 这类通过艺人链接归到同一艺人的标签，
+    // 必须在聚类之前归一。否则后面比较 token 仍拿原始标签，同张专辑会被拆成两张卡片，
+    // 且 album_keys 与曲目上的规范艺人名对不上，详情页筛不出曲目。
+    const canonicalRows = [];
+    const byKey = new Map();
+    for (const r of rows) {
+      const rawArtist = r.album_artist || '未知艺术家';
+      const canonical = this._canonicalArtistText(rawArtist, linkMap) || rawArtist;
+      const key = String(r.album) + '\u0000' + canonical;
+      let merged = byKey.get(key);
+      if (!merged) {
+        merged = {
+          album: r.album,
+          album_artist: canonical,
+          raw_album_artist: rawArtist,
+          track_count: 0,
+          years: [],
+          cover_track_id: r.cover_track_id || null,
+        };
+        byKey.set(key, merged);
+        canonicalRows.push(merged);
+      }
+      merged.track_count += Number(r.track_count) || 0;
+      for (const y of parseYearList(r.years)) {
+        if (merged.years.indexOf(y) < 0) merged.years.push(y);
+      }
+      if (!merged.cover_track_id && r.cover_track_id) merged.cover_track_id = r.cover_track_id;
+    }
+
     const smart = this._settings.get('album_smart_grouping', true) !== false;
-    const clusters = smart ? this._clusterAlbumGroups(rows) : rows.map((r) => [r]);
+    const clusters = smart ? this._clusterAlbumGroups(canonicalRows) : canonicalRows.map((r) => [r]);
 
     const result = clusters.map((members) => this._buildAlbumEntry(members));
-    const linkMap = this._artistLinkMap();
     for (const a of result) {
-      a.metadata_album_artist = a.album_artist;
-      a.album_artist = this._canonicalArtistText(a.album_artist, linkMap);
+      a.metadata_album_artist = a.raw_album_artist || a.album_artist;
+      delete a.raw_album_artist;
       const canonicalArtists = [];
       const seen = new Set();
       for (const raw of (a.album_artists || [])) {
@@ -1527,6 +1782,14 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
       a.album_artists = canonicalArtists;
       a.album_artists_text = canonicalArtists.join(' · ');
       a.artist_count = canonicalArtists.length;
+      // 「等 N 位」里的 N 是主艺人署名之外还参与这张唱片的艺人数。
+      // 主艺人署名本身就是多人时（林达浪 / h3R3），不能再把这两位算进「等 N 位」。
+      const primaryNames = new Set(
+        this._canonicalArtistNames(a.album_artist, linkMap).map((n) => this._artistKey(n))
+      );
+      a.extra_artist_count = canonicalArtists.reduce(
+        (n, name) => n + (primaryNames.has(this._artistKey(name)) ? 0 : 1), 0
+      );
       a.album_artist_sort_key = makeSortKey(a.album_artist);
       a.sort_letter = makeFirstLetter(a.album);
     }
@@ -1538,7 +1801,8 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
    * 把 (album, album_artist) 分组按「同一张唱片」聚簇，返回数组的数组。
    * 只在归一化专辑名相同的桶内比较（跨桶绝不合并），桶内两两合并的证据：
    *   ① 艺人集合有交集（"Guiano" ⊂ "Guiano • koko • 春猿火"）；
-   *   ② 年份不冲突（两边都有年份且完全不同 → 不合并，避免同名不同版撞车）。
+   *   ② 年份不冲突（两边都是多曲目小组、且年份完全不相交 → 不合并，避免同名不同版撞车；
+   *      只有 1 首的分组年份多半是单曲发行年，不拿来拆专辑）。
    * 刻意不用 folder_id 做证据：那是「扫描根目录」不是专辑目录，同一根下全是别的专辑。
    */
   _clusterAlbumGroups(rows) {
@@ -1568,7 +1832,11 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
       for (let i = 0; i < bucket.length; i++) {
         for (let j = i + 1; j < bucket.length; j++) {
-          if (years[i].length && years[j].length && !years[i].some((y) => years[j].includes(y))) continue;
+          // 年份不冲突也不是绝对门槛：单曲时期就发行/漏改年份的个别曲目（只有 1 首、年份不同）
+          // 不该把同一张唱片拆成两张卡片；只有两边都是多曲目的小组且年份完全不相交才视为不同版本。
+          const disjointYears = years[i].length && years[j].length &&
+            !years[i].some((y) => years[j].includes(y));
+          if (disjointYears && bucket[i].track_count >= 2 && bucket[j].track_count >= 2) continue;
           if (!tokens[i].some((t) => tokens[j].includes(t))) continue;
           union(i, j);
         }
@@ -1588,18 +1856,28 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
   /** 聚簇 → 一张专辑卡片的数据。主艺人/年份取「曲目最多的那一组」，其余成员全部并进 keys。 */
   _buildAlbumEntry(members) {
-    const sorted = members.slice().sort((a, b) => b.track_count - a.track_count);
+    // 曲目数相同时优先署名为单一艺人的那组当主艺人（Guiano 优先于 Guiano / 花譜）。
+    const sorted = members.slice().sort((a, b) =>
+      (b.track_count - a.track_count) ||
+      (this._albumArtistTokens(a.album_artist).length - this._albumArtistTokens(b.album_artist).length) ||
+      String(a.album_artist).localeCompare(String(b.album_artist))
+    );
     const primary = sorted[0];
 
     const artists = [];
     const keys = [];
+    const keySeen = new Set();
     const yearVotes = new Map();
     let trackCount = 0;
     let coverTrackId = null;
     for (const m of sorted) {
       trackCount += m.track_count;
       if (artists.indexOf(m.album_artist) < 0) artists.push(m.album_artist);
-      keys.push({ album: m.album, album_artist: m.album_artist });
+      const keyId = String(m.album) + '\u0000' + String(m.album_artist || '');
+      if (!keySeen.has(keyId)) {
+        keySeen.add(keyId);
+        keys.push({ album: m.album, album_artist: m.album_artist });
+      }
       for (const y of parseYearList(m.years)) {
         yearVotes.set(y, (yearVotes.get(y) || 0) + m.track_count);
       }
@@ -1618,6 +1896,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     const entry = {
       album: primary.album,
       album_artist: primary.album_artist,
+      raw_album_artist: primary.raw_album_artist || primary.album_artist,
       album_artists: artists,
       album_artists_text: artists.join(' · '),
       album_keys: keys,
@@ -1721,9 +2000,15 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     const rawArtist = track.metadata_artist;
     const names = this._canonicalArtistNames(rawArtist, map);
     track.artist = names.length ? names.join(' / ') : (rawArtist || null);
-    track.artists = names;
+    // 没有可用歌手名时与 getArtists() 的口径一致，归到「未知艺术家」，
+    // 否则艺人列表里有这个艺人、点进艺人页却筛不出这些歌。
+    track.artists = names.length ? names : ['未知艺术家'];
     track.artist_sort_key = makeSortKey(track.artist);
-    track.display_album_artist = this._canonicalArtistText(track.metadata_album_artist, map);
+    // 专辑艺术家和歌手一样按艺人链接/分隔符规范化后再回写（原始标签留在 metadata_*），
+    // 否则曲目上的 key 是原标签、专辑卡片上的 key 是规范名，两边对不上。
+    const rawAlbumArtist = this._cleanArtistName(track.metadata_album_artist);
+    track.album_artist = rawAlbumArtist ? this._canonicalArtistText(rawAlbumArtist, map) : null;
+    track.display_album_artist = track.album_artist || (names.length ? names.join(' / ') : (rawArtist || ''));
     const first = names.length ? map.get(this._artistKey(names[0])) : null;
     if (first) {
       track.artist_link_id = first.id;
@@ -2111,23 +2396,15 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   getAlbumTracks(album, albumArtist = null) {
     const { clause, params } = this._dedupExcludeClause();
     const linkMap = this._artistLinkMap();
-    let rows;
-    if (albumArtist) {
-      const link = linkMap.get(this._artistKey(albumArtist));
-      const targets = link ? link.members.map((m) => this._artistKey(m)) : [this._artistKey(albumArtist)];
-      rows = this._db.prepare(
-        `SELECT * FROM tracks WHERE album=?${clause}
-         ORDER BY disc_number, track_number`
-      ).all(album, ...params).filter((row) => {
-        const key = this._artistKey(row.album_artist || row.artist);
-        return targets.includes(key);
-      });
-    } else {
-      rows = this._db.prepare(
-        `SELECT * FROM tracks WHERE album=?${clause} ORDER BY disc_number, track_number`
-      ).all(album, ...params);
-    }
-    const deduped = this._dedupeTracks(rows);
+    const rows = this._db.prepare(
+      `SELECT ${this._lightCols('tracks')} FROM tracks WHERE album=?${clause}
+       ORDER BY disc_number, track_number`
+    ).all(album, ...params);
+    const targetText = albumArtist ? this._canonicalArtistText(albumArtist, linkMap) : null;
+    const matched = targetText
+      ? rows.filter((row) => this._canonicalArtistText(row.album_artist || row.artist, linkMap) === targetText)
+      : rows;
+    const deduped = this._dedupeTracks(matched);
     for (const row of deduped) this._decorateTrack(row, linkMap);
     return deduped;
   }
@@ -2135,7 +2412,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   getArtistTracks(artist) {
     const { clause, params } = this._dedupExcludeClause();
     const rows = this._db.prepare(
-      `SELECT * FROM tracks WHERE 1=1${clause} ORDER BY LOWER(COALESCE(album,'')), disc_number, track_number`
+      `SELECT ${this._lightCols('tracks')} FROM tracks WHERE 1=1${clause} ORDER BY LOWER(COALESCE(album,'')), disc_number, track_number`
     ).all(...params);
     const linkMap = this._artistLinkMap();
     const link = linkMap.get(this._artistKey(artist));
@@ -2156,7 +2433,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     const q = `%${query}%`;
     const { clause, params } = this._dedupExcludeClause();
     const rows = this._db.prepare(
-      `SELECT * FROM tracks WHERE (title LIKE ? OR artist LIKE ? OR album LIKE ? OR alias_title LIKE ?)${clause}
+      `SELECT ${this._lightCols('tracks')} FROM tracks WHERE (title LIKE ? OR artist LIKE ? OR album LIKE ? OR alias_title LIKE ?)${clause}
        ORDER BY LOWER(COALESCE(artist,'')), LOWER(COALESCE(album,'')), track_number`
     ).all(q, q, q, q, ...params);
     const linkMap = this._artistLinkMap();
@@ -2164,12 +2441,86 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     return rows;
   }
 
+  searchTracksByLyric(query) {
+    const needle = String(query || '').trim().toLowerCase();
+    if (!needle) return [];
+    const escaped = needle.replace(/[\\%_]/g, '\\$&');
+    const { clause, params } = this._dedupExcludeClause();
+    let rows = [];
+    try {
+      rows = this._db.prepare(
+        `SELECT ${this._lightCols('tracks')}, lyrics FROM tracks WHERE lyrics IS NOT NULL AND lyrics <> ''
+         AND lyrics LIKE ? ESCAPE '\\'${clause}`
+      ).all(`%${escaped}%`, ...params);
+    } catch {
+      rows = this._db.prepare(
+        `SELECT ${this._lightCols('tracks')}, lyrics FROM tracks WHERE lyrics IS NOT NULL AND lyrics <> ''${clause}`
+      ).all(...params).filter((row) => String(row.lyrics || '').toLowerCase().includes(needle));
+    }
+    const linkMap = this._artistLinkMap();
+    const out = [];
+    for (const row of rows) {
+      const lyrics = normalizeLyricsText(row.lyrics || '');
+      if (!lyrics) continue;
+      let match = null;
+      const parsed = parseLyricLines(lyrics);
+      if (parsed.length > 0) {
+        for (const line of parsed) {
+          const text = String(line.text || '');
+          const trans = String(line.translation || '');
+          const inText = text.toLowerCase().includes(needle);
+          const inTrans = trans.toLowerCase().includes(needle);
+          if (inText || inTrans) {
+            match = {
+              line: text,
+              translation: trans,
+              source: inTrans && !inText ? 'translation' : 'original',
+            };
+            break;
+          }
+        }
+      }
+      if (!match) {
+        for (const raw of lyrics.split('\n')) {
+          const text = raw.replace(/^\[[\d:.]+\]/, '').replace(/^(?:\[s:[^\]]*\]|\[bg\])/s, '').trim();
+          if (!text) continue;
+          if (text.toLowerCase().includes(needle)) {
+            match = { line: text, translation: '', source: 'original' };
+            break;
+          }
+        }
+      }
+      if (!match) continue;
+      delete row.lyrics;
+      row.lyric_match = match;
+      this._decorateTrack(row, linkMap);
+      out.push(row);
+    }
+    out.sort((a, b) => String(a.title || '').localeCompare(String(b.title || '')));
+    return out;
+  }
+
   getTrack(trackId) {
-    return this._db.prepare('SELECT * FROM tracks WHERE id=?').get(trackId) || null;
+    const row = this._db.prepare('SELECT * FROM tracks WHERE id=?').get(trackId) || null;
+    if (row && typeof row.lyrics === 'string') row.lyrics = normalizeLyricsText(row.lyrics);
+    return row;
   }
 
   async resolveDroppedFiles(paths) {
-    const out = [];
+    const report = await this.resolveOpenFiles(paths);
+    return report.tracks;
+  }
+
+  /**
+   * 解析外部播放请求（打开方式 / 拖拽），逐项给出失败原因，供渲染侧提示。
+   * 接受比曲库更宽的音频后缀（见 audio_formats.js），不会写入正式曲库表。
+   *
+   * @param {string[]} paths 绝对路径列表
+   * @returns {Promise<{tracks: object[], failed: Array<{path: string, reason: string}>}>}
+   */
+  async resolveOpenFiles(paths) {
+    const tracks = [];
+    const failed = [];
     const seen = new Set();
     for (const raw of Array.isArray(paths) ? paths : []) {
       if (typeof raw !== 'string' || !raw) continue;
@@ -2178,17 +2529,29 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
       if (seen.has(abs)) continue;
       seen.add(abs);
       let st;
-      try { st = fs.statSync(abs); } catch { continue; }
+      try { st = fs.statSync(abs); } catch (e) {
+        failed.push({ path: abs, reason: (e && e.code === 'ENOENT') ? 'missing' : 'unreadable' });
+        continue;
+      }
       if (!st.isFile()) continue;
-      if (!SUPPORTED_EXT.has(path.extname(abs).toLowerCase())) continue;
+      if (!OPENABLE_AUDIO_EXT.has(path.extname(abs).toLowerCase())) {
+        failed.push({ path: abs, reason: 'unsupported' });
+        continue;
+      }
+      if (!st.size) {
+        failed.push({ path: abs, reason: 'empty' });
+        continue;
+      }
       try {
         const track = await this.resolveDroppedFile(abs, st);
-        if (track) out.push(track);
+        if (track) tracks.push(track);
+        else failed.push({ path: abs, reason: 'unreadable' });
       } catch (e) {
-        console.warn('[MusicLibrary] resolveDroppedFile failed:', abs, e.message || e);
+        console.warn('[MusicLibrary] resolveOpenFile failed:', abs, e.message || e);
+        failed.push({ path: abs, reason: 'unreadable' });
       }
     }
-    return out;
+    return { tracks, failed };
   }
 
   async resolveDroppedFile(abs, stat) {
@@ -2200,6 +2563,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
         || null;
     } catch { row = null; }
     if (row) {
+      delete row.lyrics;
       this._decorateTrack(row);
       row.external = false;
       return row;
@@ -2276,7 +2640,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
   getLikedTracks() {
     const rows = this._db.prepare(
-      `SELECT t.*, l.liked_at FROM tracks t
+      `SELECT ${this._lightCols('tracks', 't')}, l.liked_at FROM tracks t
        INNER JOIN liked_tracks l ON t.id = l.track_id
        ORDER BY l.liked_at DESC`
     ).all();
@@ -2370,9 +2734,14 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   isAlbumLiked(album, albumArtist) {
     const k = this._likedAlbumKey(album, albumArtist);
     if (!k) return false;
-    return this._db.prepare(
+    if (this._db.prepare(
       'SELECT 1 FROM liked_albums WHERE album=? AND album_artist=?'
-    ).get(k.album, k.album_artist) !== undefined;
+    ).get(k.album, k.album_artist) !== undefined) return true;
+    // 兼容旧记录：喜爱时存的是原始标签，后来艺人链接/分隔符把名字规范成了别的写法。
+    const linkMap = this._artistLinkMap();
+    const canonical = this._canonicalArtistText(k.album_artist, linkMap);
+    const rows = this._db.prepare('SELECT album_artist FROM liked_albums WHERE album=?').all(k.album);
+    return rows.some((r) => this._canonicalArtistText(r.album_artist, linkMap) === canonical);
   }
 
   setLikedAlbum(album, albumArtist, liked) {
@@ -2383,9 +2752,15 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
         'INSERT OR IGNORE INTO liked_albums (album, album_artist, liked_at) VALUES (?,?,?)'
       ).run(k.album, k.album_artist, Date.now() / 1000);
     } else {
-      this._db.prepare(
-        'DELETE FROM liked_albums WHERE album=? AND album_artist=?'
-      ).run(k.album, k.album_artist);
+      const linkMap = this._artistLinkMap();
+      const canonical = this._canonicalArtistText(k.album_artist, linkMap);
+      const rows = this._db.prepare('SELECT album_artist FROM liked_albums WHERE album=?').all(k.album);
+      for (const r of rows) {
+        if (r.album_artist === k.album_artist || this._canonicalArtistText(r.album_artist, linkMap) === canonical) {
+          this._db.prepare('DELETE FROM liked_albums WHERE album=? AND album_artist=?')
+            .run(k.album, r.album_artist);
+        }
+      }
     }
     return !!liked;
   }
@@ -2405,8 +2780,13 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     }
     const out = [];
     const seen = new Set();
+    const linkMap = this._artistLinkMap();
     for (const k of keys) {
-      const a = byKey.get(`${k.album}\u0000${k.album_artist}`);
+      let a = byKey.get(`${k.album}\u0000${k.album_artist}`);
+      if (!a) {
+        // 兼容旧记录：库里存的是未规范化的原始标签。
+        a = byKey.get(`${k.album}\u0000${this._canonicalArtistText(k.album_artist, linkMap)}`);
+      }
       if (!a || seen.has(a)) continue;
       seen.add(a);
       out.push(Object.assign({}, a, {
@@ -2430,6 +2810,13 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
         SELECT id FROM play_history ORDER BY played_at DESC LIMIT 500
       )`
     ).run();
+  }
+
+  updateExternalTrackDuration(trackId, durationMs) {
+    if (!trackId || !(durationMs > 0)) return;
+    try {
+      this._db.prepare('UPDATE external_tracks SET duration_ms=? WHERE id=?').run(Math.round(durationMs), trackId);
+    } catch {  }
   }
 
   addExternalPlayHistory(track) {
@@ -2472,7 +2859,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   getPlayHistory(limit = 200) {
     const lim = parseInt(limit, 10) || 200;
     const rows = this._db.prepare(
-      `SELECT t.*, h.played_at FROM tracks t
+      `SELECT ${this._lightCols('tracks', 't')}, h.played_at FROM tracks t
        INNER JOIN (
          SELECT track_id, MAX(played_at) AS played_at
          FROM play_history GROUP BY track_id
@@ -2488,7 +2875,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     let extRows = [];
     try {
       extRows = this._db.prepare(
-        `SELECT e.*, h.played_at FROM external_tracks e
+        `SELECT ${this._lightCols('external_tracks', 'e')}, h.played_at FROM external_tracks e
          INNER JOIN (
            SELECT track_id, MAX(played_at) AS played_at
            FROM external_plays GROUP BY track_id
@@ -2522,6 +2909,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
       t.title_alias = alias.zh_title || '';
       t.title_alias_custom = alias.custom || '';
     }
+    if (typeof t.lyrics === 'string') t.lyrics = normalizeLyricsText(t.lyrics);
     return t;
   }
 
@@ -2561,6 +2949,35 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     ).run(id, text(next.zh_title), text(next.source), text(next.custom), Date.now() / 1000);
     this._trackAliasCache = null;
     return this.getTrackAlias(id);
+  }
+
+  getTrackLyricsOffset(trackId) {
+    const id = String(trackId || '');
+    if (!id) return 0;
+    try {
+      const row = this._db.prepare('SELECT offset_ms FROM track_lyrics_offsets WHERE track_id=?').get(id);
+      if (!row || !Number.isFinite(Number(row.offset_ms))) return 0;
+      return Math.max(-10000, Math.min(10000, Math.round(Number(row.offset_ms))));
+    } catch {
+      return 0;
+    }
+  }
+
+  setTrackLyricsOffset(trackId, offsetMs) {
+    const id = String(trackId || '');
+    if (!id) return 0;
+    const clamped = Math.max(-10000, Math.min(10000, Math.round(Number(offsetMs) || 0)));
+    if (clamped === 0) {
+      this._db.prepare('DELETE FROM track_lyrics_offsets WHERE track_id=?').run(id);
+      return 0;
+    }
+    this._db.prepare(
+      `INSERT INTO track_lyrics_offsets (track_id, offset_ms, updated_at)
+       VALUES (?,?,?)
+       ON CONFLICT(track_id) DO UPDATE SET
+         offset_ms=excluded.offset_ms, updated_at=excluded.updated_at`
+    ).run(id, clamped, Date.now() / 1000);
+    return clamped;
   }
 
   clearPlayHistory() {
@@ -2678,7 +3095,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     ).all(...args);
 
     const trackRows = this._dedupeTracks(db.prepare(
-      `SELECT t.*, COUNT(*) AS play_count
+      `SELECT ${this._lightCols('tracks', 't')}, COUNT(*) AS play_count
        FROM play_history h JOIN tracks t ON t.id = h.track_id
        WHERE ${range}
        GROUP BY t.id
@@ -2727,7 +3144,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     // 只取榜单前 5 的艺人/专辑与 12 个月，避免把整年的曲目都带进渲染进程。
     const artistBgmRows = this._dedupeTracks(db.prepare(
       `SELECT * FROM (
-         SELECT t.*, COUNT(*) AS play_count,
+         SELECT ${this._lightCols('tracks', 't')}, COUNT(*) AS play_count,
                 ROW_NUMBER() OVER (
                   PARTITION BY t.artist
                   ORDER BY COUNT(*) DESC, MAX(h.played_at) DESC
@@ -2739,7 +3156,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     ).all(...args));
     const albumBgmRows = this._dedupeTracks(db.prepare(
       `SELECT * FROM (
-         SELECT t.*, COUNT(*) AS play_count,
+         SELECT ${this._lightCols('tracks', 't')}, COUNT(*) AS play_count,
                 ROW_NUMBER() OVER (
                   PARTITION BY t.album, COALESCE(NULLIF(t.album_artist, ''), t.artist, '')
                   ORDER BY COUNT(*) DESC, MAX(h.played_at) DESC
@@ -2756,7 +3173,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
                   ORDER BY x.play_count DESC, x.last_played DESC
                 ) AS rn
          FROM (
-           SELECT t.*,
+           SELECT ${this._lightCols('tracks', 't')},
                   CAST(strftime('%m', h.played_at, 'unixepoch', 'localtime') AS INTEGER) AS month,
                   COUNT(*) AS play_count,
                   MAX(h.played_at) AS last_played
@@ -2866,70 +3283,251 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
   getDailyMixes() {
     const db = this._db;
-    const mixes = [];
     const { clause, params } = this._dedupExcludeClause();
+    const tracks = db.prepare(
+      `SELECT id, path, title, artist, album, album_artist, track_number, disc_number,
+              year, duration_ms, file_size, has_cover, alias_title, genre, added_at, source
+       FROM tracks WHERE 1=1${clause}`
+    ).all(...params);
+    if (!tracks.length) return [];
 
-    const topArtists = db.prepare(
-      `SELECT t.artist AS name, COUNT(*) AS play_count
-       FROM play_history h JOIN tracks t ON t.id = h.track_id
-       WHERE t.artist IS NOT NULL AND t.artist != ''
-       GROUP BY t.artist ORDER BY play_count DESC LIMIT 3`
-    ).all();
+    const now = Date.now() / 1000;
+    const recentSince = now - 30 * 86400;
+    const byId = new Map(tracks.map((t) => [t.id, t]));
+    const playStats = new Map();
+    for (const r of db.prepare(
+      `SELECT track_id, COUNT(*) AS count, MIN(played_at) AS first,
+              MAX(played_at) AS last,
+              SUM(CASE WHEN played_at >= ? THEN 1 ELSE 0 END) AS recent
+       FROM play_history GROUP BY track_id`
+    ).all(recentSince)) {
+      if (!byId.has(r.track_id)) continue;
+      playStats.set(r.track_id, {
+        count: r.count || 0, first: r.first || 0, last: r.last || 0,
+        recent: r.recent || 0, hours: new Map(),
+      });
+    }
+    for (const r of db.prepare(
+      `SELECT track_id, CAST(strftime('%H', played_at, 'unixepoch', 'localtime') AS INTEGER) AS hour,
+              COUNT(*) AS count
+       FROM play_history GROUP BY track_id, hour`
+    ).all()) {
+      const stat = playStats.get(r.track_id);
+      if (stat) stat.hours.set(r.hour, r.count || 0);
+    }
+    const likedAt = new Map();
+    for (const r of db.prepare('SELECT track_id, liked_at FROM liked_tracks').all()) {
+      if (byId.has(r.track_id)) likedAt.set(r.track_id, r.liked_at || 0);
+    }
+    if (!playStats.size && !likedAt.size) return [];
 
-    for (const a of topArtists) {
-      const tracks = db.prepare(
-        `SELECT * FROM tracks WHERE artist = ?${clause} ORDER BY album, disc_number, track_number LIMIT 50`
-      ).all(a.name, ...params);
-      if (tracks.length > 0) {
-        for (const t of tracks) t.artists = this._splitArtists(t.artist);
-        mixes.push({ type: 'artist', name: a.name, playCount: a.play_count, tracks });
+    const date = new Date();
+    const dayKey = date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0')
+      + '-' + String(date.getDate()).padStart(2, '0');
+    const hash = (text) => {
+      let h = 2166136261;
+      const s = String(text || '');
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
       }
+      return h >>> 0;
+    };
+    const jitter = (track, salt) => hash(dayKey + '|' + salt + '|' + track.id) / 4294967295;
+    const statOf = (t) => playStats.get(t.id) || { count: 0, first: 0, last: 0, recent: 0, hours: new Map() };
+
+    const artistTaste = new Map();
+    const genreTaste = new Map();
+    const decadeTaste = new Map();
+    for (const [id, stat] of playStats) {
+      const t = byId.get(id);
+      if (!t) continue;
+      if (t.artist) artistTaste.set(t.artist, (artistTaste.get(t.artist) || 0) + stat.count);
+      if (t.genre) genreTaste.set(t.genre, (genreTaste.get(t.genre) || 0) + stat.count);
+      const decade = Math.floor((Number(t.year) || 0) / 10) * 10;
+      if (decade >= 1900) decadeTaste.set(decade, (decadeTaste.get(decade) || 0) + stat.count);
     }
+    const maxValue = (map) => {
+      let max = 1;
+      for (const value of map.values()) if (value > max) max = value;
+      return max;
+    };
+    const artistMax = maxValue(artistTaste);
+    const genreMax = maxValue(genreTaste);
+    const ranked = (map) => Array.from(map, ([name, playCount]) => ({ name, playCount }))
+      .sort((a, b) => b.playCount - a.playCount || String(a.name).localeCompare(String(b.name)));
+    const topArtists = ranked(artistTaste).slice(0, 4);
+    const topGenres = ranked(genreTaste).slice(0, 4);
+    const topDecades = ranked(decadeTaste).slice(0, 2);
+    const topArtistNames = new Set(topArtists.map((a) => a.name));
+    const topGenreNames = new Set(topGenres.map((g) => g.name));
 
-    const topGenres = db.prepare(
-      `SELECT t.genre AS name, COUNT(*) AS play_count
-       FROM play_history h JOIN tracks t ON t.id = h.track_id
-       WHERE t.genre IS NOT NULL AND t.genre != ''
-       GROUP BY t.genre ORDER BY play_count DESC LIMIT 2`
-    ).all();
-
-    for (const g of topGenres) {
-      const tracks = db.prepare(
-        `SELECT * FROM tracks WHERE genre = ?${clause} ORDER BY artist, album, disc_number, track_number LIMIT 50`
-      ).all(g.name, ...params);
-      if (tracks.length > 0) {
-        for (const t of tracks) t.artists = this._splitArtists(t.artist);
-        mixes.push({ type: 'genre', name: g.name, playCount: g.play_count, tracks });
+    const preference = (t, discovery = 0) => {
+      const s = statOf(t);
+      const artistAffinity = (artistTaste.get(t.artist) || 0) / artistMax;
+      const genreAffinity = (genreTaste.get(t.genre) || 0) / genreMax;
+      const unheard = s.count ? 0 : 1;
+      const resting = s.last ? Math.min(1, Math.max(0, (now - s.last) / (45 * 86400))) : 0;
+      return Math.log1p(s.count) * 2.5 + (likedAt.has(t.id) ? 3 : 0)
+        + artistAffinity * 1.6 + genreAffinity * 1.35 + Math.min(5, s.recent) * 0.2
+        + discovery * (unheard * 2.6 + resting * 0.65);
+    };
+    const choose = (candidates, limit, salt, scoreFn, artistCap = 0) => {
+      const seen = new Set();
+      const list = [];
+      for (const t of candidates) {
+        if (!t || seen.has(t.id)) continue;
+        seen.add(t.id);
+        const score = Number(scoreFn ? scoreFn(t) : preference(t)) || 0;
+        list.push({ t, score: score + jitter(t, salt) * 0.85 });
       }
-    }
-
-    const topAlbums = db.prepare(
-      `SELECT t.album AS name, t.album_artist AS artist, COUNT(*) AS play_count
-       FROM play_history h JOIN tracks t ON t.id = h.track_id
-       WHERE t.album IS NOT NULL AND t.album != ''
-       GROUP BY t.album ORDER BY play_count DESC LIMIT 2`
-    ).all();
-
-    for (const al of topAlbums) {
-      const tracks = db.prepare(
-        `SELECT * FROM tracks WHERE album = ?${clause} ORDER BY disc_number, track_number LIMIT 50`
-      ).all(al.name, ...params);
-      if (tracks.length > 0) {
-        for (const t of tracks) t.artists = this._splitArtists(t.artist);
-        mixes.push({ type: 'album', name: al.name, subtitle: al.artist, playCount: al.play_count, tracks });
+      list.sort((a, b) => b.score - a.score || String(a.t.id).localeCompare(String(b.t.id)));
+      const out = [];
+      const deferred = [];
+      const counts = new Map();
+      const cap = artistCap > 0 ? artistCap : Infinity;
+      for (const item of list) {
+        const artist = item.t.artist || '';
+        const count = counts.get(artist) || 0;
+        if (count >= cap) { deferred.push(item); continue; }
+        counts.set(artist, count + 1);
+        out.push(item.t);
+        if (out.length >= limit) return out;
       }
+      for (const item of deferred) {
+        out.push(item.t);
+        if (out.length >= limit) break;
+      }
+      return out;
+    };
+
+    const mixes = [];
+    const names = new Set();
+    const signatures = new Set();
+    const add = (type, name, subtitle, selected, order, minTracks = 8, meta = null) => {
+      if (!name || names.has(name) || selected.length < Math.min(minTracks, tracks.length)) return;
+      const signature = selected.slice(0, 16).map((t) => t.id).sort().join('|');
+      if (!signature || signatures.has(signature)) return;
+      names.add(name);
+      signatures.add(signature);
+      mixes.push(Object.assign({ type, name, subtitle, tracks: selected.slice(0, 80), order }, meta || {}));
+    };
+
+    add('signature', '常听精选', '常听、收藏与少量新发现，按你的口味交织', choose(
+      tracks, 80, 'signature', (t) => preference(t, 0.38), 10
+    ), 0);
+
+    if (likedAt.size) {
+      add('liked', '红心之外', '从喜爱的曲目延伸到相近艺人与流派', choose(
+        tracks, 75, 'liked', (t) => preference(t, 0.65) + (likedAt.has(t.id) ? 4 : 0), 9
+      ), 4);
     }
 
-    const byType = { artist: [], genre: [], album: [] };
-    for (const m of mixes) byType[m.type].push(m);
-    const result = [];
-    const maxLen = Math.max(byType.artist.length, byType.genre.length, byType.album.length);
-    for (let i = 0; i < maxLen; i++) {
-      if (byType.artist[i]) result.push(byType.artist[i]);
-      if (byType.genre[i]) result.push(byType.genre[i]);
-      if (byType.album[i]) result.push(byType.album[i]);
+    topArtists.forEach((a, i) => {
+      const own = tracks.filter((t) => t.artist === a.name);
+      add('artist', dailyMixLabel(a.name, '精选'), '常听曲目与值得一听的作品，共 ' + own.length + ' 首可选', choose(
+        own, 65, 'artist|' + a.name,
+        (t) => preference(t, 0.2) + (t.album ? jitter(t, 'album') * 0.3 : 0), 0
+      ), 10 + i, 8, { artist: a.name });
+    });
+
+    const hour = date.getHours();
+    const timeBand = hour >= 5 && hour < 11 ? 'morning'
+      : hour >= 11 && hour < 17 ? 'afternoon' : hour >= 17 && hour < 23 ? 'evening' : 'night';
+    const bandHours = {
+      morning: [5, 6, 7, 8, 9, 10], afternoon: [11, 12, 13, 14, 15, 16],
+      evening: [17, 18, 19, 20, 21, 22], night: [23, 0, 1, 2, 3, 4],
+    }[timeBand];
+    const timeNames = {
+      morning: '清晨常听', afternoon: '午后常听',
+      evening: '傍晚常听', night: '深夜常听',
+    };
+    const timeScore = (t) => {
+      const s = statOf(t);
+      let inBand = 0;
+      for (const h of bandHours) inBand += s.hours.get(h) || 0;
+      return preference(t, 0.12) + Math.log1p(inBand) * 3.2;
+    };
+    add('time', timeNames[timeBand],
+      '结合你在此时段的收听习惯，也保留一点探索空间',
+      choose(tracks, 65, 'time|' + timeBand, timeScore, 9), 15);
+
+    const freshPool = tracks.filter((t) => (t.added_at || 0) >= now - 120 * 86400);
+    const recentPool = freshPool.length >= 8 ? freshPool : tracks.slice().sort((a, b) => (b.added_at || 0) - (a.added_at || 0)).slice(0, 120);
+    add('fresh', '最近入库', '从近期入库中挑选，优先贴近你的常听口味', choose(
+      recentPool, 60, 'fresh', (t) => preference(t, 0.9) + (t.added_at || 0) / Math.max(1, now) * 0.8, 9
+    ), 16);
+
+    if (topGenres.length >= 2) {
+      const pair = [topGenres[0].name, topGenres[1].name];
+      add('blend', pair[0] + ' × ' + pair[1],
+        '两种常听风味交错排列，不按单一标签限制',
+        choose(tracks.filter((t) => pair.includes(t.genre)), 75, 'blend|' + pair.join('|'),
+          (t) => preference(t, 0.5), 9), 17);
     }
 
+    const rediscoverPool = tracks.filter((t) => {
+      const s = statOf(t);
+      return s.count > 0 && s.last > 0 && s.last < now - 21 * 86400;
+    });
+    add('rediscover', '久违的歌', '至少三周没听、曾经播放过的曲目', choose(
+      rediscoverPool, 70, 'rediscover', (t) => preference(t, 1.1), 9
+    ), 18);
+
+    topDecades.forEach((d, i) => {
+      const decade = Number(d.name);
+      add('decade', decade + ' 年代精选', '依据你的年代收听分布生成，不只按播放量排序', choose(
+        tracks.filter((t) => Math.floor((Number(t.year) || 0) / 10) * 10 === decade),
+        65, 'decade|' + decade, (t) => preference(t, 0.35), 9
+      ), 19 + i);
+    });
+
+    add('b_side', '常听艺人的遗珠', '来自常听艺人，但你尚未播放或只听过一次的曲目', choose(
+      tracks.filter((t) => topArtistNames.has(t.artist) && statOf(t).count <= 1),
+      65, 'b_side', (t) => preference(t, 1.25), 8
+    ), 22);
+
+    topGenres.forEach((g, i) => {
+      add('genre', dailyMixLabel(g.name, '漫游'), '以常听流派为中心，混入熟悉与未听过的作品', choose(
+        tracks.filter((t) => t.genre === g.name), 75, 'genre|' + g.name,
+        (t) => preference(t, 0.55), 9
+      ), 24 + i);
+    });
+
+    const albumTaste = new Map();
+    for (const [id, stat] of playStats) {
+      const t = byId.get(id);
+      if (!t || !t.album) continue;
+      const key = t.album + '\u0000' + (t.album_artist || t.artist || '');
+      const item = albumTaste.get(key) || { name: t.album, artist: t.album_artist || t.artist || '', playCount: 0 };
+      item.playCount += stat.count;
+      albumTaste.set(key, item);
+    }
+    Array.from(albumTaste.values()).sort((a, b) => b.playCount - a.playCount).slice(0, 2).forEach((al, i) => {
+      const albumTracks = tracks.filter((t) => t.album === al.name && (t.album_artist || t.artist || '') === al.artist);
+      const albumIds = new Set(albumTracks.map((t) => t.id));
+      const related = tracks.filter((t) => !albumIds.has(t.id) && (t.artist === al.artist || t.genre && topGenreNames.has(t.genre)));
+      const extended = albumTracks.concat(choose(related, Math.max(0, 60 - albumTracks.length), 'album-ext|' + al.name,
+        (t) => preference(t, 0.25), 6));
+      add('album', '从《' + al.name + '》听起', '保留完整专辑，并续上同一艺人或相近口味的作品', extended, 30 + i);
+    });
+
+    add('short', '短曲精选', '四分钟以内的曲目，适合随手连播', choose(
+      tracks.filter((t) => t.duration_ms > 0 && t.duration_ms <= 240000),
+      60, 'short', (t) => preference(t, 0.4), 10
+    ), 40);
+    add('deep', '长曲慢听', '五分钟以上的作品，留给完整段落与铺陈', choose(
+      tracks.filter((t) => t.duration_ms >= 300000),
+      60, 'deep', (t) => preference(t, 0.35), 8
+    ), 41);
+
+    mixes.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+    const result = mixes.slice(0, 15);
+    const linkMap = this._artistLinkMap();
+    for (const mix of result) {
+      for (const t of mix.tracks) this._decorateTrack(t, linkMap);
+      delete mix.order;
+    }
     return result;
   }
 
@@ -2957,7 +3555,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     ).all().map(r => r.name);
 
     const allTracks = db.prepare(
-      `SELECT * FROM tracks WHERE 1=1${clause} ORDER BY added_at DESC LIMIT 500`
+      `SELECT ${this._lightCols('tracks')} FROM tracks WHERE 1=1${clause} ORDER BY added_at DESC LIMIT 500`
     ).all(...params);
 
     const result = [];
@@ -2968,7 +3566,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
       if (t.genre && topGenres.includes(t.genre) && t.artist && topArtists.includes(t.artist)) {
         result.push(t);
         seen.add(t.id);
-        if (result.length >= 25) break;
+        if (result.length >= 50) break;
       }
     }
 
@@ -2978,7 +3576,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
         if (t.genre && topGenres.includes(t.genre)) {
           result.push(t);
           seen.add(t.id);
-          if (result.length >= 25) break;
+          if (result.length >= 50) break;
         }
       }
     }
@@ -2989,7 +3587,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
         if (t.artist && topArtists.includes(t.artist)) {
           result.push(t);
           seen.add(t.id);
-          if (result.length >= 25) break;
+          if (result.length >= 50) break;
         }
       }
     }
@@ -2999,7 +3597,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
         if (playedIds.has(t.id) || seen.has(t.id)) continue;
         result.push(t);
         seen.add(t.id);
-        if (result.length >= 25) break;
+        if (result.length >= 50) break;
       }
     }
 
@@ -3008,7 +3606,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
         if (seen.has(t.id)) continue;
         result.push(t);
         seen.add(t.id);
-        if (result.length >= 25) break;
+        if (result.length >= 50) break;
       }
     }
 
@@ -3017,9 +3615,9 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     }
 
     return {
-      title: '探索',
-      subtitle: '发现尚未听过的曲目',
-      tracks: result.slice(0, 25),
+      title: '探索新声',
+      subtitle: '从未听过的曲目里，优先寻找贴近你口味的作品',
+      tracks: result.slice(0, 50),
     };
   }
 
@@ -3047,32 +3645,33 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
     for (const g of topGenres) {
       const tracks = db.prepare(
-        `SELECT * FROM tracks WHERE genre = ?${clause}
-         ORDER BY added_at DESC LIMIT 50`
+        `SELECT ${this._lightCols('tracks')} FROM tracks WHERE genre = ?${clause}
+          ORDER BY added_at DESC LIMIT 60`
       ).all(g.name, ...params);
 
       const newTracks = tracks.filter(t => !playedIds.has(t.id));
 
+      const recName = dailyMixLabel(g.name, '新发现');
       if (newTracks.length >= 3) {
-        const selected = newTracks.slice(0, 25);
+        const selected = newTracks.slice(0, 60);
         for (const t of selected) {
           t.artists = this._splitArtists(t.artist);
         }
         result.push({
           type: 'genre',
-          name: g.name,
+          name: recName,
           subtitle: '相似类型推荐',
           playCount: g.play_count,
           tracks: selected,
         });
       } else if (tracks.length >= 3) {
-        const mixed = [...newTracks, ...tracks.filter(t => playedIds.has(t.id))].slice(0, 25);
+        const mixed = [...newTracks, ...tracks.filter(t => playedIds.has(t.id))].slice(0, 60);
         for (const t of mixed) {
           t.artists = this._splitArtists(t.artist);
         }
         result.push({
           type: 'genre',
-          name: g.name,
+          name: recName,
           subtitle: '相似类型推荐',
           playCount: g.play_count,
           tracks: mixed,
@@ -3272,12 +3871,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
     const linkMap = this._artistLinkMap();
     for (const p of out) this._decorateTrack(p.row, linkMap);
-    // 补上内嵌歌词：追加到队列的曲目不会再走一遍歌词注水
-    const lyricsMap = this.getLyricsByIds(out.map((p) => p.row.id));
-    for (const p of out) {
-      const text = lyricsMap.get(p.row.id);
-      if (text) p.row.lyrics = text;
-    }
+    // 队列曲目保持轻量：歌词由播放器只对当前曲按需读取（不为一整队歌曲预载歌词）
     return out.map((p) => p.row);
   }
 
@@ -3288,7 +3882,13 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
        p.source, p.server_id, p.remote_id, p.remote_changed, p.cover_art_id,
        p.owner, p.owner_email,
        (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id=p.id) AS track_count,
-       (SELECT s.name FROM subsonic_sources s WHERE s.id=p.server_id) AS server_name
+       (SELECT s.name FROM subsonic_sources s WHERE s.id=p.server_id) AS server_name,
+       (SELECT GROUP_CONCAT(id) FROM (
+          SELECT t.id AS id FROM playlist_tracks pt INNER JOIN tracks t ON t.id = pt.track_id
+          WHERE pt.playlist_id = p.id AND t.has_cover = 1
+          GROUP BY COALESCE(NULLIF(t.album, ''), 'id_' || t.id)
+          ORDER BY pt.position LIMIT 4
+       )) AS cover_track_ids
        FROM playlists p ORDER BY p.updated_at DESC`
     ).all();
   }
@@ -3412,7 +4012,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
   getPlaylistTracks(playlistId) {
     const rows = this._db.prepare(
-      `SELECT t.*, pt.position, pt.added_at AS playlist_added_at
+      `SELECT ${this._lightCols('tracks', 't')}, pt.position, pt.added_at AS playlist_added_at
        FROM tracks t INNER JOIN playlist_tracks pt ON t.id = pt.track_id
        WHERE pt.playlist_id=? ORDER BY pt.position`
     ).all(playlistId);
@@ -3768,13 +4368,9 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     const cfg = this.getSubsonicServer(serverId);
     if (!cfg) return null;
 
-    const { proxyRequest, SubsonicError } = require('./subsonic');
+    const { proxyRemoteCover } = require('./media_servers');
     try {
-      const { body, contentType } = await proxyRequest(
-        cfg.server_url, cfg.username, cfg.password,
-        'getCoverArt', { id: coverId, size: 300 },
-        cfg.protocol_mode || 'subsonic', 30.0
-      );
+      const { body, contentType } = await proxyRemoteCover(cfg, coverId, 300, 30.0);
       if (body && (contentType || '').startsWith('image/')) {
         this.writeSubsonicCoverCache(serverId, coverId, body);
       }
@@ -4054,7 +4650,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
   }
 
   getTracksByFolder(folderId) {
-    return this._db.prepare('SELECT * FROM tracks WHERE folder_id=?').all(folderId);
+    return this._db.prepare(`SELECT ${this._lightCols('tracks')} FROM tracks WHERE folder_id=?`).all(folderId);
   }
 
   getSMBServerForTrack(trackId) {
@@ -4070,7 +4666,7 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
 
   getAllRemoteServers() {
     const subsonic = this._db.prepare(
-      `SELECT id, name, server_url, username, added_at, last_sync,
+      `SELECT id, name, server_url, username, protocol_mode, added_at, last_sync,
        'subsonic' AS type,
        (SELECT COUNT(*) FROM tracks t WHERE t.server_id=subsonic_sources.id AND t.source='subsonic') AS track_count
        FROM subsonic_sources ORDER BY added_at`
@@ -4281,4 +4877,7 @@ function webdavTrackId(serverId, relativePath) {
   return `w${parseInt(serverId, 10)}_${pathHash}`;
 }
 
-module.exports = { MusicLibrary, trackId, subsonicTrackId, webdavTrackId, SUPPORTED_EXT };
+module.exports = {
+  MusicLibrary, trackId, subsonicTrackId, webdavTrackId, SUPPORTED_EXT, OPENABLE_AUDIO_EXT,
+  LYRIC_SIDECAR_EXT, LYRIC_SIDECAR_SET,
+};

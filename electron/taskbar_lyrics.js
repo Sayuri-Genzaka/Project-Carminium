@@ -3,8 +3,9 @@
 const path = require('path');
 const { BrowserWindow, nativeTheme, ipcMain } = require('electron');
 const taskbarUia = require('./taskbar_uia');
-// 解析器与桌面歌词共用（electron/lyrics_parse.js 是唯一实现）。
-const { parseLyricLines, buildLineItems } = require('./lyrics_parse');
+// 解析与「当前行 + 副行」组装：原生层（Zig）持有解析结果，JS 只拿窗口（electron/lyrics_doc.js）
+const { LyricsDocument, buildDisplayItems } = require('./lyrics_doc');
+const { parseLyricLines } = require('./lyrics_parse');
 const { DEFAULT_FONT_STACK_CN } = require('./settings');
 
 const IS_WIN = process.platform === 'win32';
@@ -152,7 +153,7 @@ class TaskbarLyricsController {
     this._ownerHwnd = 0;
     this._taskbarHwnd = 0;
 
-    this._lines = [];
+    this._doc = null;
     this._lineIdx = -1;
     this._region = null;
     this._contentWidth = null;
@@ -172,6 +173,8 @@ class TaskbarLyricsController {
 
     this._cfg = this._readConfig();
 
+    this._lyricsOffsetMs = 0;
+
     this._onTrackChanged = () => {
       this._rebuildLyrics();
       this._refresh(true);
@@ -180,12 +183,20 @@ class TaskbarLyricsController {
       this._rebuildLyrics();
       this._refresh(true);
     };
+    this._onLyricsOffsetChanged = (_trackId, offsetMs) => {
+      this._lyricsOffsetMs = Number(offsetMs) || 0;
+      if (this._cfg.enabled && this._doc && this._doc.count > 0) {
+        this._lineIdx = this._doc.indexAt(this._effectivePos(this._player.position));
+      }
+      this._pushState();
+    };
     this._onPositionChanged = (pos) => this._onPosition(pos);
     this._onStateChanged = () => this._pushState();
     this._onThemeUpdated = () => this._pushState();
 
     player.on('track_changed', this._onTrackChanged);
     player.on('lyrics_changed', this._onLyricsChanged);
+    player.on('lyrics_offset_changed', this._onLyricsOffsetChanged);
     player.on('position_changed', this._onPositionChanged);
     player.on('state_changed', this._onStateChanged);
     nativeTheme.on('updated', this._onThemeUpdated);
@@ -265,6 +276,7 @@ class TaskbarLyricsController {
     if (!s) {
       return {
         enabled: false,
+        reduceMotion: false,
         position: 'auto',
         autoMaxWidth: true,
         autoAdjust: false,
@@ -286,6 +298,7 @@ class TaskbarLyricsController {
     const colorMode = String(s.get('taskbar_lyrics_color_mode', 'taskbar'));
     return {
       enabled: s.get('taskbar_lyrics', false) === true,
+      reduceMotion: s.get('reduce_motion', false) === true,
       position: ['left', 'right', 'auto'].includes(position) ? position : 'auto',
       autoMaxWidth: s.get('taskbar_lyrics_auto_max_width', true) !== false,
       autoAdjust: s.get('taskbar_lyrics_auto_adjust_occupied_space', false) === true,
@@ -313,7 +326,7 @@ class TaskbarLyricsController {
     } catch {
       return;
     }
-    if (!Object.keys(data).some((k) => k.startsWith('taskbar_lyrics') || k === 'ui_font' || k === 'custom_font_enabled')) return;
+    if (!Object.keys(data).some((k) => k.startsWith('taskbar_lyrics') || k === 'ui_font' || k === 'custom_font_enabled' || k === 'reduce_motion')) return;
 
     this._cfg = this._readConfig();
     if (!this._cfg.enabled) {
@@ -335,6 +348,7 @@ class TaskbarLyricsController {
       this._refresh(true);
       return;
     }
+    if (!this._doc) this._rebuildLyrics();
     this._lastEnableAt = Date.now();
     this._resendTries = 0;
     this._contentWidth = null;
@@ -401,6 +415,7 @@ class TaskbarLyricsController {
 
   _disable() {
     this._stopPolling();
+    this._releaseDoc();
     if (this._resendTimer) {
       clearTimeout(this._resendTimer);
       this._resendTimer = null;
@@ -435,28 +450,42 @@ class TaskbarLyricsController {
     }
   }
 
+  _releaseDoc() {
+    if (this._doc) {
+      try { this._doc.release(); } catch { }
+      this._doc = null;
+    }
+    this._lineIdx = -1;
+  }
+
+  _effectivePos(posMs) {
+    return Math.max(0, (Number(posMs) || 0) - (this._lyricsOffsetMs || 0));
+  }
+
   _rebuildLyrics() {
-    const track = this._player.currentTrack;
+    this._releaseDoc();
+    // 窗口未开启时不必持有解析文档
+    if (!this._cfg.enabled) return;
+    const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
+    this._lyricsOffsetMs = Number(track && track.lyrics_offset_ms) || 0;
     const raw = track && track.lyrics ? String(track.lyrics) : '';
-    this._lines = raw ? parseLyricLines(raw) : [];
-    this._lineIdx = this._lines.length > 0 ? this._indexAt(Number(this._player.position) || 0) : -1;
+    if (!raw) return;
+    this._doc = LyricsDocument.load(raw);
+    this._lineIdx = this._doc.count > 0 ? this._doc.indexAt(this._effectivePos(this._player.position)) : -1;
   }
 
   _indexAt(positionMs) {
-    let idx = -1;
-    for (let i = 0; i < this._lines.length; i++) {
-      if (positionMs >= this._lines[i].time) idx = i;
-      else break;
-    }
-    return idx;
+    return this._doc ? this._doc.indexAt(positionMs) : -1;
   }
 
   _onPosition(pos) {
     if (!this._cfg.enabled) return;
-    const ms = Number(pos) || 0;
+    const win = this._win;
+    if (!win || win.isDestroyed() || !win.isVisible()) return;
+    const ms = this._effectivePos(pos);
 
-    if (this._lines.length > 0) {
-      const idx = this._indexAt(ms);
+    if (this._doc && this._doc.count > 0) {
+      const idx = this._doc.indexAt(ms);
       if (idx !== this._lineIdx) {
         this._lineIdx = idx;
         this._pushState();
@@ -471,13 +500,15 @@ class TaskbarLyricsController {
   }
 
   _buildItems(track) {
-    return buildLineItems(this._lines, this._lineIdx, track, {
+    // 只向窗口发送当前显示需要的主行 + 副行（原生文档按窗口取）
+    return buildDisplayItems(this._doc, this._lineIdx, track, {
       doubleLine: this._cfg.doubleLine,
       showTranslation: this._cfg.showTranslation,
     });
   }
 
   _buildState() {
+    // 只需要轻量曲目信息（原生文档已持有解析结果）
     const track = this._player.currentTrack;
     const cfg = this._cfg;
     const light = _readTaskbarLightTheme();
@@ -493,6 +524,7 @@ class TaskbarLyricsController {
         isLight,
       },
       config: {
+        reduceMotion: cfg.reduceMotion,
         colorMode: cfg.colorMode,
         showBackground: cfg.showBackground,
         doubleLine: cfg.doubleLine,
@@ -512,7 +544,7 @@ class TaskbarLyricsController {
         : null,
       items: this._buildItems(track),
       playing: !!this._player.isPlaying,
-      position: Number(this._player.position) || 0,
+      position: this._effectivePos(this._player.position),
     };
   }
 
@@ -561,6 +593,13 @@ class TaskbarLyricsController {
       return;
     }
 
+    // 没有当前曲时不做任务栏几何/UIA 查询：隐藏窗口不为看不见的内容轮询
+    const hasContent = !!this._player.currentTrack;
+    if (!hasContent) {
+      this._region = null;
+      if (win.isVisible()) win.hide();
+      return;
+    }
     const geo = this._computeGeometry();
     if (!geo) {
       this._region = null;
@@ -568,7 +607,6 @@ class TaskbarLyricsController {
       return;
     }
 
-    const hasContent = !!this._player.currentTrack;
     const laid = this._applyLayout(win, geo);
     if (!laid || !hasContent) {
       if (win.isVisible()) win.hide();
@@ -861,6 +899,7 @@ class TaskbarLyricsController {
     try {
       this._player.removeListener('track_changed', this._onTrackChanged);
       this._player.removeListener('lyrics_changed', this._onLyricsChanged);
+      this._player.removeListener('lyrics_offset_changed', this._onLyricsOffsetChanged);
       this._player.removeListener('position_changed', this._onPositionChanged);
       this._player.removeListener('state_changed', this._onStateChanged);
     } catch { }

@@ -130,6 +130,7 @@ class TrayController {
     if ('ui_font' in data || 'ui_jp_font' in data || 'lyrics_jp_font' in data ||
         'custom_font_enabled' in data) this._refresh(true);
     if ('wave_progress' in data) this._refresh(true);
+    if ('reduce_motion' in data) this._refresh(true);
     if ('desktop_lyrics' in data) this._refresh(true);
   }
 
@@ -252,9 +253,12 @@ class TrayController {
     const lang = this._settings.get('language', 'zh-CN');
     const map = {
       'zh-CN': '程序仍在后台运行。单击托盘图标可重新打开窗口，右键单击可打开菜单。',
-      'zh-TW': '程式仍在背景執行。單擊托盤圖示可以重新開啟視窗，右鍵可以開啟選單。',
+      'zh-TW': '程式仍在背景執行。點選系統匣圖示可以重新開啟視窗，右鍵可以開啟選單。',
+      'zh-HK': '程式仍在背景執行。點擊系統匣圖示可重新開啟視窗，右鍵可開啟選單。',
       ja: 'アプリはバックグラウンドで動作しています。トレイアイコンをクリックすると再表示できます。',
+      ko: '앱이 백그라운드에서 계속 실행 중입니다. 트레이 아이콘을 클릭하면 창을 다시 열 수 있고, 오른쪽 클릭하면 메뉴가 열립니다.',
       en: 'Still running in the background. Click the tray icon to reopen the window, right-click for the menu.',
+      fr: "L'application continue de fonctionner en arrière-plan. Cliquez sur l'icône de la zone de notification pour rouvrir la fenêtre, clic droit pour ouvrir le menu.",
       ru: 'Приложение продолжает работать в фоне. Щёлкните значок в трее, чтобы открыть окно.',
     };
     return map[lang] || map['zh-CN'];
@@ -466,6 +470,11 @@ class TrayController {
     const duration = p && p.duration ? p.duration : 0;
     const position = p && p.position ? p.position : 0;
     const coverBase = (this._deps.coverBase && this._deps.coverBase()) || '';
+    const customFonts = this._settings.get('custom_font_enabled', true) !== false;
+    const uiFont = customFonts
+      ? (this._settings.get('ui_font', '') || '')
+      : DEFAULT_FONT_STACK_CN;
+    const uiFontTrimmed = uiFont.trim();
     return {
       theme: this._currentTheme(),
       palette: this._palette,
@@ -473,9 +482,9 @@ class TrayController {
       language: this._settings.get('language', 'zh-CN'),
       // 界面字体：托盘窗口是独立 origin，拿不到主界面写在 <html> 上的 --ui-font。
       // 关闭自定义字体时直接下发内置规则集。
-      uiFont: this._settings.get('custom_font_enabled', true) !== false
-        ? (this._settings.get('ui_font', '') || '')
-        : DEFAULT_FONT_STACK_CN,
+      uiFont,
+      // 与主窗 html.font-default 同口径：内置规则集才让展示型文字用圆体
+      uiFontDefault: !uiFontTrimmed || uiFontTrimmed === DEFAULT_FONT_STACK_CN,
       jpFont: this._settings.get('custom_font_enabled', true) !== false
         ? (this._settings.get('ui_jp_font', true) === true)
         : true,
@@ -493,6 +502,7 @@ class TrayController {
       progress: duration > 0 ? Math.max(0, Math.min(1, position / duration)) : 0,
       // 跟随「设置 → 波形进度条」：托盘里的进度条照正在播放页那条走，同一个开关
       wave: this._settings.get('wave_progress', true) !== false,
+      reduceMotion: this._settings.get('reduce_motion', false) === true,
       time: this._timeText(position, duration),
       track: track ? {
         title: track.title || '',
@@ -770,6 +780,13 @@ class TrayController {
         floating: '浮動視窗', desktopLyrics: '桌面歌詞',
         show: '顯示主介面', settings: '設定', quit: '結束 Carminium',
       },
+      'zh-HK': {
+        prev: '上一首', next: '下一首', play: '播放', pause: '暫停',
+        shuffle: '隨機播放', repeat: '播放模式',
+        orderOff: '順序播放', orderAll: '清單循環', orderOne: '單曲循環',
+        floating: '浮動視窗', desktopLyrics: '桌面歌詞',
+        show: '顯示主視窗', settings: '設定', quit: '結束 Carminium',
+      },
       ja: {
         prev: '前の曲', next: '次の曲', play: '再生', pause: '一時停止',
         shuffle: 'シャッフル再生', repeat: '再生モード',
@@ -777,12 +794,26 @@ class TrayController {
         floating: 'ミニウィンドウ', desktopLyrics: 'デスクトップ歌詞',
         show: 'メイン画面を表示', settings: '設定', quit: 'Carminium を終了',
       },
+      ko: {
+        prev: '이전 곡', next: '다음 곡', play: '재생', pause: '일시정지',
+        shuffle: '셔플 재생', repeat: '재생 모드',
+        orderOff: '순차 재생', orderAll: '목록 반복', orderOne: '한 곡 반복',
+        floating: '미니 창', desktopLyrics: '데스크톱 가사',
+        show: '기본 창 표시', settings: '설정', quit: 'Carminium 종료',
+      },
       en: {
         prev: 'Previous', next: 'Next', play: 'Play', pause: 'Pause',
         shuffle: 'Shuffle', repeat: 'Play mode',
         orderOff: 'In order', orderAll: 'Repeat all', orderOne: 'Repeat one',
         floating: 'Mini Window', desktopLyrics: 'Desktop lyrics',
         show: 'Show main window', settings: 'Settings', quit: 'Quit Carminium',
+      },
+      fr: {
+        prev: 'Précédent', next: 'Suivant', play: 'Lire', pause: 'Pause',
+        shuffle: 'Lecture aléatoire', repeat: 'Mode de lecture',
+        orderOff: 'Dans l’ordre', orderAll: 'Répéter la liste', orderOne: 'Répéter la piste',
+        floating: 'Mini-fenêtre', desktopLyrics: 'Paroles sur le bureau',
+        show: 'Afficher la fenêtre principale', settings: 'Paramètres', quit: 'Quitter Carminium',
       },
       ru: {
         prev: 'Предыдущий', next: 'Следующий', play: 'Воспроизвести', pause: 'Пауза',

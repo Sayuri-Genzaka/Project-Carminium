@@ -81,6 +81,16 @@ jobs:
       - name: Install dependencies
         run: npm ci --include=optional --prefer-offline --no-audit --no-fund
 
+      - name: Verify Electron 45
+        shell: bash
+        run: |
+          ver=$(node -p "require('./node_modules/electron/package.json').version")
+          echo "Electron version: $ver"
+          case "$ver" in
+            45.*) ;;
+            *) echo "::error::Expected Electron 45.x, got $ver"; exit 1 ;;
+          esac
+
       - name: Update version locally
         run: node scripts/update-nightly-version.js
 
@@ -104,17 +114,36 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           Write-Host "Fetching BtbN/FFmpeg-Builds latest release..."
+          $ErrorActionPreference = 'Stop'
           $headers = @{
             "User-Agent" = "Carminium-nightly"
             "Authorization" = "Bearer $env:GITHUB_TOKEN"
             "Accept" = "application/vnd.github+json"
           }
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest" -Headers $headers
+          # GitHub's API intermittently answers 5xx ("We couldn't respond to
+          # your request in time" / Unicorn page); treat that as transient and
+          # back off instead of failing the whole build.
+          function Invoke-WithRetry {
+            param([scriptblock]$Action, [string]$What, [int]$MaxAttempts = 5)
+            for ($i = 1; $i -le $MaxAttempts; $i++) {
+              try { return & $Action }
+              catch {
+                $status = $null
+                try { $status = [int]$_.Exception.Response.StatusCode } catch {}
+                $transient = ($null -eq $status) -or ($status -ge 500) -or ($status -eq 429)
+                if (-not $transient -or $i -eq $MaxAttempts) { throw }
+                $delay = [math]::Min(60, 5 * [math]::Pow(2, $i - 1))
+                Write-Host "::warning::$What failed (attempt $i/$MaxAttempts, HTTP $status): $($_.Exception.Message); retrying in ${delay}s"
+                Start-Sleep -Seconds ([int]$delay)
+              }
+            }
+          }
+          $release = Invoke-WithRetry { Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest" -Headers $headers -TimeoutSec 60 } "FFmpeg release lookup"
           $pattern = if ('${{ matrix.arch }}' -eq 'arm64') { 'winarm64-gpl\.zip$' } else { 'win64-gpl\.zip$' }
           $asset = $release.assets | Where-Object { $_.name -match $pattern -and $_.name -notmatch "shared" } | Select-Object -First 1
           if (-not $asset) { throw "No FFmpeg asset found for ${{ matrix.arch }}" }
           Write-Host "Downloading $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MB)..."
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg.zip
+          Invoke-WithRetry { Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg.zip -TimeoutSec 600 } "FFmpeg download"
           Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-temp -Force
           $binDir = Get-ChildItem ffmpeg-temp -Directory | Select-Object -First 1
           Copy-Item "$($binDir.FullName)\bin\ffmpeg.exe" electron\bin\win32\ffmpeg.exe -Force
@@ -235,7 +264,7 @@ jobs:
             # dir. The unpacked dir is required by the next "Verify packaged
             # app" step; electron-builder only keeps it on disk when
             # explicitly listed in `target`.
-            npx electron-builder --win portable nsis dir --${{ matrix.arch }} --publish never
+            node scripts/electron-build.js --win portable nsis dir --${{ matrix.arch }} --publish never
             if ($LASTEXITCODE -eq 0) { break }
             if ($retryCount -lt $maxRetries) {
               Write-Host "Build failed, retrying in 15 seconds..."
@@ -292,20 +321,19 @@ jobs:
           }
           Write-Host "All loadable PE files ($checked) are pure ${{ matrix.arch }}."
 
-      - name: Rename artifacts with architecture
+      - name: Verify artifact names
         shell: pwsh
         run: |
-          $version = node -p "require('./package.json').version"
+          $version = node -p "require('./version.json').version"
           $portable = Get-ChildItem dist-electron\*.exe | Where-Object { $_.Name -match 'portable' } | Select-Object -First 1
-          $setup = Get-ChildItem dist-electron\*.exe | Where-Object { $_.Name -match 'Setup' } | Select-Object -First 1
+          $setup = Get-ChildItem dist-electron\*.exe | Where-Object { $_.Name -match 'setup' } | Select-Object -First 1
           if (-not $portable) { throw "portable .exe not found" }
           if (-not $setup) { throw "NSIS setup .exe not found" }
-          $portableDest = "dist-electron\Carminium-$version-windows-${{ matrix.arch }}-portable.exe"
-          $setupDest = "dist-electron\Carminium-$version-windows-${{ matrix.arch }}-setup.exe"
-          Move-Item $portable.FullName $portableDest -Force
-          Move-Item $setup.FullName $setupDest -Force
-          Write-Host "Created $portableDest"
-          Write-Host "Created $setupDest"
+          $portableExpected = "Carminium-$version-windows-${{ matrix.arch }}-portable.exe"
+          $setupExpected = "Carminium-$version-windows-${{ matrix.arch }}-setup.exe"
+          if ($portable.Name -ne $portableExpected) { throw "portable name mismatch: $($portable.Name) != $portableExpected" }
+          if ($setup.Name -ne $setupExpected) { throw "setup name mismatch: $($setup.Name) != $setupExpected" }
+          Write-Host "Verified $portableExpected and $setupExpected"
 
       - name: Smoke test (dev mode)
         shell: pwsh
@@ -537,6 +565,16 @@ jobs:
       - name: Install dependencies
         run: npm ci --include=optional --prefer-offline --no-audit --no-fund
 
+      - name: Verify Electron 45
+        shell: bash
+        run: |
+          ver=$(node -p "require('./node_modules/electron/package.json').version")
+          echo "Electron version: $ver"
+          case "$ver" in
+            45.*) ;;
+            *) echo "::error::Expected Electron 45.x, got $ver"; exit 1 ;;
+          esac
+
       - name: Update version locally
         run: node scripts/update-nightly-version.js
 
@@ -615,7 +653,7 @@ jobs:
         run: npx @electron/rebuild -f -w better-sqlite3
 
       - name: Build Electron app (deb + AppImage)
-        run: npx electron-builder --linux --publish never
+        run: node scripts/electron-build.js --linux --publish never
 
       - name: Verify packaged artifacts
         shell: bash
@@ -699,6 +737,16 @@ jobs:
       - name: Install dependencies
         run: npm ci --include=optional --prefer-offline --no-audit --no-fund
 
+      - name: Verify Electron 45
+        shell: bash
+        run: |
+          ver=$(node -p "require('./node_modules/electron/package.json').version")
+          echo "Electron version: $ver"
+          case "$ver" in
+            45.*) ;;
+            *) echo "::error::Expected Electron 45.x, got $ver"; exit 1 ;;
+          esac
+
       - name: Update version locally
         run: node scripts/update-nightly-version.js
 
@@ -752,7 +800,7 @@ jobs:
         run: npx @electron/rebuild -f -w better-sqlite3
 
       - name: Build Electron app (dmg)
-        run: npx electron-builder --mac dmg --${{ matrix.arch }} --publish never
+        run: node scripts/electron-build.js --mac dmg --${{ matrix.arch }} --publish never
 
       - name: Verify packaged app (macOS)
         shell: bash

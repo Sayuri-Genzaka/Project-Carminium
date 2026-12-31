@@ -28,6 +28,9 @@
 
   page.releaseMemory = function () {
     _destroyVirtualList();
+    allLiked = [];
+    filterStr = '';
+    searchText = '';
   };
 
   page.render = function (container) {
@@ -146,8 +149,11 @@
     var names = (album.album_artists && album.album_artists.length)
       ? album.album_artists
       : [album.album_artist];
-    if (names.length > 1) {
-      return App.i18n.t('albums.multiArtist', { artist: album.album_artist || names[0], count: names.length, more: names.length - 1 });
+    var extra = typeof album.extra_artist_count === 'number'
+      ? album.extra_artist_count
+      : Math.max(0, names.length - 1);
+    if (extra > 0) {
+      return App.i18n.t('albums.multiArtist', { artist: album.album_artist || names[0], more: extra, count: extra + 1 });
     }
     return album.album_artist;
   }
@@ -418,7 +424,7 @@
     const list = document.getElementById('liked-list');
     if (!list) return;
     const currentId = App.state.currentTrack ? App.state.currentTrack.id : null;
-    list.querySelectorAll('.vl-track-row-wrapper, [data-track-id]').forEach(function (el) {
+    list.querySelectorAll('.track-row').forEach(function (el) {
       if (el.dataset.trackId === currentId) el.classList.add('playing');
       else el.classList.remove('playing');
     });

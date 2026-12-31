@@ -2,14 +2,16 @@
 
 const { ipcMain } = require('electron');
 
-const RSS_SOFT_MB = process.platform === 'darwin' ? 400 : 160;
-const RSS_HARD_MB = process.platform === 'darwin' ? 600 : 220;
-const RSS_CRITICAL_MB = process.platform === 'darwin' ? 800 : 280;
+// Windows 的 RSS 含与 GPU/渲染进程共享的页面，不能拿它直接套私有内存阈值；
+// 主进程自身超过 360MB 才需要激进清理，480MB 才进入紧急模式。
+const RSS_SOFT_MB = process.platform === 'darwin' ? 400 : 240;
+const RSS_HARD_MB = process.platform === 'darwin' ? 600 : 360;
+const RSS_CRITICAL_MB = process.platform === 'darwin' ? 800 : 480;
 
 const MONITOR_NORMAL_MS = 20_000;
 const MONITOR_ELEVATED_MS = 10_000;
 const MONITOR_CRITICAL_MS = 5_000;
-const CLEANUP_INTERVAL_MS = 30_000;
+const CLEANUP_INTERVAL_MS = 20_000;
 const EMERGENCY_REPEAT_MS = 60_000;
 const RENDERER_REPORT_TIMEOUT_MS = 90_000;
 // 进程内存日志：启动一分钟后首次，此后每十分钟一次
@@ -53,6 +55,17 @@ class MemoryManager {
 
   start() {
     if (this._monitorTimer) return;
+    if (!this._gc) {
+      // 主进程 Node 没有 --expose-gc 时，用 v8/vm 拿到 GC 入口；
+      // 周期性 _runCleanup 因此能真正回收主线程 JS 堆，让基准内存呈锯齿回落。
+      try {
+        const v8 = require('v8');
+        const vm = require('vm');
+        v8.setFlagsFromString('--expose_gc');
+        const candidate = vm.runInNewContext('gc');
+        if (typeof candidate === 'function') this._gc = candidate;
+      } catch (_) {}
+    }
     this._scheduleMonitor(MONITOR_NORMAL_MS);
     this._cleanupTimer = setInterval(() => this._runCleanup(), CLEANUP_INTERVAL_MS);
     this._startMetricsLog();
@@ -200,6 +213,16 @@ class MemoryManager {
   }
 
 
+  /**
+   * 阶段边界结算（启动首帧、任务结束等）：不等阈值/周期，立即回收临时对象，
+   * 让各阶段的内存基线尽早落到最低。
+   */
+  settle(label) {
+    this._runCleanup();
+    if (this._gc) { try { this._gc(); } catch { } }
+    if (label) console.log('[MemoryManager] settle:', label);
+  }
+
   _runCleanup() {
     for (const cb of this._cleanupCallbacks) {
       try { cb(); } catch (e) { console.warn('[MemoryManager] Cleanup error:', e.message); }
@@ -210,6 +233,12 @@ class MemoryManager {
       if (entry.weakRef.deref() === undefined) { this._disposables.delete(id); cleaned++; }
     }
     if (cleaned > 0) console.debug('[MemoryManager] Cleaned', cleaned, 'finalized entries');
+
+    // 大文件解码/封面读取后的外部内存不会自动立刻归还；周期性收回，
+    // 避免等到整组进程接近上限时才靠紧急模式清缓存。
+    if (this._gc) {
+      try { this._gc(); } catch {  }
+    }
   }
 
   _emergencyCleanup() {

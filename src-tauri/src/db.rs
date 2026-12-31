@@ -403,6 +403,12 @@ impl LibraryDb {
                  display  TEXT,
                  added_at REAL NOT NULL,
                  PRIMARY KEY (kind, name)
+             );
+
+             CREATE TABLE IF NOT EXISTS track_lyrics_offsets (
+                 track_id   TEXT PRIMARY KEY,
+                 offset_ms  INTEGER NOT NULL DEFAULT 0,
+                 updated_at REAL NOT NULL
              );",
         )?;
 
@@ -632,6 +638,46 @@ impl LibraryDb {
             params![lyrics, track_id],
         )?;
         Ok(())
+    }
+
+    pub fn get_track_lyrics_offset(&self, track_id: &str) -> i64 {
+        if track_id.is_empty() {
+            return 0;
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT offset_ms FROM track_lyrics_offsets WHERE track_id = ?1",
+            params![track_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|v| v.clamp(-10000, 10000))
+        .unwrap_or(0)
+    }
+
+    pub fn set_track_lyrics_offset(&self, track_id: &str, offset_ms: i64) -> rusqlite::Result<i64> {
+        if track_id.is_empty() {
+            return Ok(0);
+        }
+        let clamped = offset_ms.clamp(-10000, 10000);
+        let conn = self.conn.lock().unwrap();
+        if clamped == 0 {
+            conn.execute(
+                "DELETE FROM track_lyrics_offsets WHERE track_id = ?1",
+                params![track_id],
+            )?;
+            return Ok(0);
+        }
+        conn.execute(
+            "INSERT INTO track_lyrics_offsets (track_id, offset_ms, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(track_id) DO UPDATE SET
+               offset_ms = excluded.offset_ms, updated_at = excluded.updated_at",
+            params![track_id, clamped, now_secs()],
+        )?;
+        Ok(clamped)
     }
 
     pub fn search_tracks(&self, query: &str) -> rusqlite::Result<Vec<Track>> {

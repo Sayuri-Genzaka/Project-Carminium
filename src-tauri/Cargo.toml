@@ -1,6 +1,6 @@
 [package]
 name = "carminium"
-version = "1.2.240"
+version = "1.3.400"
 description = "Project Carminium — Material You Music Player for Mobile (Tauri v2)"
 authors = ["Seirai Haraguchi", "AstrZero"]
 edition = "2021"

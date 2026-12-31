@@ -25,6 +25,8 @@ Thumbs.db
 .vscode/
 .idea/
 .workbuddy/
+.commandcode/
+
 
 # 代码注释存档（源码已剥离注释，原文归档于此，不入库）
 代码注释.md
@@ -48,3 +50,4 @@ src-tauri/plugins/tauri-plugin-carminium-audio/permissions/schemas/
 dist-ios/
 
 docs/zh-CN-术语表.md
+.temp/

@@ -258,9 +258,12 @@ class StreamCache {
 
     return {
       write: (chunk) => {
-        if (state.done || state.finishing || !chunk) return;
+        if (state.done || state.finishing || !chunk) return true;
         state.bytes += chunk.length;
-        try { state.stream.write(chunk); } catch (e) { this._abort(state); }
+        try { return state.stream.write(chunk); } catch (e) { this._abort(state); return true; }
+      },
+      onDrain: (cb) => {
+        try { state.stream.once('drain', cb); } catch { /* 流已关闭 */ }
       },
       finish: () => this._finish(state),
       abort: () => this._abort(state),

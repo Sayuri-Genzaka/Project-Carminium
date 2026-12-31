@@ -13,7 +13,7 @@
 
 const path = require('path');
 const { BrowserWindow, ipcMain, screen, nativeTheme } = require('electron');
-const { parseLyricLines, buildLineItems } = require('./lyrics_parse');
+const { LyricsDocument, buildDisplayItems } = require('./lyrics_doc');
 const { DEFAULT_FONT_STACK_CN, DEFAULT_FONT_STACK_JP } = require('./settings');
 
 // 逐字高亮靠窗口内插值，位置事件 300ms 一次即可（任务栏歌词为 400ms）。
@@ -44,6 +44,7 @@ const SUB_GAP_RATIO = 0.06;
 
 const SETTING_KEYS = [
   'desktop_lyrics',
+  'reduce_motion',
   'desktop_lyrics_font_size',
   'desktop_lyrics_align',
   'desktop_lyrics_double_line',
@@ -68,8 +69,11 @@ const SETTING_KEYS = [
 const LABELS = {
   'zh-CN': { fontSize: '字号', alignLeft: '左对齐', alignCenter: '居中', alignRight: '右对齐', prev: '上一首', play: '播放', pause: '暂停', next: '下一首', lock: '锁定歌词', unlock: '解锁歌词', settings: '桌面歌词设置', close: '关闭桌面歌词' },
   'zh-TW': { fontSize: '字級', alignLeft: '靠左對齊', alignCenter: '置中', alignRight: '靠右對齊', prev: '上一首', play: '播放', pause: '暫停', next: '下一首', lock: '鎖定歌詞', unlock: '解鎖歌詞', settings: '桌面歌詞設定', close: '關閉桌面歌詞' },
+  'zh-HK': { fontSize: '字體大小', alignLeft: '靠左對齊', alignCenter: '置中', alignRight: '靠右對齊', prev: '上一首', play: '播放', pause: '暫停', next: '下一首', lock: '鎖定歌詞', unlock: '解鎖歌詞', settings: '桌面歌詞設定', close: '關閉桌面歌詞' },
   ja: { fontSize: '文字サイズ', alignLeft: '左揃え', alignCenter: '中央揃え', alignRight: '右揃え', prev: '前の曲', play: '再生', pause: '一時停止', next: '次の曲', lock: '歌詞を固定', unlock: '固定を解除', settings: 'デスクトップ歌詞の設定', close: 'デスクトップ歌詞を閉じる' },
+  ko: { fontSize: '글꼴 크기', alignLeft: '왼쪽 정렬', alignCenter: '가운데 정렬', alignRight: '오른쪽 정렬', prev: '이전 곡', play: '재생', pause: '일시정지', next: '다음 곡', lock: '가사 잠금', unlock: '가사 잠금 해제', settings: '데스크톱 가사 설정', close: '데스크톱 가사 닫기' },
   en: { fontSize: 'Font size', alignLeft: 'Align left', alignCenter: 'Align center', alignRight: 'Align right', prev: 'Previous track', play: 'Play', pause: 'Pause', next: 'Next track', lock: 'Lock lyrics', unlock: 'Unlock lyrics', settings: 'Desktop lyrics settings', close: 'Close desktop lyrics' },
+  fr: { fontSize: 'Taille de police', alignLeft: 'Aligner à gauche', alignCenter: 'Centrer', alignRight: 'Aligner à droite', prev: 'Piste précédente', play: 'Lire', pause: 'Pause', next: 'Piste suivante', lock: 'Verrouiller les paroles', unlock: 'Déverrouiller les paroles', settings: 'Paramètres des paroles sur le bureau', close: 'Fermer les paroles sur le bureau' },
   ru: { fontSize: 'Размер шрифта', alignLeft: 'По левому краю', alignCenter: 'По центру', alignRight: 'По правому краю', prev: 'Предыдущий трек', play: 'Воспроизвести', pause: 'Пауза', next: 'Следующий трек', lock: 'Закрепить текст', unlock: 'Открепить текст', settings: 'Настройки текста на рабочем столе', close: 'Закрыть текст на рабочем столе' },
 };
 
@@ -87,7 +91,8 @@ class DesktopLyricsController {
     this._bridge = null;
 
     this._win = null;
-    this._lines = [];
+    // 原生层（Zig）持有歌词解析结果；这里只保留文档句柄，JS 不再存整首歌的行/时间轴数组
+    this._doc = null;
     this._lineIdx = -1;
     this._cfg = this._readConfig();
     this._lastPosPush = 0;
@@ -104,6 +109,7 @@ class DesktopLyricsController {
 
     this._hoverTimer = null;
     this._hoverInside = false;
+    this._lyricsOffsetMs = 0;
 
     this._onTrackChanged = () => {
       this._rebuildLyrics();
@@ -113,12 +119,20 @@ class DesktopLyricsController {
       this._rebuildLyrics();
       this._pushState();
     };
+    this._onLyricsOffsetChanged = (_trackId, offsetMs) => {
+      this._lyricsOffsetMs = Number(offsetMs) || 0;
+      if (this._cfg.enabled && this._doc && this._doc.count > 0) {
+        this._lineIdx = this._doc.indexAt(this._effectivePos(this._player.position));
+      }
+      this._pushState();
+    };
     this._onPositionChanged = (pos) => this._onPosition(pos);
     this._onStateChanged = () => this._pushState();
     this._onThemeUpdated = () => this._pushState();
 
     player.on('track_changed', this._onTrackChanged);
     player.on('lyrics_changed', this._onLyricsChanged);
+    player.on('lyrics_offset_changed', this._onLyricsOffsetChanged);
     player.on('position_changed', this._onPositionChanged);
     player.on('state_changed', this._onStateChanged);
     nativeTheme.on('updated', this._onThemeUpdated);
@@ -176,6 +190,7 @@ class DesktopLyricsController {
     if (!s) {
       return {
         enabled: false,
+        reduceMotion: false,
         fontSize: 40,
         align: 'left',
         doubleLine: true,
@@ -201,6 +216,7 @@ class DesktopLyricsController {
 
     return {
       enabled: s.get('desktop_lyrics', false) === true,
+      reduceMotion: s.get('reduce_motion', false) === true,
       fontSize: _clampInt(s.get('desktop_lyrics_font_size', 40), FONT_MIN, FONT_MAX, 40),
       // 主窗歌词默认左对齐（居中排版是可选设置），桌面歌词跟它保持一致。
       align: ['left', 'center', 'right'].includes(align) ? align : 'left',
@@ -261,6 +277,7 @@ class DesktopLyricsController {
       this._pushState();
       return;
     }
+    if (!this._doc) this._rebuildLyrics();
 
     const bounds = this._resolveBounds();
     const win = new BrowserWindow({
@@ -347,6 +364,7 @@ class DesktopLyricsController {
       this._saveTimer = null;
     }
     this._stopHoverPolling();
+    this._releaseDoc();
     const win = this._win;
     this._win = null;
     this._lastLocked = null;
@@ -628,28 +646,43 @@ class DesktopLyricsController {
     if (this._broadcastTimer.unref) this._broadcastTimer.unref();
   }
 
+  _releaseDoc() {
+    if (this._doc) {
+      try { this._doc.release(); } catch { }
+      this._doc = null;
+    }
+    this._lineIdx = -1;
+  }
+
+  _effectivePos(posMs) {
+    return Math.max(0, (Number(posMs) || 0) - (this._lyricsOffsetMs || 0));
+  }
+
   _rebuildLyrics() {
-    const track = this._player.currentTrack;
+    this._releaseDoc();
+    // 窗口未开启时不必持有解析文档
+    if (!this._cfg.enabled) return;
+    const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
+    this._lyricsOffsetMs = Number(track && track.lyrics_offset_ms) || 0;
     const raw = track && track.lyrics ? String(track.lyrics) : '';
-    this._lines = raw ? parseLyricLines(raw) : [];
-    this._lineIdx = this._lines.length > 0 ? this._indexAt(Number(this._player.position) || 0) : -1;
+    if (!raw) return;
+    this._doc = LyricsDocument.load(raw);
+    this._lineIdx = this._doc.count > 0 ? this._doc.indexAt(this._effectivePos(this._player.position)) : -1;
   }
 
   _indexAt(positionMs) {
-    let idx = -1;
-    for (let i = 0; i < this._lines.length; i++) {
-      if (positionMs >= this._lines[i].time) idx = i;
-      else break;
-    }
-    return idx;
+    return this._doc ? this._doc.indexAt(positionMs) : -1;
   }
 
   _onPosition(pos) {
     if (!this._cfg.enabled) return;
-    const ms = Number(pos) || 0;
+    // 隐藏窗口不再接收高频 position 推送（状态在重新显示时由 _pushState 对齐）
+    const win = this._win;
+    if (!win || win.isDestroyed() || !win.isVisible()) return;
+    const ms = this._effectivePos(pos);
 
-    if (this._lines.length > 0) {
-      const idx = this._indexAt(ms);
+    if (this._doc && this._doc.count > 0) {
+      const idx = this._doc.indexAt(ms);
       if (idx !== this._lineIdx) {
         this._lineIdx = idx;
         this._pushState();
@@ -664,19 +697,18 @@ class DesktopLyricsController {
   }
 
   _buildState() {
+    // 只需要轻量曲目信息；歌词行由原生文档按当前窗口取（不重建整首数组）
     const track = this._player.currentTrack;
     const cfg = this._cfg;
     const isDark = this._isDark();
     // 主窗的 `.np-lyrics.jp` 是整首歌级别的判定（track.lyrics 含かな + 独立字体开关），
-    // 这里按已解析的行（含翻译行，主窗扫的也是原始文本）推同一件事，
-    // 避免逐行判定让「日语歌里的英文行」走岔。
-    const jpClass = cfg.jpDistinct && (this._lines || []).some(
-      (l) => /[\u3040-\u309F\u30A0-\u30FF]/.test(String(l.text || '') + String(l.translation || '')),
-    );
+    // 这里用原生解析时算好的同一判定（含原文与翻译行），避免逐行判定让「日语歌里的英文行」走岔。
+    const jpClass = cfg.jpDistinct && !!this._doc && this._doc.hasJapanese;
 
     return {
       type: 'state',
       config: {
+        reduceMotion: cfg.reduceMotion,
         fontSize: cfg.fontSize,
         lyricsFontFamily: cfg.lyricsFontFamily,
         uiFontFamily: cfg.uiFontFamily,
@@ -700,12 +732,13 @@ class DesktopLyricsController {
           artist: String(track.artist || track.album_artist || ''),
         }
         : null,
-      items: buildLineItems(this._lines, this._lineIdx, track, {
+      // 只发送当前显示所需的主行 + 副行（窗口内 1–2 行）
+      items: buildDisplayItems(this._doc, this._lineIdx, track, {
         doubleLine: cfg.doubleLine,
         showTranslation: cfg.showTranslation,
       }),
       playing: !!this._player.isPlaying,
-      position: Number(this._player.position) || 0,
+      position: this._effectivePos(this._player.position),
     };
   }
 
@@ -723,15 +756,18 @@ class DesktopLyricsController {
     if (hasContent) {
       if (!win.isVisible()) {
         try { win.showInactive(); } catch { }
+        this._startHoverPolling();
       }
     } else if (win.isVisible()) {
       win.hide();
+      this._stopHoverPolling();
     }
   }
 
   _send(payload) {
     const win = this._win;
     if (!win || win.isDestroyed()) return;
+    if (!win.isVisible() && payload && (payload.type === 'position' || payload.type === 'state')) return;
     if (win.webContents.isLoading()) return;
     try {
       win.webContents.send('desktop_lyrics:state', payload);
@@ -746,6 +782,7 @@ class DesktopLyricsController {
     try {
       this._player.removeListener('track_changed', this._onTrackChanged);
       this._player.removeListener('lyrics_changed', this._onLyricsChanged);
+      this._player.removeListener('lyrics_offset_changed', this._onLyricsOffsetChanged);
       this._player.removeListener('position_changed', this._onPositionChanged);
       this._player.removeListener('state_changed', this._onStateChanged);
     } catch { }
@@ -756,6 +793,7 @@ class DesktopLyricsController {
       ipcMain.removeListener('desktop_lyrics:command', this._ipcCommand);
     } catch { }
     this._disable();
+    this._releaseDoc();
     this._started = false;
   }
 }

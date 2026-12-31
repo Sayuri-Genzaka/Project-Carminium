@@ -22,6 +22,21 @@ const BUSY_IPC_MS = 400;
 const BUSY_IPC_IGNORE = new Set([
   'open_folder_dialog', 'pick_cache_folder', 'pick_artist_image', 'pick_tag_editor_path',
   'renderer_ready',
+  'get_dynamic_cover',
+  // 后台过渡预渲染（worker_thread 约 0.3–6s）：纯预热，不能弹全局忙态遮罩
+  'render_automix_transition',
+  'cancel_automix_transition',
+  // 后台 AutoMix 规划（worker_thread）：纯预热，不打扰界面
+  'plan_automix_transition',
+  'plan_automix_transitions',
+  'get_automix_mix',
+  'cancel_automix_plan',
+  'compute_color_theme',
+  'cancel_color_theme',
+  // 投屏：设备搜索要等 SSDP 响应窗口，连接要等远端 SOAP，均由对话框内部显示进度
+  'cast_discover',
+  'cast_connect',
+  'cast_disconnect',
 ]);
 
 function _busyIpc(method, on, pending) {
@@ -109,7 +124,8 @@ contextBridge.exposeInMainWorld('__electronAPI', {
 
 
   onAudioPcmMain: (callback) => {
-    const handler = (_e, data) => callback(
+    const handler = (_e, streamId, data) => callback(
+      streamId,
       data instanceof Float32Array ? data : new Float32Array(data)
     );
     ipcRenderer.on('audio_pcm_main', handler);
@@ -117,15 +133,34 @@ contextBridge.exposeInMainWorld('__electronAPI', {
   },
 
   onAudioPcmNext: (callback) => {
-    const handler = (_e, data) => callback(
+    const handler = (_e, streamId, data) => callback(
+      streamId,
       data instanceof Float32Array ? data : new Float32Array(data)
     );
     ipcRenderer.on('audio_pcm_next', handler);
     return () => ipcRenderer.removeListener('audio_pcm_next', handler);
   },
 
+  // 人声分离专用的一路 ffmpeg 解码流（与播放用的 main/next 槽位互不影响）
+  onVocalPcm: (callback) => {
+    const handler = (_e, token, data) => callback(
+      token,
+      data instanceof Float32Array ? data : new Float32Array(data)
+    );
+    ipcRenderer.on('vocal_pcm', handler);
+    return () => ipcRenderer.removeListener('vocal_pcm', handler);
+  },
+
+  onVocalDecodeEnd: (callback) => {
+    const handler = (_e, token, error) => callback(token, error || null);
+    ipcRenderer.on('vocal_decode_end', handler);
+    return () => ipcRenderer.removeListener('vocal_decode_end', handler);
+  },
+
+  sendVocalPcmAck: (token, samples) => ipcRenderer.send('vocal_pcm_ack', token, samples),
+
   onAudioFfmpegState: (callback) => {
-    const handler = (_e, channel, finished) => callback(channel, finished);
+    const handler = (_e, channel, streamId, finished, error) => callback(channel, streamId, finished, error);
     ipcRenderer.on('audio_ffmpeg_state', handler);
     return () => ipcRenderer.removeListener('audio_ffmpeg_state', handler);
   },
@@ -135,6 +170,16 @@ contextBridge.exposeInMainWorld('__electronAPI', {
     ipcRenderer.on('audio_control', handler);
     return () => ipcRenderer.removeListener('audio_control', handler);
   },
+
+  onAudioControlAwait: (callback) => {
+    const handler = (_e, id, json) => callback(id, json);
+    ipcRenderer.on('audio_control_await', handler);
+    return () => ipcRenderer.removeListener('audio_control_await', handler);
+  },
+
+  sendAudioControlReply: (id, value) => ipcRenderer.send('audio_control_reply', id, value),
+
+  sendAudioStreamReady: (channel, streamId) => ipcRenderer.send('audio_stream_ready', channel, streamId),
 
   onAudioLatency: (callback) => {
     const handler = (_e, latencyMs) => callback(latencyMs);
@@ -156,16 +201,8 @@ contextBridge.exposeInMainWorld('__electronAPI', {
   sendAudioGaplessSwitch: (positionMs, durationMs) =>
     ipcRenderer.send('audio_gapless_switch', positionMs, durationMs),
 
-  // 流式背压：渲染侧把"已消费的采样数"回报给主进程，
-  // 主进程据此决定是否暂停 ffmpeg 输出（缓冲有界且不丢数据）
-  sendAudioPcmAck: (channel, frames) => ipcRenderer.send('audio_pcm_ack', channel, frames),
-
-  // 主进程完成"预载槽晋升为主槽"后通知渲染侧：此前的 main PCM 属于旧曲
-  onAudioPromoted: (callback) => {
-    const handler = () => callback();
-    ipcRenderer.on('audio_promoted', handler);
-    return () => ipcRenderer.removeListener('audio_promoted', handler);
-  },
+  // 流式背压由 worklet 环形缓冲的 flow_pause / flow_resume 直接驱动，
+  // 不再需要逐块确认采样数。
 
 
   requestDecodeAudioFile: (filePath) => ipcRenderer.send('decode_audio_file', filePath),

@@ -16,14 +16,37 @@
   let _aliasFetchSeq = 0;
 
   let _vl = null;
+  let _sortDocClickHandler = null;
 
   let _flatList = [];
   const ROW_HEIGHT = 64;
 
-  // 离开页面时释放虚拟列表与行节点，避免离屏艺术家行常驻。
+  // 离开页面时释放虚拟列表、行节点与详情页 hero 的 DOM 引用，避免离屏节点常驻。
   page.releaseMemory = function () {
     if (_vl) { _vl.destroy(); _vl = null; }
     _flatList = [];
+    if (_heroRaf) {
+      cancelAnimationFrame(_heroRaf);
+      _heroRaf = 0;
+    }
+    _heroImgEl = null;
+    _heroBoxEl = null;
+    _heroToneEl = null;
+    if (_aliasFetchTimer) {
+      clearTimeout(_aliasFetchTimer);
+      _aliasFetchTimer = null;
+    }
+    _aliasFetchSeq++;
+    if (_sortDocClickHandler) {
+      document.removeEventListener('click', _sortDocClickHandler);
+      _sortDocClickHandler = null;
+    }
+    _likeBtnEl = null;
+    _currentArtistName = '';
+    _allArtistAlbums = [];
+    _allArtistTracks = [];
+    _aliasMatchNames = null;
+    _aliasRest = [];
   };
 
   const _avatarProbeCache = new Map();
@@ -115,7 +138,9 @@
     // 亚克力模式下不做视差：照片的底部渐隐是挂在图片自己身上的（跟着图走），
     // 一旦位移，盒子的下缘就会切断一块还没化开的不透明画面 → 一道硬边。
     // 玻璃模式里照片老老实实跟着页面滚，渐隐始终落在盒子底边，接缝自然。
-    if (document.documentElement.classList.contains('acrylic-window')) {
+    // 减弱动画效果下同理：照片固定在原位，只随页面正常滚动。
+    if (document.documentElement.classList.contains('acrylic-window') ||
+        (window.Motion && typeof window.Motion.isReduced === 'function' && window.Motion.isReduced())) {
       if (_heroImgEl.style.transform) _heroImgEl.style.transform = '';
       if (_heroToneEl && _heroToneEl.style.transform) _heroToneEl.style.transform = '';
       return;
@@ -154,6 +179,12 @@
       }, { passive: true });
     }
     _heroParallaxTick();
+  }
+
+  if (window.Motion && typeof window.Motion.onChange === 'function') {
+    window.Motion.onChange(function () {
+      if (_heroImgEl) _heroParallaxSchedule();
+    });
   }
 
   function _imageUrl(name) {
@@ -312,11 +343,13 @@
       });
     });
 
-    document.addEventListener('click', function (e) {
+    if (_sortDocClickHandler) document.removeEventListener('click', _sortDocClickHandler);
+    _sortDocClickHandler = function (e) {
       if (!select.contains(e.target)) {
         closeMenu();
       }
-    });
+    };
+    document.addEventListener('click', _sortDocClickHandler);
   }
 
   function _sortArtists(list) {

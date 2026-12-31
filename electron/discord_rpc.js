@@ -1,6 +1,8 @@
 'use strict';
 
 const net = require('net');
+const http = require('http');
+const https = require('https');
 const path = require('path');
 const { ipcMain } = require('electron');
 
@@ -22,6 +24,14 @@ const MAX_FIELD_LEN = 128;
 const PAUSE_PREFIX = '\u23F8 ';
 
 const DEFAULT_BRIEF_FORMAT = '{artist}';
+
+// Discord 只能从公网拉取外部图片，本地封面地址（127.0.0.1）无法显示，
+// 因此按曲目信息去公开曲库匹配封面图 URL；小图用仓库里的应用图标。
+const BADGE_IMAGE_URL = 'https://raw.githubusercontent.com/Seirai-Haraguchi/Project-Carminium/main/build/icon-512.png';
+const COVER_LOOKUP_TIMEOUT_MS = 1500;
+const COVER_MISS_TTL_MS = 60 * 1000;
+const COVER_CACHE_MAX = 200;
+const COVER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Carminium/1.0';
 
 class DiscordRpcController {
   constructor(player, settings) {
@@ -48,6 +58,9 @@ class DiscordRpcController {
 
     this._nonce = 0;
     this._lastPushedStatus = '';
+
+    this._coverCache = new Map();
+    this._coverPending = new Map();
 
     ipcMain.handle('discord_rpc_status', () => this.getStatus());
 
@@ -430,7 +443,56 @@ class DiscordRpcController {
       const ts = this._timestamps();
       if (ts) activity.timestamps = ts;
     }
+
+    const assets = this._buildAssets(track, album, title);
+    if (assets) activity.assets = assets;
     return activity;
+  }
+
+  _buildAssets(track, album, title) {
+    const assets = {
+      small_image: BADGE_IMAGE_URL,
+      small_text: 'Carminium',
+    };
+    const cover = this._cachedCoverUrl(track);
+    if (cover) {
+      assets.large_image = cover;
+      assets.large_text = _truncate(album || title || '');
+    }
+    return assets;
+  }
+
+  _cachedCoverUrl(track) {
+    if (!track) return '';
+    const key = _coverKey(track);
+    const hit = this._coverCache.get(key);
+    if (!hit) return '';
+    if (!hit.url && Date.now() - hit.at > COVER_MISS_TTL_MS) return '';
+    return hit.url || '';
+  }
+
+  _primeCover(track) {
+    if (!track) return;
+    const key = _coverKey(track);
+    const hit = this._coverCache.get(key);
+    if (hit && (hit.url || Date.now() - hit.at <= COVER_MISS_TTL_MS)) return;
+    if (this._coverPending.has(key)) return;
+
+    const job = _lookupCoverUrl(track)
+      .catch(() => '')
+      .then((url) => {
+        this._coverPending.delete(key);
+        this._coverCache.delete(key);
+        this._coverCache.set(key, { url: url || '', at: Date.now() });
+        while (this._coverCache.size > COVER_CACHE_MAX) {
+          const oldest = this._coverCache.keys().next().value;
+          this._coverCache.delete(oldest);
+        }
+        if (!url) return;
+        const current = this._player.currentTrack;
+        if (current && _coverKey(current) === key) this._pushActivity();
+      });
+    this._coverPending.set(key, job);
   }
 
   _timestamps() {
@@ -445,6 +507,7 @@ class DiscordRpcController {
 
   _pushActivity() {
     if (!this._connected || !this._handshaked) return;
+    const track = this._player.currentTrack;
     const activity = this._buildActivity();
     if (!activity) {
       this._clearActivity();
@@ -455,6 +518,7 @@ class DiscordRpcController {
       args: { pid: process.pid, activity },
       nonce: String(++this._nonce),
     });
+    this._primeCover(track);
   }
 
   _clearActivity() {
@@ -486,6 +550,212 @@ function _applyTemplate(fmt, vars) {
 function _truncate(s) {
   const str = String(s || '');
   return str.length > MAX_FIELD_LEN ? str.slice(0, MAX_FIELD_LEN - 1) + '\u2026' : str;
+}
+
+function _coverKey(track) {
+  return [
+    _cleanText(track.title),
+    _cleanText(track.artist || track.album_artist),
+    _cleanText(track.album),
+  ].join('\u0000').toLowerCase();
+}
+
+function _normalizeForMatch(s) {
+  return String(s == null ? '' : s)
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\(\[（【].*?[\)\]）】]/g, '')
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function _artistParts(artist) {
+  return String(artist == null ? '' : artist)
+    .split(/\s*(?:\/|,|;|、|&)\s*|\s+(?:feat\.?|ft\.?|with)\s+/i)
+    .map(_normalizeForMatch)
+    .filter(Boolean);
+}
+
+function _titleScore(trackTitle, candTitle) {
+  const a = _normalizeForMatch(trackTitle);
+  const b = _normalizeForMatch(candTitle);
+  if (!a || !b) return 0;
+  if (a === b) return 2;
+  if (a.length >= 2 && b.length >= 2 && (a.includes(b) || b.includes(a))) return 1;
+  return 0;
+}
+
+function _artistScore(trackArtist, candArtist) {
+  const parts = _artistParts(trackArtist);
+  if (!parts.length) return 1;
+  const candNorm = _normalizeForMatch(candArtist);
+  const candParts = _artistParts(candArtist);
+  for (const p of parts) {
+    if (p === candNorm) return 1;
+    if (p.length >= 2 && candNorm && (candNorm.includes(p) || p.includes(candNorm))) return 1;
+    for (const c of candParts) {
+      if (c === p) return 1;
+      if (p.length >= 2 && c.length >= 2 && (c.includes(p) || p.includes(c))) return 1;
+    }
+  }
+  return 0;
+}
+
+function _scoreCoverCandidate(title, artist, album, cand) {
+  if (!cand || !cand.url) return 0;
+  const tScore = _titleScore(title, cand.title);
+  if (tScore === 0) return 0;
+  const aScore = _artistScore(artist, cand.artist);
+  if (aScore === 0) return 0;
+  let score = tScore * 2 + aScore;
+  if (album && cand.album) {
+    const na = _normalizeForMatch(album);
+    const nb = _normalizeForMatch(cand.album);
+    if (na && nb && (na === nb || na.includes(nb) || nb.includes(na))) score += 1;
+  }
+  return score;
+}
+
+async function _lookupCoverUrl(track) {
+  const title = _cleanText(track.title);
+  const artist = _cleanText(track.artist || track.album_artist);
+  if (!title || title === 'Unknown Track') return '';
+  const album = _cleanText(track.album);
+  const query = [title, artist].filter(Boolean).join(' ');
+
+  const results = await Promise.allSettled([
+    _searchNeteaseCover(query),
+    _searchItunesCover(query),
+    _searchDeezerCover(query),
+  ]);
+
+  let best = null;
+  for (const r of results) {
+    if (r.status !== 'fulfilled' || !Array.isArray(r.value)) continue;
+    for (const cand of r.value) {
+      const score = _scoreCoverCandidate(title, artist, album, cand);
+      if (score > (best ? best.score : 0)) best = { score, url: cand.url };
+    }
+  }
+  return best ? best.url : '';
+}
+
+async function _searchNeteaseCover(query) {
+  const data = await _httpJson('https://music.163.com/api/cloudsearch/pc', {
+    method: 'POST',
+    form: { s: query, type: 1, offset: 0, total: 'true', limit: 8 },
+    headers: { Referer: 'https://music.163.com/', 'User-Agent': COVER_UA },
+  });
+  if (!data || data.code !== 200) return [];
+  const songs = (data.result && data.result.songs) || [];
+  return songs.map((s) => {
+    const album = s.album || s.al || {};
+    let url = album.picUrl || album.pic_url || '';
+    if (!url) return null;
+    url = String(url).replace(/^http:\/\//, 'https://');
+    if (/([?&])param=\d+y\d+/.test(url)) url = url.replace(/([?&])param=\d+y\d+/, '$1param=600y600');
+    else url += (url.includes('?') ? '&' : '?') + 'param=600y600';
+    return {
+      title: s.name || '',
+      artist: (s.artists || s.ar || []).map((a) => a && a.name).filter(Boolean).join(' / '),
+      album: album.name || '',
+      url,
+    };
+  }).filter(Boolean);
+}
+
+async function _searchItunesCover(query) {
+  const data = await _httpJson(
+    'https://itunes.apple.com/search?term=' + encodeURIComponent(query) + '&entity=song&limit=8'
+  );
+  const list = (data && Array.isArray(data.results)) ? data.results : [];
+  return list.map((r) => {
+    const art = r && r.artworkUrl100;
+    if (!art) return null;
+    return {
+      title: r.trackName || '',
+      artist: r.artistName || '',
+      album: r.collectionName || '',
+      url: String(art).replace(/100x100bb(\.\w+)?$/, '600x600bb$1'),
+    };
+  }).filter(Boolean);
+}
+
+async function _searchDeezerCover(query) {
+  const data = await _httpJson('https://api.deezer.com/search?q=' + encodeURIComponent(query) + '&limit=8');
+  const list = (data && Array.isArray(data.data)) ? data.data : [];
+  return list.map((r) => {
+    const album = r && r.album;
+    const url = album && (album.cover_xl || album.cover_big || album.cover_medium);
+    if (!url) return null;
+    return {
+      title: r.title || '',
+      artist: (r.artist && r.artist.name) || '',
+      album: album.title || '',
+      url,
+    };
+  }).filter(Boolean);
+}
+
+function _httpJson(urlStr, opts = {}, deadline) {
+  const endAt = deadline || (Date.now() + COVER_LOOKUP_TIMEOUT_MS);
+  const remaining = endAt - Date.now();
+  if (remaining <= 0) return Promise.reject(new Error('timeout'));
+
+  return new Promise((resolve, reject) => {
+    const method = opts.method || 'GET';
+    const headers = Object.assign(
+      { 'User-Agent': COVER_UA, 'Accept': 'application/json' },
+      opts.headers || {}
+    );
+    let body = null;
+    if (opts.form) {
+      body = Object.keys(opts.form)
+        .map((k) => encodeURIComponent(k) + '=' + encodeURIComponent(opts.form[k]))
+        .join('&');
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      headers['Content-Length'] = Buffer.byteLength(body);
+    }
+
+    let settled = false;
+    let req = null;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timer = setTimeout(() => {
+      done(reject, new Error('timeout'));
+      try { if (req) req.destroy(); } catch {  }
+    }, remaining);
+    if (timer.unref) timer.unref();
+
+    const lib = urlStr.startsWith('https:') ? https : http;
+    req = lib.request(urlStr, { method, headers }, (resp) => {
+      if (resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location) {
+        resp.resume();
+        const next = new URL(resp.headers.location, urlStr).toString();
+        _httpJson(next, opts, endAt).then((v) => done(resolve, v), (e) => done(reject, e));
+        return;
+      }
+      if (resp.statusCode !== 200) {
+        resp.resume();
+        done(reject, new Error('HTTP ' + resp.statusCode));
+        return;
+      }
+      const chunks = [];
+      resp.on('data', (c) => chunks.push(c));
+      resp.on('end', () => {
+        try { done(resolve, JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        catch (e) { done(reject, e); }
+      });
+      resp.on('error', (e) => done(reject, e));
+    });
+    req.on('error', (e) => done(reject, e));
+    req.setTimeout(remaining, () => { try { req.destroy(new Error('timeout')); } catch {  } });
+    if (body) req.write(body);
+    req.end();
+  });
 }
 
 module.exports = { DiscordRpcController };

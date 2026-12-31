@@ -691,9 +691,11 @@
       });
     });
 
-    document.addEventListener('click', function (e) {
+    if (_sortDocClickHandler) document.removeEventListener('click', _sortDocClickHandler);
+    _sortDocClickHandler = function (e) {
       if (!select.contains(e.target)) closeMenu();
-    });
+    };
+    document.addEventListener('click', _sortDocClickHandler);
   }
 
   page.updatePlayState = function () {
@@ -707,6 +709,8 @@
     });
   };
 
+  let _sortDocClickHandler = null;
+
   page.releaseLibraryViewMemory = function () {
     if (_vl) { _vl.destroy(); _vl = null; }
     if (window.CoverCache && window.CoverCache.clearViewport) {
@@ -714,6 +718,10 @@
     }
     _flatList = [];
     _renderedTracks = [];
+    if (_sortDocClickHandler) {
+      document.removeEventListener('click', _sortDocClickHandler);
+      _sortDocClickHandler = null;
+    }
   };
 
   // 统一给路由用：离开页面就放掉虚拟列表和封面引用

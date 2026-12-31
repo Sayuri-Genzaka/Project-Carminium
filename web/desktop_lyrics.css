@@ -112,8 +112,13 @@
 
   /* 动效/状态层令牌：主窗是从 style.css 拿的，这个窗口不加载它，必须自带。
      缺一个就会静默退成 0s / 0%（表现为「点了没反应」「hover 没变化」）。 */
-  --md-sys-motion-spring-fast-spatial:  350ms cubic-bezier(0.42, 1.67, 0.21, 0.9);
-  --md-sys-motion-spring-fast-effects:  150ms cubic-bezier(0.31, 0.94, 0.34, 1);
+  --md-sys-motion-spring-fast-spatial:    220ms cubic-bezier(0.42, 1.67, 0.21, 0.90);
+  --md-sys-motion-spring-default-spatial: 320ms cubic-bezier(0.38, 1.21, 0.22, 1.00);
+  --md-sys-motion-spring-fast-effects:    110ms cubic-bezier(0.31, 0.94, 0.34, 1.00);
+  --md-sys-motion-spring-default-effects: 140ms cubic-bezier(0.34, 0.80, 0.34, 1.00);
+  --motion-spatial-quick:                 140ms cubic-bezier(0.42, 1.67, 0.21, 0.90);
+  --ease-spatial:                         cubic-bezier(0.42, 1.67, 0.21, 0.90);
+  --ease-standard:                        cubic-bezier(0.34, 0.80, 0.34, 1.00);
   --md-sys-state-hover-state-layer-opacity:   8%;
   --md-sys-state-pressed-state-layer-opacity: 10%;
 }
@@ -179,8 +184,8 @@ body {
   box-shadow: none;
   overflow: hidden;
   transition:
-    background 0.2s cubic-bezier(0.2, 0, 0, 1),
-    box-shadow 0.2s cubic-bezier(0.2, 0, 0, 1);
+    background var(--md-sys-motion-spring-fast-effects),
+    box-shadow var(--md-sys-motion-spring-fast-effects);
   -webkit-app-region: drag;
 }
 
@@ -204,7 +209,7 @@ body {
   border-radius: calc(var(--md-sys-shape-corner-extra-large) - 8px);
   background: transparent;
   overflow: hidden;
-  transition: background 0.2s cubic-bezier(0.2, 0, 0, 1);
+  transition: background var(--md-sys-motion-spring-fast-effects);
 }
 
 .dl-root.is-hovered .dl-body {
@@ -214,7 +219,7 @@ body {
 .dl-lines {
   position: relative;
   width: 100%;
-  transition: opacity 0.2s cubic-bezier(0.2, 0, 0, 1);
+  transition: opacity var(--md-sys-motion-spring-fast-effects);
 }
 
 .dl-row {
@@ -315,7 +320,7 @@ body {
   background: transparent;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.2s cubic-bezier(0.2, 0, 0, 1);
+  transition: opacity var(--md-sys-motion-spring-fast-effects);
   -webkit-app-region: no-drag;
 }
 
@@ -429,8 +434,8 @@ body {
   border: none;
   border-radius: 9999px;
   box-shadow: none;
-  transition: width 150ms cubic-bezier(0.31, 0.94, 0.34, 1),
-              height 350ms cubic-bezier(0.42, 1.67, 0.21, 0.9);
+  transition: width var(--motion-spatial-quick),
+              height var(--md-sys-motion-spring-fast-spatial);
 }
 
 .dl-slider:hover::-webkit-slider-thumb {

@@ -7,9 +7,6 @@
   </picture>
   Project Carminium
 </h1>
-<p>
-  <span>专注于 Material You 设计的支持本地/Navidrome/WebDAV 的偏本地音乐播放器</span>
-</p>
 
 _此仓库存在的项目使用了 AI 工具进行辅助。_
 

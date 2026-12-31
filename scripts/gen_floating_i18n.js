@@ -26,11 +26,12 @@ function readStrings() {
   const start = src.indexOf(startMark);
   if (start < 0) throw new Error('未在 i18n.js 中找到 STRINGS 定义');
 
-  const endRel = src.indexOf('\n};\n', start);
-  if (endRel < 0) throw new Error('未找到 STRINGS 的结束位置');
+  const m = /\r?\n\};/.exec(src.slice(start));
+  if (!m) throw new Error('未找到 STRINGS 的结束位置');
 
-  const literal = src.slice(start + 'var STRINGS = '.length, endRel + 3);
-  return eval('(' + literal.slice(0, -1) + ')');
+  const literalEnd = start + m.index + (m[0].startsWith('\r\n') ? 3 : 2);
+  const literal = src.slice(start + 'var STRINGS = '.length, literalEnd);
+  return eval('(' + literal + ')');
 }
 
 function readSupported() {

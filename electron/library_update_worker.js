@@ -46,12 +46,10 @@ async function handle(message) {
 
     let stats;
     if (type === 'subsonic') {
-      const { SubsonicClient, syncServerToLibrary, prefetchCovers } = require('./subsonic');
+      const { createRemoteClient, getSyncFunctions } = require('./media_servers');
       const { subsonicTrackId } = require('./library');
-      const client = new SubsonicClient(
-        config.server_url, config.username, config.password,
-        config.protocol_mode || 'subsonic', 60.0
-      );
+      const client = createRemoteClient(config, 60.0);
+      const { syncServerToLibrary, prefetchCovers } = getSyncFunctions(client);
       stats = await syncServerToLibrary(client, lib, serverId, {
         prefetchCovers: false,
         progressCb: progressFor(id, serverId, (s) => ({

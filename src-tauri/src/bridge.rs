@@ -438,7 +438,18 @@ pub async fn dispatch_bridge<R: Runtime>(
                 Value::String("{}".to_string())
             }
         }
-        "get_player_state" => dump(&player.snapshot()),
+        "get_player_state" => {
+            let mut snap = player.snapshot();
+            if let Some(cur) = snap.get_mut("current_track").and_then(|v| v.as_object_mut()) {
+                if let Some(tid) = cur.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+                    cur.insert(
+                        "lyrics_offset_ms".to_string(),
+                        json!(db.get_track_lyrics_offset(&tid)),
+                    );
+                }
+            }
+            dump(&snap)
+        }
         "get_queue" => dump(&player.queue_snapshot()),
 
         // ── Likes ───────────────────────────────────────────────────
@@ -802,6 +813,8 @@ pub async fn dispatch_bridge<R: Runtime>(
             let tid = arg_str(&args, 0);
             let text = arg_str(&args, 1);
             let _ = db.update_lyrics(&tid, &text);
+            let _ = db.set_track_lyrics_offset(&tid, 0);
+            player.emit_lyrics_offset_changed(&app, &tid, 0);
             player.update_track_lyrics(&app, &tid, &text);
             dump(&json!({ "success": true }))
         }
@@ -810,6 +823,20 @@ pub async fn dispatch_bridge<R: Runtime>(
             let text = arg_str(&args, 1);
             player.update_track_lyrics(&app, &tid, &text);
             dump(&json!({ "success": true }))
+        }
+        "get_track_lyrics_offset" => {
+            let tid = arg_str(&args, 0);
+            json!(db.get_track_lyrics_offset(&tid))
+        }
+        "set_track_lyrics_offset" => {
+            let tid = arg_str(&args, 0);
+            let ms = args
+                .get(1)
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+                .unwrap_or(0);
+            let saved = db.set_track_lyrics_offset(&tid, ms).unwrap_or(0);
+            player.emit_lyrics_offset_changed(&app, &tid, saved);
+            dump(&json!({ "success": true, "trackId": tid, "offsetMs": saved }))
         }
         "get_embedded_lyrics" => {
             let tid = arg_str(&args, 0);
@@ -966,7 +993,7 @@ pub async fn dispatch_bridge<R: Runtime>(
             "name": "Project Carminium",
             "version": env!("CARGO_PKG_VERSION"),
             "build": "iOS-Tauri",
-            "codename": "Marionette",
+            "codename": "五月猫",
             "platform": "ios",
             "arch": std::env::consts::ARCH,
             "runtime": "Tauri v2",
@@ -980,21 +1007,52 @@ pub async fn dispatch_bridge<R: Runtime>(
             "audioEngine": "AVPlayer (iOS Native)",
         })),
         "check_for_update" => dump(&json!({
+            "ok": true,
             "hasUpdate": false,
+            "current": env!("CARGO_PKG_VERSION"),
+            "latest": env!("CARGO_PKG_VERSION"),
             "currentVersion": env!("CARGO_PKG_VERSION"),
             "latestVersion": env!("CARGO_PKG_VERSION"),
+        })),
+        "get_release_notes" => dump(&json!({
+            "ok": false,
+            "version": env!("CARGO_PKG_VERSION"),
+            "error": "unavailable",
         })),
 
         // ── Desktop-only safe no-op stubs ───────────────────────────
         "get_audio_devices" => Value::String("[]".to_string()),
         "set_wasapi_exclusive" => Value::String("shared".to_string()),
-        "get_system_accent_color" => Value::String(String::new()),
         "get_automix" | "get_radical_transitions" => Value::Bool(false),
         "get_crossfade_duration" => json!(0),
+        "get_dynamic_cover" => dump(&json!({ "ok": false, "url": null })),
+        "get_artist_link_candidates" | "search_tracks_by_lyrics" => dump(&json!([])),
+        "save_artist_link" | "delete_artist_link" => dump(&json!({ "ok": false })),
+        "get_automix_mix" => dump(&json!({ "ok": false, "tracks": [] })),
+        "file_assoc_status" => dump(&json!({ "supported": false })),
+        "discord_rpc_status" => dump(&json!({ "connected": false, "supported": false })),
+        "memory:get_pressure" => Value::String("normal".to_string()),
         "find_video_for_track"
         | "get_track_profile"
         | "get_track_loudness"
-        | "get_track_quality" => Value::Null,
+        | "get_track_quality"
+        | "set_automix"
+        | "set_pitch"
+        | "set_transition_plan"
+        | "cancel_automix_plan"
+        | "cancel_automix_profiles"
+        | "cancel_automix_transition"
+        | "prefetch_apple_autmix"
+        | "cancel_color_theme"
+        | "set_window_icon_theme"
+        | "sync_global_shortcuts"
+        | "set_vocal_control"
+        | "set_vocal_volume"
+        | "set_vocal_instrumental_volume"
+        | "set_vocal_quality_mode"
+        | "memory:report_renderer"
+        | "memory:request_cleanup"
+        | "memory:request_gc" => Value::Null,
         "prefetch_artist_images" | "prefetch_artist_aliases" => json!({ "queued": 0 }),
         _ => Value::Null,
     };

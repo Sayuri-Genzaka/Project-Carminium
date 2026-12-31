@@ -27,8 +27,8 @@
   var PREFETCH_CONCURRENCY = 2;
   var PREFETCH_QUEUE_MAX = 96;
 
-  function _key(trackId) {
-    return String(trackId);
+  function _key(trackId, size, preserveAspect) {
+    return String(trackId) + '\u0000' + (size || COVER_SIZE) + (preserveAspect ? '\u0000fit' : '');
   }
 
   function _isPinned(key) {
@@ -159,9 +159,9 @@
   }
 
 
-  function _loadCover(trackId, callback, size) {
+  function _loadCover(trackId, callback, size, preserveAspect) {
     if (!trackId) { callback(null); return; }
-    var key = _key(trackId, size);
+    var key = _key(trackId, size, preserveAspect);
 
     var entry = _blobCache.get(key);
     if (entry) {
@@ -189,7 +189,7 @@
 
     _evict();
 
-    var url = window.coverUrl(trackId);
+    var url = window.coverUrl(trackId, size || COVER_SIZE);
     var done = false;
 
     function _finishWithImg(img, finalUrl, isBlob) {
@@ -294,12 +294,13 @@
   }
 
 
-  function getCached(trackId, size) {
-    var entry = _blobCache.get(_key(trackId, size));
+  function getCached(trackId, size, preserveAspect) {
+    var key = _key(trackId, size, preserveAspect);
+    var entry = _blobCache.get(key);
     if (entry && entry.status === 'ready' && entry.url) {
       entry.timestamp = _now();
-      _blobCache.delete(_key(trackId, size));
-      _blobCache.set(_key(trackId, size), entry);
+      _blobCache.delete(key);
+      _blobCache.set(key, entry);
       return entry.url;
     }
     return null;
@@ -340,19 +341,31 @@
     }
   }
 
+  var _attachSeq = 0;
+
   function attachImage(imgEl, trackId, opts) {
     opts = opts || {};
+    var token = String(++_attachSeq);
+    imgEl.dataset.coverCache = '1';
+    imgEl.dataset.coverToken = token;
+    imgEl.dataset.coverTrackId = trackId ? String(trackId) : '';
+    delete imgEl.dataset.coverApplied;
+
     if (!trackId) {
+      delete imgEl.dataset.loading;
       if (opts.onError) opts.onError();
       return;
     }
 
     var size = opts.size;
-    imgEl.crossOrigin = 'anonymous';
+    var preserveAspect = !!opts.preserveAspect;
+    if (!imgEl.crossOrigin) imgEl.crossOrigin = 'anonymous';
     imgEl.dataset.coverCache = '1';
 
-    var cached = getCached(trackId, size);
+    var cached = getCached(trackId, size, preserveAspect);
     if (cached) {
+      delete imgEl.dataset.loading;
+      imgEl.dataset.coverApplied = '1';
       imgEl.src = cached;
       return;
     }
@@ -361,14 +374,15 @@
     imgEl.dataset.loading = '1';
 
     _loadCover(trackId, function (url) {
-      if (imgEl.dataset.loading !== '1') return;
+      if (imgEl.dataset.coverToken !== token) return;
       delete imgEl.dataset.loading;
       if (url) {
+        imgEl.dataset.coverApplied = '1';
         imgEl.src = url;
       } else {
         if (opts.onError) opts.onError();
       }
-    }, size);
+    }, size, preserveAspect);
   }
 
   function updateViewport(items, startIndex, endIndex, direction, size) {
@@ -404,6 +418,9 @@
       img.onerror = null;
       img.removeAttribute('src');
       delete img.dataset.loading;
+      delete img.dataset.coverToken;
+      delete img.dataset.coverTrackId;
+      delete img.dataset.coverApplied;
     });
   }
 
@@ -445,8 +462,8 @@
     pinnedEntries.forEach(function (item) {
       _blobCache.set(item.key, item.entry);
     });
-    _loadingQueue.clear();
-    _pendingCallbacks = {};
+    // 不能丢弃在途加载的回调：后台切歌时正在等的元素（正在播放页封面、迷你封面等）
+    // 一旦回调被清掉就再也收不到新封面，界面会一直停在上一首的封面上。
     _prefetchQueue.length = 0;
     _prefetchQueued.clear();
     _prefetchActive = 0;

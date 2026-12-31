@@ -9,6 +9,11 @@
   var GITHUB_ISSUES = 'https://github.com/Seirai-Haraguchi/Project-Carminium/issues';
   var GITHUB_RELEASES = 'https://github.com/Seirai-Haraguchi/Project-Carminium/releases';
   var GITLAB_REPO = 'https://gitlab.com/Seirai-Haraguchi/carminium';
+  var AMLL_REPO = 'https://github.com/amll-dev/applemusic-like-lyrics';
+  var AMPP_REPO = 'https://github.com/Zennmn/AM-plus-plus';
+  var M3_SHAPES_REPO = 'https://github.com/androidx/androidx/tree/androidx-main/graphics/graphics-shapes';
+  var FOLIA_REPO = 'https://github.com/chthollyphile/folia-major';
+  var PAPER_SHADERS_REPO = 'https://github.com/paper-design/shaders';
 
   var CHEVRON_SVG = '<svg class="about-chevron" viewBox="0 0 24 24" width="20" height="20">' +
     '<path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z" fill="currentColor"/></svg>';
@@ -88,13 +93,6 @@
         '</div>' +
 
         '<div class="md-seglist">' +
-          '<div class="settings-row about-action-row" id="about-check-update">' +
-            '<div class="settings-row-body">' +
-              '<p class="settings-row-label" data-i18n="about.checkUpdate">检查更新</p>' +
-              '<p class="settings-row-sub about-update-sub" id="about-update-sub" hidden></p>' +
-            '</div>' +
-            '<div class="settings-row-trailing">' + CHEVRON_SVG + '</div>' +
-          '</div>' +
           '<div class="settings-row about-action-row" id="about-release">' +
             '<div class="settings-row-body"><p class="settings-row-label" data-i18n="about.viewRelease">查看 Release</p></div>' +
             '<div class="settings-row-trailing">' + CHEVRON_SVG + '</div>' +
@@ -130,6 +128,47 @@
         '<div class="settings-group-header" data-i18n="about.community">社区与资讯</div>' +
         '<div class="md-seglist about-grid">' +
           COMMUNITY_LINKS.map(_renderCommunityCard).join('') +
+        '</div>' +
+      '</div>' +
+
+      '<div class="settings-group">' +
+        '<div class="settings-group-header" data-i18n="about.licenses">开源许可</div>' +
+        '<div class="md-seglist">' +
+          '<a class="settings-row about-action-row about-link-card" href="' + AMPP_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">AM++</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.ampp"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
+          '<a class="settings-row about-action-row about-link-card" href="' + AMLL_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">Apple Music-like Lyrics (AMLL)</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.amll"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
+          '<a class="settings-row about-action-row about-link-card" href="' + M3_SHAPES_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">Material Shapes (AndroidX graphics-shapes)</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.shapes"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
+          '<a class="settings-row about-action-row about-link-card" href="' + FOLIA_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">Folia (folia-major)</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.folia"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
+          '<a class="settings-row about-action-row about-link-card" href="' + PAPER_SHADERS_REPO + '" target="_blank" rel="noopener noreferrer">' +
+            '<span class="settings-row-body">' +
+              '<span class="settings-row-label">Paper Shaders (@paper-design/shaders)</span>' +
+              '<span class="settings-row-sub" data-i18n="about.license.paperShaders"></span>' +
+            '</span>' +
+            '<span class="settings-row-trailing">' + CHEVRON_SVG + '</span>' +
+          '</a>' +
         '</div>' +
       '</div>';
   }
@@ -190,6 +229,13 @@
     if (release) {
       release.addEventListener('click', function () {
         window.open(GITHUB_RELEASES, '_blank');
+      });
+    }
+
+    var whatsNew = container.querySelector('#about-whats-new');
+    if (whatsNew) {
+      whatsNew.addEventListener('click', function () {
+        if (App.whatsNew && App.whatsNew.showCurrent) App.whatsNew.showCurrent();
       });
     }
 
@@ -558,31 +604,28 @@
     });
   }
 
-  var _logoThemeObserver = null;
-
   function _initLogoTheme(container) {
     var logo = container.querySelector('.about-app-icon');
     if (!logo) return;
-
-    if (_logoThemeObserver) {
-      _logoThemeObserver.disconnect();
-      _logoThemeObserver = null;
-    }
-
-    function apply() {
-      var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-      logo.src = isDark ? 'logo-dark.svg' : 'logo.svg';
-    }
-
-    apply();
-    if (typeof MutationObserver !== 'undefined') {
-      _logoThemeObserver = new MutationObserver(apply);
-      _logoThemeObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ['data-theme'],
-      });
+    // Logo 颜色跟随当前 Monet 取色；<img> 由 logo_theme 换成按色板生成的 data URL，
+    // 换色与主题切换都由它的全局刷新统一处理，这里不再挂 per-page 观察器。
+    if (App.logoTheme && App.logoTheme.bindImg) {
+      App.logoTheme.bindImg(logo, 'light');
     }
   }
+
+  // 离开页面时顺手清掉点击计时器与缓存数据。
+  page.releaseMemory = function () {
+    if (_logoClickTimer) {
+      clearTimeout(_logoClickTimer);
+      _logoClickTimer = null;
+    }
+    _logoClickCount = 0;
+    _contributors = null;
+    _contributorsLoading = false;
+    _lastUpdateResult = null;
+    _updateChecking = false;
+  };
 
   var _logoClickCount = 0;
   var _logoClickTimer = null;

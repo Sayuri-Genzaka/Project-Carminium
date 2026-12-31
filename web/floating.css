@@ -22,6 +22,15 @@
   --md-comp-progress-wave-wavelength:  40px;
   --md-comp-progress-wave-height:      14px;
   --md-comp-progress-wave-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='14' viewBox='0 0 40 14'%3E%3Cpath d='M 0 7 Q 10 12 20 7 Q 30 2 40 7' fill='none' stroke='black' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E");
+  /* 独立窗口不加载 style.css，自带同一套 M3 Expressive 运动令牌（与主窗同值） */
+  --motion-spatial-quick:    140ms cubic-bezier(0.42, 1.67, 0.21, 0.90);
+  --motion-spatial-fast:     220ms cubic-bezier(0.42, 1.67, 0.21, 0.90);
+  --motion-spatial-default:  320ms cubic-bezier(0.38, 1.21, 0.22, 1.00);
+  --motion-effects-fast:     110ms cubic-bezier(0.31, 0.94, 0.34, 1.00);
+  --motion-effects-default:  140ms cubic-bezier(0.34, 0.80, 0.34, 1.00);
+  --motion-effects-slow:     200ms cubic-bezier(0.34, 0.88, 0.34, 1.00);
+  --ease-spatial:            cubic-bezier(0.42, 1.67, 0.21, 0.90);
+  --ease-standard:           cubic-bezier(0.34, 0.80, 0.34, 1.00);
 }
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { width: 100%; height: 100%; overflow: hidden; background: #202020; }
@@ -36,7 +45,18 @@ button:focus-visible, .mini-progress:focus-visible { outline: 2px solid rgba(255
   white-space: nowrap; pointer-events: none;
   font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
 }
-html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); }
+html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); --display-font: var(--jp-display-font); }
+
+/* 内置字体规则集：迷你窗口的曲目信息与时间用圆体，与主窗同一口径 */
+:root {
+  --display-font: var(--ui-font);
+  --jp-display-font: 'Google Sans Flex Rounded', 'Google Sans Flex', 'Google Sans', 'MiSans Japanese VF', 'MiSans VF', 'MiSans Korean VF', 'Yu Gothic UI', 'Yu Gothic', 'Hiragino Kaku Gothic ProN', 'Meiryo', 'MS PGothic', 'Noto Sans SC', 'Noto Sans', sans-serif;
+}
+html.font-default {
+  --display-font: 'Google Sans Flex Rounded', 'Google Sans Flex', 'Google Sans', 'MiSans VF', 'MiSans Japanese VF', 'MiSans Korean VF', 'Noto Sans SC', 'Noto Sans', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --jp-display-font: 'Google Sans Flex Rounded', 'Google Sans Flex', 'Google Sans', 'MiSans Japanese VF', 'MiSans VF', 'MiSans Korean VF', 'Yu Gothic UI', 'Yu Gothic', 'Hiragino Kaku Gothic ProN', 'Meiryo', 'MS PGothic', 'Noto Sans SC', 'Noto Sans', sans-serif;
+}
+html.font-default :is(.mini-title, .mini-artist, .mini-time) { font-family: var(--display-font); }
 
 .floating-root {
   position: relative; width: 540px; height: 246px; overflow: hidden;
@@ -47,14 +67,16 @@ html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); }
 .mini-cover { display: flex; align-items: center; justify-content: center; background: #343434; }
 .mini-cover img { width: 100%; height: 100%; object-fit: cover; object-position: center; }
 .mini-cover > span { position: absolute; font-size: 72px; color: rgba(255,255,255,.16); }
-.mini-tint { position: absolute; inset: 0; background: transparent; pointer-events: none; transition: background 350ms ease; }
+.mini-tint { position: absolute; inset: 0; background: transparent; pointer-events: none; transition: background var(--motion-effects-slow); }
 .mini-shade { background: rgba(0,0,0,.59); pointer-events: none; }
 .mini-brand { position: absolute; left: 23px; top: 17px; width: 40px; height: 40px; border-radius: 50%; }
 .mini-close {
   position: absolute; right: 18px; top: 13px; width: 44px; height: 44px;
   display: grid; place-items: center; color: rgba(255,255,255,.58);
-  background: transparent; border-radius: 50%; transition: color 150ms, background 150ms;
+  background: transparent; border-radius: 50%;
+  transition: color var(--motion-effects-fast), background var(--motion-effects-fast), transform var(--motion-spatial-quick);
 }
+.mini-close:active { transform: scale(.9); }
 .mini-close:hover { color: #fff; background: rgba(255,255,255,.1); }
 .mini-close .material-symbols-rounded { font-size: 34px; font-variation-settings: 'FILL' 0, 'wght' 200, 'GRAD' 0, 'opsz' 40; }
 
@@ -68,9 +90,9 @@ html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); }
   border-radius: var(--md-sys-shape-corner-extra-large, 28px);
   background: var(--md-primary, #c3cc93);
   color: var(--md-on-primary, #080808);
-  transition: background var(--motion-effects-fast, 150ms),
-              transform var(--motion-spatial-fast, 200ms),
-              border-radius var(--motion-spatial-fast, 200ms);
+  transition: background var(--motion-effects-fast),
+              transform var(--motion-spatial-quick),
+              border-radius var(--motion-spatial-fast);
 }
 .mini-play:hover {
   background: color-mix(in srgb, var(--md-on-primary, #080808) var(--md-sys-state-hover-state-layer-opacity, 8%), var(--md-primary, #c3cc93));
@@ -89,7 +111,7 @@ html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); }
   position: absolute; top: 9px; width: 44px; height: 44px;
   display: grid; place-items: center;
   color: #fff; background: transparent; border-radius: 50%;
-  transition: background 150ms, transform 150ms;
+  transition: background var(--motion-effects-fast), transform var(--motion-spatial-quick);
 }
 .mini-skip:hover { background: rgba(255,255,255,.1); }
 .mini-skip:active { transform: scale(.94); }
@@ -147,7 +169,7 @@ html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); }
   mask-position: 0 center;
   mask-size: var(--md-comp-progress-wave-wavelength) var(--md-comp-progress-wave-height);
 }
-.mini-progress-fill.playing { animation: mini-wave 1.5s linear infinite; }
+.mini-progress-fill.playing { animation: mini-wave 1.2s linear infinite; }
 @keyframes mini-wave {
   from { -webkit-mask-position: 0 center; mask-position: 0 center; }
   to {
@@ -164,8 +186,8 @@ html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); }
   top: 50%;
   left: 0%;
   transform: translate(-50%, -50%);
-  transition: height var(--md-sys-motion-spring-fast-spatial, 150ms),
-              width var(--md-sys-motion-spring-fast-effects, 150ms);
+  transition: height var(--motion-spatial-fast),
+              width var(--motion-spatial-quick);
   pointer-events: none;
 }
 .mini-progress:hover .mini-progress-thumb { height: calc(var(--progress-handle-h) + 4px); }
@@ -179,5 +201,9 @@ html.jp-ui-font .jp-ui-kana { font-family: var(--jp-ui-font-stack); }
   mask-image: linear-gradient(90deg, transparent 0, #000 12px, #000 calc(100% - 20px), transparent 100%);
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
+  /* 应用内「减弱动画效果」优先：它开启时交给 motion.js 做淡入淡出。 */
+  html:not([data-reduce-motion="1"]),
+  html:not([data-reduce-motion="1"]) *,
+  html:not([data-reduce-motion="1"]) *::before,
+  html:not([data-reduce-motion="1"]) *::after { animation: none !important; transition: none !important; }
 }

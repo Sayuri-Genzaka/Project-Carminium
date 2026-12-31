@@ -158,12 +158,17 @@
     isOpen = false;
     layer.classList.remove('open');
     setTimeout(function () {
-      if (!isOpen) layer.style.display = 'none';
+      if (isOpen) return;
+      layer.style.display = 'none';
+      // 关掉后不保留 1024px 大图解码结果：清掉 src 与加载回调，让位图内存立即释放
+      try { img.removeAttribute('src'); } catch (e) {  }
+      img.onload = null;
+      img.onerror = null;
     }, 180);
   }
 
   function hdCoverUrl(trackId) {
-    return window.coverUrl(trackId, /^s\d+_/.test(String(trackId)) ? 1200 : 'max');
+    return window.coverUrl(trackId, /^s\d+_/.test(String(trackId)) ? 1024 : 'max');
   }
 
   viewer.open = open;

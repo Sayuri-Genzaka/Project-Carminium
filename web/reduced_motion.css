@@ -1,0 +1,76 @@
+/* ── 减弱动画效果（设置 → 外观 → 动画）──────────────────────────────
+   只有应用内开关打开时（html[data-reduce-motion="1"]）才生效。
+   系统级 prefers-reduced-motion 继续沿用各样式表原有的规则。
+
+   约定：
+   · 所有 transition 一律只保留 opacity，位移 / 缩放 / 尺寸 / 圆角 / 颜色即时到位；
+   · CSS keyframes 动画由 motion.js 在 animationstart 时接管，统一改跑
+     rm-fade-in / rm-fade-out / rm-fade-pulse（纯透明度）；
+   · 伪元素动画无法用 WAAPI 直接驱动，motion.js 会给宿主元素挂
+     data-rm-anim-before / data-rm-anim-after，由下面的规则换成淡入淡出。
+   新增动画不需要在这里逐条登记。 */
+
+@keyframes rm-fade-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes rm-fade-out {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+@keyframes rm-fade-pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.35; }
+}
+
+html[data-reduce-motion="1"] {
+  --rm-fade-duration: 180ms;
+  --rm-fade-easing: cubic-bezier(0.2, 0, 0, 1);
+  scroll-behavior: auto !important;
+}
+
+html[data-reduce-motion="1"] *,
+html[data-reduce-motion="1"] *::before,
+html[data-reduce-motion="1"] *::after {
+  transition-property: opacity !important;
+  transition-duration: var(--rm-fade-duration) !important;
+  transition-timing-function: var(--rm-fade-easing) !important;
+  transition-delay: 0s !important;
+  animation-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+
+/* 伪元素：方向由 motion.js 根据原 keyframes 推断，这里只负责套上淡变。 */
+html[data-reduce-motion="1"] [data-rm-anim-before="in"]::before,
+html[data-reduce-motion="1"] [data-rm-anim-after="in"]::after {
+  animation-name: rm-fade-in !important;
+  animation-duration: var(--rm-fade-duration) !important;
+  animation-timing-function: var(--rm-fade-easing) !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  animation-direction: normal !important;
+  animation-fill-mode: both !important;
+  animation-play-state: running !important;
+}
+html[data-reduce-motion="1"] [data-rm-anim-before="out"]::before,
+html[data-reduce-motion="1"] [data-rm-anim-after="out"]::after {
+  animation-name: rm-fade-out !important;
+  animation-duration: var(--rm-fade-duration) !important;
+  animation-timing-function: var(--rm-fade-easing) !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  animation-direction: normal !important;
+  animation-fill-mode: both !important;
+  animation-play-state: running !important;
+}
+html[data-reduce-motion="1"] [data-rm-anim-before="pulse"]::before,
+html[data-reduce-motion="1"] [data-rm-anim-after="pulse"]::after {
+  animation-name: rm-fade-pulse !important;
+  animation-duration: 1000ms !important;
+  animation-timing-function: ease-in-out !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: infinite !important;
+  animation-direction: normal !important;
+  animation-fill-mode: none !important;
+  animation-play-state: running !important;
+}

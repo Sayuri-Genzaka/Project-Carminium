@@ -513,6 +513,31 @@ impl PlayerState {
         }
     }
 
+    pub fn emit_lyrics_offset_changed<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        track_id: &str,
+        offset_ms: i64,
+    ) {
+        let is_current = {
+            let inner = self.inner.lock().unwrap();
+            inner.current_index >= 0
+                && inner
+                    .queue
+                    .get(inner.current_index as usize)
+                    .map(|t| t.id == track_id)
+                    .unwrap_or(false)
+        };
+        if is_current {
+            let payload = json!({
+                "trackId": track_id,
+                "offsetMs": offset_ms,
+            })
+            .to_string();
+            emit_bridge(app, "lyrics_offset_changed", json!(payload));
+        }
+    }
+
     pub fn emit_queue_changed<R: Runtime>(&self, app: &AppHandle<R>) {
         let q = self.queue_snapshot();
         emit_bridge(app, "queue_changed", json!(q.to_string()));
@@ -592,7 +617,14 @@ impl PlayerState {
             db.record_play(&track.id);
         }
         let liked = db.is_track_liked(&track.id);
-        let track_json = serde_json::to_string(&track).unwrap_or_else(|_| "{}".to_string());
+        let mut track_val = serde_json::to_value(&track).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = track_val.as_object_mut() {
+            obj.insert(
+                "lyrics_offset_ms".to_string(),
+                json!(db.get_track_lyrics_offset(&track.id)),
+            );
+        }
+        let track_json = serde_json::to_string(&track_val).unwrap_or_else(|_| "{}".to_string());
         let state_str = if paused { "paused" } else { "playing" };
 
         emit_bridge(app, "track_changed", json!(track_json));

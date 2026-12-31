@@ -3,8 +3,10 @@
 const https = require('https');
 const http = require('http');
 const zlib = require('zlib');
+const { StringDecoder } = require('string_decoder');
 const { URL } = require('url');
 const _qrcDecrypt = require('./qrc_decrypt');
+const _amllTtml = require('./amll_ttml');
 
 const NETEASE_BASE = 'https://music.163.com';
 const SEARCH_URL = NETEASE_BASE + '/api/search/get';
@@ -289,12 +291,17 @@ function _qrcToEnhancedLrc(qrcText) {
 
   const lines = qrcText.split('\n');
   const outLines = [];
+  const kanaLines = [];
   const headerRe = /^\[(\d+),(\d+)\]/;
   const wordRe = /([^()\r\n]*)\((\d+),(\d+)(?:,\d+)?\)/g;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line) continue;
+    if (/^\[kana:/i.test(line)) {
+      kanaLines.push(line);
+      continue;
+    }
 
     const hMatch = line.match(headerRe);
     if (!hMatch) continue;
@@ -323,7 +330,7 @@ function _qrcToEnhancedLrc(qrcText) {
     outLines.push(lrcLine);
   }
 
-  return outLines.join('\n');
+  return kanaLines.concat(outLines).join('\n');
 }
 
 
@@ -665,7 +672,7 @@ async function fetchLrclibLyrics(songId) {
 // 仓库按平台 ID 索引歌词：ncm-lyrics/<id>.ttml、qq-lyrics/<id>.ttml、
 // apple-lyrics/<id>.ttml、spotify-lyrics/<id>.ttml；每个平台文件夹下有
 // index.jsonl（逐行 JSON：id + metadata[musicName/artists/album] 等）。
-// 检索 = 下载 index.jsonl 建本地索引（内存缓存 24h）；取词 = 按平台 ID 直取 TTML。
+// 检索 = 按平台并行流式读取 index.jsonl，只保留匹配的少量候选；取词 = 按平台 ID 直取 TTML。
 // 主链路 jsDelivr CDN（国内可达），回退 raw.githubusercontent，ncm 另有官方镜像站。
 
 const AMLLDB_PLATFORMS = ['ncm', 'qq', 'apple', 'spotify'];
@@ -673,11 +680,13 @@ const AMLLDB_URL_JSDELIVR = 'https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@m
 const AMLLDB_URL_RAW =
   'https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/';
 const AMLLDB_URL_NCM_MIRROR = 'https://amll-ttml-db.stevexmh.net/ncm/';
-const AMLLDB_INDEX_TTL = 24 * 3600 * 1000;
 const AMLLDB_INDEX_FAIL_TTL = 10 * 60 * 1000;
 const AMLLDB_UA = 'Carminium/1.0 (https://github.com/ProjectCarminium)';
 
-const _amllIndex = { entries: null, loadedAt: 0, failedAt: 0, loading: null };
+const AMLL_INDEX_MAX_BYTES = 96 * 1024 * 1024;
+const AMLL_SEARCH_CACHE_MAX = 24;
+const _amllSearchCache = new Map();
+const _amllIndexState = { failedAt: 0 };
 
 function _amllRequest(urlStr, accept) {
   return _request(urlStr, {
@@ -705,73 +714,91 @@ async function _amllFetchTTML(platform, id) {
   return '';
 }
 
-async function _amllFetchIndex(platform) {
-  const urls = [
-    AMLLDB_URL_JSDELIVR + platform + '-lyrics/index.jsonl',
-    AMLLDB_URL_RAW + platform + '-lyrics/index.jsonl',
-  ];
-  for (const url of urls) {
+// 流式读取 index.jsonl：逐行解码、匹配后立即丢弃，不在主进程常驻四平台整库。
+// 合并成一条 Buffer 再 split 会把原始字符串、行数组、JSON 对象同时留在堆上，
+// 长会话里主进程能因此多出数百 MB。这里读多块、只保留当前行的尾部和 Top-N 命中。
+function _amllStreamIndex(urlStr, onEntry) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    let req;
     try {
-      const raw = await _amllRequest(url, 'application/x-ndjson, */*');
-      if (raw) return raw;
-    } catch (e) {
-      // 换下一个源
-    }
-  }
-  return '';
-}
-
-async function _loadAmllIndex() {
-  const now = Date.now();
-  if (_amllIndex.entries && now - _amllIndex.loadedAt < AMLLDB_INDEX_TTL) {
-    return _amllIndex.entries;
-  }
-  if (_amllIndex.failedAt && now - _amllIndex.failedAt < AMLLDB_INDEX_FAIL_TTL) {
-    return null;
-  }
-  if (!_amllIndex.loading) {
-    _amllIndex.loading = (async () => {
-      const entries = [];
-      for (const platform of AMLLDB_PLATFORMS) {
-        try {
-          const raw = await _amllFetchIndex(platform);
-          if (!raw) continue;
-          for (const line of raw.split('\n')) {
-            const s = line.trim();
-            if (!s) continue;
-            try {
-              const o = JSON.parse(s);
-              const md = {};
-              for (const kv of o.metadata || []) md[kv[0]] = kv[1];
-              const id = String(o.id || (md[platform + 'MusicId'] || [])[0] || '');
-              if (!id) continue;
-              entries.push({
-                platform,
-                id,
-                name: (md.musicName || [])[0] || '',
-                artists: md.artists || [],
-                album: (md.album || [])[0] || '',
-              });
-            } catch (e) {
-              // 单行坏数据忽略
-            }
-          }
-        } catch (e) {
-          // 单个平台拉取失败不阻塞其它平台
+      const url = new URL(urlStr);
+      const lib = url.protocol === 'https:' ? https : http;
+      req = lib.request({
+        hostname: url.hostname,
+        port: url.port || (url.protocol === 'https:' ? 443 : 80),
+        path: url.pathname + url.search,
+        method: 'GET',
+        headers: { 'User-Agent': AMLLDB_UA, 'Accept': 'application/x-ndjson, */*' },
+      }, (resp) => {
+        const status = resp.statusCode || 0;
+        if (status < 200 || status >= 300) {
+          resp.resume();
+          fail(new Error('HTTP ' + status));
+          return;
         }
-      }
-      if (entries.length > 0) {
-        _amllIndex.entries = entries;
-        _amllIndex.loadedAt = Date.now();
-        _amllIndex.failedAt = 0;
-      } else {
-        _amllIndex.failedAt = Date.now();
-      }
-      _amllIndex.loading = null;
-      return entries.length > 0 ? entries : null;
-    })();
-  }
-  return _amllIndex.loading;
+        let stream = resp;
+        if (/gzip/i.test(String(resp.headers['content-encoding'] || ''))) {
+          stream = resp.pipe(zlib.createGunzip());
+          stream.on('error', fail);
+        }
+        const decoder = new StringDecoder('utf8');
+        let tail = '';
+        let bytes = 0;
+        let lineNo = 0;
+        const consume = (line) => {
+          const s = line.trim();
+          if (!s) return;
+          lineNo++;
+          try { onEntry(JSON.parse(s), lineNo); } catch { /* 单行坏数据忽略 */ }
+        };
+        stream.on('data', (chunk) => {
+          if (settled) return;
+          bytes += chunk.length;
+          if (bytes > AMLL_INDEX_MAX_BYTES) {
+            fail(new Error('index too large'));
+            try { req.destroy(); } catch { }
+            return;
+          }
+          const text = tail + decoder.write(chunk);
+          let start = 0;
+          let nl = text.indexOf('\n', start);
+          while (nl >= 0) {
+            consume(text.slice(start, nl));
+            start = nl + 1;
+            nl = text.indexOf('\n', start);
+          }
+          // 只留下尚未换行的最后一小段，避免跨 chunk 的长行无限拼接
+          tail = text.slice(start);
+          if (tail.length > 4 * 1024 * 1024) {
+            fail(new Error('index line too large'));
+            try { req.destroy(); } catch { }
+          }
+        });
+        stream.on('end', () => {
+          if (settled) return;
+          try {
+            if (tail) consume(tail + decoder.end());
+            settled = true;
+            resolve(lineNo);
+          } catch (e) {
+            fail(e);
+          }
+        });
+        stream.on('error', fail);
+      });
+      req.on('error', fail);
+      req.setTimeout(TIMEOUT, () => req.destroy(new Error('timeout')));
+      req.end();
+    } catch (e) {
+      fail(e);
+    }
+  });
 }
 
 function _normAmll(s) {
@@ -796,62 +823,118 @@ function _amllScoreTokens(hay, tokens) {
   return hit / hayTokens.length;
 }
 
+function _amllScoreEntry(platform, nameRaw, artists, albumRaw, nq, qTokens, lineNo) {
+  const name = _normAmll(nameRaw);
+  if (!name) return 0;
+  let score = 0;
+  if (name === nq) {
+    score += 120;
+  } else if (nq.indexOf(name) >= 0) {
+    score += 80;
+  } else if (name.indexOf(nq) >= 0) {
+    score += 40;
+  } else {
+    score += _amllScoreTokens(name, qTokens) * 60;
+  }
+  if (score <= 0) return 0;
+
+  const artist = _normAmll((artists || []).join(' '));
+  if (artist) {
+    if (nq.indexOf(artist) >= 0) {
+      score += 50;
+    } else {
+      score += _amllScoreTokens(artist, qTokens) * 30;
+    }
+  }
+  const album = _normAmll(albumRaw || '');
+  if (album && nq.indexOf(album) >= 0) score += 10;
+  score += AMLLDB_PLATFORM_BONUS[platform] || 0;
+  score -= lineNo * 0.000001;
+  return score;
+}
+
+async function _searchAmllPlatform(platform, qInfo) {
+  const urls = [
+    AMLLDB_URL_JSDELIVR + platform + '-lyrics/index.jsonl',
+    AMLLDB_URL_RAW + platform + '-lyrics/index.jsonl',
+  ];
+  for (const url of urls) {
+    const candidates = [];
+    try {
+      await _amllStreamIndex(url, (o, lineNo) => {
+        const md = {};
+        for (const kv of o.metadata || []) md[kv[0]] = kv[1];
+        const id = String(o.id || (md[platform + 'MusicId'] || [])[0] || '');
+        if (!id) return;
+        const name = (md.musicName || [])[0] || '';
+        const artists = Array.isArray(md.artists) ? md.artists : [];
+        const album = (md.album || [])[0] || '';
+        const score = _amllScoreEntry(platform, name, artists, album, qInfo.nq, qInfo.tokens, lineNo);
+        if (score > 0) candidates.push({ platform, id, name, artists, album, score });
+      });
+      candidates.sort((a, b) => b.score - a.score);
+      return candidates.slice(0, 20);
+    } catch (e) {
+      // 换下一个源；已收集的少量候选不构成完整结果，重试时清空
+    }
+  }
+  throw new Error('AMLL index unavailable: ' + platform);
+}
+
+async function _searchAmllIndex(qInfo) {
+  const results = await Promise.allSettled(
+    AMLLDB_PLATFORMS.map((platform) => _searchAmllPlatform(platform, qInfo)),
+  );
+  let anyOk = false;
+  const all = [];
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      anyOk = true;
+      for (const e of r.value) all.push(e);
+    }
+  }
+  if (!anyOk) return null;
+  all.sort((a, b) => b.score - a.score);
+  return all.slice(0, 20);
+}
+
 async function searchAMLldb(query) {
   if (!query || !query.trim()) {
     return JSON.stringify({ songs: [], error: null });
   }
   try {
-    const entries = await _loadAmllIndex();
-    if (!entries) {
-      return JSON.stringify({ songs: [], error: 'AMLL TTML DB index unavailable' });
-    }
     const nq = _normAmll(query);
     if (!nq) return JSON.stringify({ songs: [], error: null });
-    const qTokens = nq.split(' ');
-
-    const scored = [];
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i];
-      const name = _normAmll(e.name);
-      if (!name) continue;
-      const artist = _normAmll(e.artists.join(' '));
-      const album = _normAmll(e.album || '');
-
-      let score = 0;
-      if (name === nq) {
-        score += 120;
-      } else if (nq.indexOf(name) >= 0) {
-        score += 80;
-      } else if (name.indexOf(nq) >= 0) {
-        score += 40;
-      } else {
-        score += _amllScoreTokens(name, qTokens) * 60;
-      }
-      if (score <= 0) continue;
-
-      if (artist) {
-        if (nq.indexOf(artist) >= 0) {
-          score += 50;
-        } else {
-          score += _amllScoreTokens(artist, qTokens) * 30;
-        }
-      }
-      if (album && nq.indexOf(album) >= 0) score += 10;
-
-      score += AMLLDB_PLATFORM_BONUS[e.platform] || 0;
-      score -= i * 0.001;
-      scored.push({ e, score });
+    const cacheKey = nq;
+    const cached = _amllSearchCache.get(cacheKey);
+    if (cached) {
+      _amllSearchCache.delete(cacheKey);
+      _amllSearchCache.set(cacheKey, cached);
+      return cached;
     }
-
-    scored.sort((a, b) => b.score - a.score);
-    const songs = scored.slice(0, 20).map(({ e }) => ({
+    const now = Date.now();
+    if (_amllIndexState.failedAt && now - _amllIndexState.failedAt < AMLLDB_INDEX_FAIL_TTL) {
+      return JSON.stringify({ songs: [], error: 'AMLL TTML DB index unavailable' });
+    }
+    const entries = await _searchAmllIndex({ nq, tokens: nq.split(' ') });
+    if (!entries) {
+      _amllIndexState.failedAt = Date.now();
+      return JSON.stringify({ songs: [], error: 'AMLL TTML DB index unavailable' });
+    }
+    _amllIndexState.failedAt = 0;
+    const songs = entries.map((e) => ({
       id: e.platform + ':' + e.id,
       name: e.name,
       artist: e.artists.join(', '),
       album: e.album,
       duration: 0,
     }));
-    return JSON.stringify({ songs, error: null });
+    const out = JSON.stringify({ songs, error: null });
+    _amllSearchCache.set(cacheKey, out);
+    while (_amllSearchCache.size > AMLL_SEARCH_CACHE_MAX) {
+      _amllSearchCache.delete(_amllSearchCache.keys().next().value);
+    }
+    return out;
   } catch (e) {
     return JSON.stringify({ songs: [], error: String(e) });
   }
@@ -902,262 +985,15 @@ async function fetchAMLldbLyrics(songId) {
   }
 }
 
-function _ttmlTimeToMs(timeStr) {
-  if (!timeStr) return 0;
-  const parts = timeStr.split(':');
-  if (parts.length === 3) {
-    const h = parseInt(parts[0], 10) || 0;
-    const m = parseInt(parts[1], 10) || 0;
-    const s = parseFloat(parts[2]) || 0;
-    return h * 3600000 + m * 60000 + s * 1000;
-  } else if (parts.length === 2) {
-    const m = parseInt(parts[0], 10) || 0;
-    const s = parseFloat(parts[1]) || 0;
-    return m * 60000 + s * 1000;
-  }
-  return 0;
-}
-
-function _spanAttr(attrs, name) {
-  const m = attrs.match(new RegExp('(?:^|\\s)' + name + '="([^"]*)"'));
-  return m ? m[1] : '';
-}
-
-function _spanText(xml) {
-  return (xml || '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(parseInt(n, 10)));
-}
-
-// 提取顶层 <span> 节点（考虑嵌套），返回 [{ attrs, inner, gapBefore }]
-// gapBefore = 该 span 与上一个 span 之间的原文——AMLL DB 有两种空格写法：
-// 写在 span 内（<span> beat</span>）或写在 span 之间（</span> <span>），后者靠它保留
-function _extractSpans(xml) {
-  const spans = [];
-  let prevEnd = 0;
-  let idx = 0;
-  while (idx < xml.length) {
-    const openIdx = xml.indexOf('<span', idx);
-    if (openIdx < 0) break;
-    const tagEnd = xml.indexOf('>', openIdx);
-    if (tagEnd < 0) break;
-    const attrs = xml.slice(openIdx, tagEnd + 1);
-    const gapBefore = xml.slice(prevEnd, openIdx);
-    if (attrs.charAt(attrs.length - 2) === '/') {
-      spans.push({ attrs, inner: '', gapBefore });
-      idx = tagEnd + 1;
-      prevEnd = idx;
-      continue;
-    }
-    let depth = 1;
-    let pos = tagEnd + 1;
-    let closeIdx = -1;
-    while (pos < xml.length) {
-      const nextOpen = xml.indexOf('<span', pos);
-      const nextClose = xml.indexOf('</span>', pos);
-      if (nextClose < 0) break;
-      if (nextOpen >= 0 && nextOpen < nextClose) {
-        depth++;
-        pos = xml.indexOf('>', nextOpen) + 1;
-      } else {
-        depth--;
-        if (depth === 0) {
-          closeIdx = nextClose;
-          break;
-        }
-        pos = nextClose + 7;
-      }
-    }
-    const inner = closeIdx >= 0 ? xml.slice(tagEnd + 1, closeIdx) : '';
-    spans.push({ attrs, inner, gapBefore });
-    idx = closeIdx >= 0 ? closeIdx + 7 : tagEnd + 1;
-    prevEnd = idx;
-  }
-  return spans;
-}
-
-// 间隙里只保留真正的空格类字符（换行/缩进等格式化空白不算词间空格）
-function _gapSpaces(gap) {
-  return (gap || '').replace(/[^\t \u00a0]/g, '');
-}
-
-function _wordsToLrcLine(beginMs, words, endMs, prefix) {
-  // prefix（[s:..]/[bg]）必须放在时间戳之后，否则会被 LRC 解析器当作头部丢弃
-  let line = _formatTime(beginMs) + (prefix || '');
-  for (const w of words) {
-    line += _formatWordTime(w.t) + w.text;
-  }
-  line += _formatWordTime(endMs || beginMs);
-  return line;
-}
-
-// 解析 <ttm:agent> 定义：xml:id → 显示名（full > abbreviated > role > xml:id）
-function _parseTtmlAgents(ttmlText) {
-  const agents = {};
-  if (!ttmlText) return agents;
-  const agentRe = /<ttm:agent\b([^>]*?)(?:\/>|>([\s\S]*?)<\/ttm:agent>)/gi;
-  let m;
-  while ((m = agentRe.exec(ttmlText)) !== null) {
-    const attrs = m[1] || '';
-    const inner = m[2] || '';
-    const idM = attrs.match(/xml:id="([^"]*)"/);
-    if (!idM) continue;
-    let name = '';
-    let bestRank = 0;
-    const nameRe = /<ttm:name\b([^>]*)>([\s\S]*?)<\/ttm:name>/gi;
-    let nm;
-    while ((nm = nameRe.exec(inner)) !== null) {
-      const type = ((nm[1].match(/type="([^"]*)"/) || [])[1]) || '';
-      const text = _spanText(nm[2]).trim();
-      if (!text) continue;
-      const rank = type === 'full' ? 4 : type === 'abbreviated' ? 3 : type === 'role' ? 2 : 1;
-      if (rank > bestRank) {
-        bestRank = rank;
-        name = text;
-      }
-    }
-    if (!name) name = idM[1];
-    agents[idM[1]] = name.replace(/[\[\]]/g, '');
-  }
-  return agents;
-}
-
-function _agentTag(agentIds, agents, multiAgent) {
-  if (!multiAgent || !agentIds || !agentIds.length) return '';
-  const name = agents[agentIds[0]];
-  return name ? '[s:' + name + ']' : '';
-}
-
-function _trimEdgeWordSpace(words) {
-  // 行首/行尾空白去掉（TTML 常在句首词带格式空格），行中保留（英文词间距）
-  while (words.length > 0 && words[0].text.replace(/^\s+/, '') === '') {
-    words.shift();
-  }
-  while (words.length > 0 && words[words.length - 1].text.replace(/\s+$/, '') === '') {
-    words.pop();
-  }
-  if (words.length > 0) {
-    words[0].text = words[0].text.replace(/^\s+/, '');
-    words[words.length - 1].text = words[words.length - 1].text.replace(/\s+$/, '');
-  }
-}
-
-// AMLL TTML → 增强 LRC
-// - 逐词 <mm:ss.xx>；ttm:role="x-bg" 背景人声 → [bg] 标记行（含内嵌翻译/音译）
-// - 对唱：解析 ttm:agent 定义，多歌手时行首加 [s:歌手名]
-// - x-translation / x-roman → 同时间戳的翻译/音译行
+// TTML → 增强 LRC / 结构化歌词：
+// 解析与转换全部在 amll_ttml.js（逐词时间、注音、对唱分侧、背景人声、翻译/音译侧栏，
+// 语义对齐 AMLL 的 TTMLParser + toAmllLyrics + optimizeLyricLines）。
 function _ttmlToEnhancedLrc(ttmlText) {
-  const result = { lrc: '', hasTranslation: false, hasRoman: false, isDuet: false };
-  if (!ttmlText) return result;
-  const agents = _parseTtmlAgents(ttmlText);
-
-  // 统计全文档引用的 agent，≥2 才视为对唱（避免单歌手文件出现无意义标签）
-  const seenAgents = new Set();
-  const refRe = /\sttm:agent="([^"]*)"/g;
-  let refM;
-  while ((refM = refRe.exec(ttmlText)) !== null) {
-    const ids = refM[1].trim().split(/\s+/).filter(Boolean);
-    for (const id of ids) seenAgents.add(id);
+  try {
+    return _amllTtml.ttmlToEnhancedLrc(ttmlText);
+  } catch (e) {
+    return { lrc: '', hasTranslation: false, hasRoman: false, isDuet: false };
   }
-  const multiAgent = seenAgents.size >= 2;
-  result.isDuet = multiAgent;
-
-  const outLines = [];
-  const pRegex = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
-  let match;
-  while ((match = pRegex.exec(ttmlText)) !== null) {
-    const attrs = match[1];
-    const beginMs = _ttmlTimeToMs(_spanAttr(attrs, 'begin'));
-    const endMs = _ttmlTimeToMs(_spanAttr(attrs, 'end')) || beginMs;
-    const pAgentIds = _spanAttr(attrs, 'ttm:agent').trim().split(/\s+/).filter(Boolean);
-    const singerTag = _agentTag(pAgentIds, agents, multiAgent);
-
-    const words = [];
-    const bgLines = [];
-    let transText = '';
-    let romanText = '';
-    for (const sp of _extractSpans(match[2])) {
-      const role = _spanAttr(sp.attrs, 'ttm:role');
-      if (role.indexOf('x-translation') >= 0) {
-        transText = _spanText(sp.inner).trim();
-        if (transText) result.hasTranslation = true;
-      } else if (role.indexOf('x-roman') >= 0) {
-        romanText = _spanText(sp.inner).trim();
-        if (romanText) result.hasRoman = true;
-      } else if (role.indexOf('x-bg') >= 0) {
-        // 背景人声：内部可嵌套逐词 span 与 bg 专属翻译/音译
-        const bgBegin = _ttmlTimeToMs(_spanAttr(sp.attrs, 'begin')) || beginMs;
-        const bgEnd = _ttmlTimeToMs(_spanAttr(sp.attrs, 'end')) || endMs;
-        const bgAgentIds = _spanAttr(sp.attrs, 'ttm:agent').trim().split(/\s+/).filter(Boolean);
-        const bgSingerTag = _agentTag(bgAgentIds, agents, multiAgent);
-        const bgTag = '[bg]' + bgSingerTag;
-        const bgWords = [];
-        let bgTrans = '';
-        let bgRoman = '';
-        for (const bsp of _extractSpans(sp.inner)) {
-          const bRole = _spanAttr(bsp.attrs, 'ttm:role');
-          if (bRole.indexOf('x-translation') >= 0) {
-            bgTrans = _spanText(bsp.inner).trim();
-            if (bgTrans) result.hasTranslation = true;
-          } else if (bRole.indexOf('x-roman') >= 0) {
-            bgRoman = _spanText(bsp.inner).trim();
-            if (bgRoman) result.hasRoman = true;
-          } else {
-            const t = _gapSpaces(bsp.gapBefore) + _spanText(bsp.inner);
-            // 不 trim：词间空格可能写在 span 内或 span 之间，trim 会吞掉单词间距
-            if (t !== '') {
-              bgWords.push({
-                t: _ttmlTimeToMs(_spanAttr(bsp.attrs, 'begin')) || bgBegin,
-                text: t,
-              });
-            }
-          }
-        }
-        _trimEdgeWordSpace(bgWords);
-        if (bgWords.length > 0) {
-          bgLines.push(_wordsToLrcLine(bgBegin, bgWords, bgEnd, bgTag));
-        } else {
-          const plain = _spanText(sp.inner).trim();
-          if (plain) bgLines.push(_formatTime(bgBegin) + bgTag + plain);
-        }
-        if (bgRoman) bgLines.push(_formatTime(bgBegin) + bgTag + bgRoman);
-        if (bgTrans) bgLines.push(_formatTime(bgBegin) + bgTag + bgTrans);
-      } else {
-        // 逐词 span（无 role 或非特殊 role）；不 trim，保留 span 内/span 之间的词间空格
-        const t = _gapSpaces(sp.gapBefore) + _spanText(sp.inner);
-        if (t !== '') {
-          words.push({
-            t: _ttmlTimeToMs(_spanAttr(sp.attrs, 'begin')) ||
-              (words.length > 0 ? words[words.length - 1].t : beginMs),
-            text: t,
-          });
-        }
-      }
-    }
-
-    _trimEdgeWordSpace(words);
-
-    if (words.length > 0) {
-      outLines.push(_wordsToLrcLine(beginMs, words, endMs, singerTag));
-    } else {
-      // 无逐词信息的行：整行纯文本（剔除翻译/音译后）
-      const plain = _spanText(match[2]).trim();
-      if (plain && plain !== transText && plain !== romanText) {
-        outLines.push(_formatTime(beginMs) + singerTag + plain);
-      }
-    }
-    if (romanText) outLines.push(_formatTime(beginMs) + romanText);
-    if (transText) outLines.push(_formatTime(beginMs) + transText);
-    for (const bl of bgLines) outLines.push(bl);
-  }
-  result.lrc = outLines.join('\n');
-  return result;
 }
 
 
@@ -1384,10 +1220,17 @@ function _combineLrc(original, romaji, translation) {
   const origEntries = _parseLrc(original);
   if (origEntries.length === 0) return original;
 
+  let kanaLine = '';
+  for (const rawLine of String(original || '').split('\n')) {
+    const t = rawLine.trim();
+    if (/^\[kana:/i.test(t)) { kanaLine = t; break; }
+  }
+
   const romajiEntries = romaji ? _parseLrc(romaji) : [];
   const transEntries = translation ? _parseLrc(translation) : [];
 
   const lines = [];
+  if (kanaLine) lines.push(kanaLine);
   for (const entry of origEntries) {
     const timeMs = entry[0];
     const plainText = entry[1];
@@ -1412,6 +1255,115 @@ function _combineLrc(original, romaji, translation) {
   return lines.join('\n');
 }
 
+// ─── 同名歌词文件转换（曲库文件夹侧车歌词）────────────────────────────────────
+// 支持 TTML / YRC / QRC / KRC / SRT / ASS / LRC / TXT，统一转成增强 LRC 交给播放器。
+
+function _fractionToMs(frac) {
+  const s = String(frac || '');
+  if (!s) return 0;
+  if (s.length === 1) return parseInt(s, 10) * 100;
+  if (s.length === 2) return parseInt(s, 10) * 10;
+  return parseInt(s.slice(0, 3), 10);
+}
+
+function _stripSubtitleTags(text) {
+  return String(text || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\{\\[^}]*\}/g, '')
+    .replace(/\{[^}]*\}/g, '')
+    .replace(/\\N/gi, ' ')
+    .trim();
+}
+
+function yrcToEnhancedLrc(yrcText) {
+  return _yrcToEnhancedLrc(yrcText);
+}
+
+// .qrc 可能是明文 QRC / 普通 LRC，也可能是 QQ 加密字段（hex 或 base64）
+function qrcBufferToEnhancedLrc(buf) {
+  if (!buf || buf.length === 0) return '';
+  const text = buf.toString('utf8').replace(/^\uFEFF/, '').trim();
+  if (!text) return '';
+  if (_isQrc(text)) return _qrcToEnhancedLrc(text);
+  if (/\[\d{2}:\d{2}[.:]\d{2,3}\]/.test(text)) return text;
+  try {
+    const decoded = _decodeQqLyricField(text);
+    if (decoded) {
+      if (_isQrc(decoded)) return _qrcToEnhancedLrc(decoded);
+      if (/\[\d{2}:\d{2}[.:]\d{2,3}\]/.test(decoded)) return decoded;
+    }
+  } catch {
+  }
+  return '';
+}
+
+function krcBufferToEnhancedLrc(buf) {
+  if (!buf || buf.length === 0) return '';
+  let text = _krcDecrypt(buf);
+  if (!text || !/^\[\d+,\d+\]/m.test(text)) {
+    const asText = buf.toString('utf8');
+    if (/^\[\d+,\d+\]/m.test(asText)) text = asText;
+  }
+  if (!text) return '';
+  return _krcToEnhancedLrc(text).lrc || '';
+}
+
+function srtToEnhancedLrc(srtText) {
+  if (!srtText) return '';
+  const text = String(srtText).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const out = [];
+  for (const block of text.split(/\n{2,}/)) {
+    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0) continue;
+    let timing = null;
+    let timingIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->/);
+      if (m) {
+        timing = m;
+        timingIdx = i;
+        break;
+      }
+    }
+    if (!timing) continue;
+    const start = (
+      (parseInt(timing[1], 10) * 60 + parseInt(timing[2], 10)) * 60 +
+      parseInt(timing[3], 10)
+    ) * 1000 + _fractionToMs(timing[4]);
+    for (let i = timingIdx + 1; i < lines.length; i++) {
+      const content = _stripSubtitleTags(lines[i]);
+      if (content) out.push(_formatTime(start) + content);
+    }
+  }
+  return out.join('\n');
+}
+
+function _assTimeToMs(str) {
+  const m = String(str || '').trim().match(/^(\d+):(\d{2}):(\d{2})[.:](\d{1,3})$/);
+  if (!m) return 0;
+  return (
+    (parseInt(m[1], 10) * 60 + parseInt(m[2], 10)) * 60 + parseInt(m[3], 10)
+  ) * 1000 + _fractionToMs(m[4]);
+}
+
+function assToEnhancedLrc(assText) {
+  if (!assText) return '';
+  const text = String(assText).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const out = [];
+  for (const line of text.split('\n')) {
+    // Dialogue: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+    const m = line.match(
+      /^\s*Dialogue:\s*([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),(.*)$/
+    );
+    if (!m) continue;
+    const start = _assTimeToMs(m[2]);
+    const content = _stripSubtitleTags(m[10]);
+    if (content) out.push(_formatTime(start) + content);
+  }
+  return out.join('\n');
+}
+
 module.exports = {
   search,
   fetchLyrics,
@@ -1426,4 +1378,9 @@ module.exports = {
   searchAMLldb,
   fetchAMLldbLyrics,
   ttmlToEnhancedLrc: _ttmlToEnhancedLrc,
+  yrcToEnhancedLrc,
+  qrcBufferToEnhancedLrc,
+  krcBufferToEnhancedLrc,
+  srtToEnhancedLrc,
+  assToEnhancedLrc,
 };

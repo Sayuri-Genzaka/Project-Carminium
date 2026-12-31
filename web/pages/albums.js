@@ -12,11 +12,19 @@
 
   let _vl = null;
   let _albumCoverObserver = null;
+  let _sortDocClickHandler = null;
 
-  // 离开页面时释放虚拟列表与懒加载观察器，避免离屏卡片和封面引用常驻。
+  // 离开页面时释放虚拟列表、懒加载观察器与下拉菜单的文档级监听，
+  // 避免旧页面的卡片/菜单被闭包强引用在内存里。
   page.releaseMemory = function () {
     if (_vl) { _vl.destroy(); _vl = null; }
     _resetAlbumCoverObserver();
+    if (_sortDocClickHandler) {
+      document.removeEventListener('click', _sortDocClickHandler);
+      _sortDocClickHandler = null;
+    }
+    _currentAlbum = null;
+    _likeBtnEl = null;
   };
 
   // Album cards can be numerous. Keep cover URLs out of <img src> until the
@@ -116,14 +124,20 @@
     return null;
   }
 
-  /** 卡片/详情里那一行艺人：多艺人时主艺人 + 「等 N 位」。 */
+  /** 卡片/详情里那一行艺人：多艺人时主艺人 + 「等 N 位」；N 只算主艺人署名之外的艺人。 */
+  function _extraArtistCount(album, names) {
+    if (typeof album.extra_artist_count === 'number') return album.extra_artist_count;
+    return Math.max(0, (names ? names.length : 1) - 1);
+  }
+
   function _artistLabel(album) {
     var names = (album.album_artists && album.album_artists.length)
       ? album.album_artists
       : [album.album_artist];
     var primary = album.album_artist || names[0];
-    if (names.length > 1) {
-      return App.i18n.t('albums.multiArtist', { artist: primary, count: names.length, more: names.length - 1 });
+    var extra = _extraArtistCount(album, names);
+    if (extra > 0) {
+      return App.i18n.t('albums.multiArtist', { artist: primary, more: extra, count: extra + 1 });
     }
     return primary;
   }
@@ -257,11 +271,13 @@
       });
     });
 
-    document.addEventListener('click', function (e) {
+    if (_sortDocClickHandler) document.removeEventListener('click', _sortDocClickHandler);
+    _sortDocClickHandler = function (e) {
       if (!select.contains(e.target)) {
         closeMenu();
       }
-    });
+    };
+    document.addEventListener('click', _sortDocClickHandler);
   }
 
   function _sortAlbums(list) {
@@ -470,8 +486,11 @@
     const artistKnown = !!albumArtist &&
       (App.state.allArtists || []).some(function (a) { return a.name === albumArtist; });
     const artistCount = (album.album_artists && album.album_artists.length) || 1;
-    const moreHtml = artistCount > 1
-      ? '<span class="detail-byline-more">' + App.i18n.t('albums.andMoreArtists', { count: artistCount, more: artistCount - 1 }) + '</span>'
+    const extraArtists = typeof album.extra_artist_count === 'number'
+      ? album.extra_artist_count
+      : Math.max(0, artistCount - 1);
+    const moreHtml = extraArtists > 0
+      ? '<span class="detail-byline-more">' + App.i18n.t('albums.andMoreArtists', { count: extraArtists + 1, more: extraArtists }) + '</span>'
       : '';
     const artistHtml = !albumArtist ? '' :
       (artistKnown
@@ -507,7 +526,7 @@
 
     if (App.i18n && App.i18n.applyToDOM) App.i18n.applyToDOM(container);
 
-    const coverUrl = album.cover_track_id ? window.coverUrl(album.cover_track_id, 512) : null;
+    const coverUrl = album.cover_track_id ? window.coverUrl(album.cover_track_id, 384) : null;
     const blurEl = document.getElementById('detail-cover-blur');
     const mainEl = document.getElementById('detail-cover-main');
     const shapes = document.querySelectorAll('.detail-cover-shape');

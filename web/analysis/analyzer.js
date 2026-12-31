@@ -17,7 +17,7 @@
     RHY = require('./rhythm.js');
   }
 
-  var PROFILE_VERSION = 5;
+  var PROFILE_VERSION = 7;
   var MEL = FE.MEL_BANDS;
 
   /* 分析上限：超过 20 分钟只解前 20 分钟（electron/analysis_worker.js 的 -t）。
@@ -113,49 +113,109 @@
   var CHROMA_HOP_SEC = 4;
 
   function r2(v) { return Math.round(v * 100) / 100; }
+  function numLocal(v, fallback) { return (typeof v === 'number' && isFinite(v)) ? v : fallback; }
 
-  function buildSecondFrames(frames) {
+  function melBandForHz(hz) {
+    var hz2mel = FE._internals.hz2mel;
+    var lo = hz2mel(30), hi = hz2mel(10000);
+    return Math.max(0, Math.min(MEL - 1, Math.round((hz2mel(hz) - lo) / Math.max(1e-6, hi - lo) * (MEL - 1))));
+  }
+
+  function buildSecondFrames(frames, key) {
     var fps = frames.fps;
     var rows = Math.max(1, Math.floor(frames.count / fps));
     var rmsDb = new Array(rows);
     var flux = new Array(rows);
     var centroid = new Array(rows);
     var vocal = new Array(rows);
+    var vocalFlat = new Array(rows);
+    var vocalMod = new Array(rows);
     var lowRatio = new Array(rows);
+    var highRatio = new Array(rows);
     var transient = new Array(rows);
     var onsetCounts = new Array(rows).fill(0);
     var fluxSorted = Array.prototype.slice.call(frames.flux).sort(function (a, b) { return a - b; });
     var fluxP75 = fluxSorted[Math.floor(fluxSorted.length * 0.75)] || 0;
     var fluxScale = Math.max(1e-6, fluxSorted[Math.floor(fluxSorted.length * 0.95)] || 1);
+    var highFrom = melBandForHz(2500);
+    var midFrom = melBandForHz(300), midTo = melBandForHz(3400);
+    var midBandCount = Math.max(1, midTo - midFrom + 1);
 
     for (var r = 0; r < rows; r++) {
       var from = Math.floor(r * fps);
       var to = Math.min(frames.count, Math.floor((r + 1) * fps));
       var e = 0, fl = 0, ce = 0, vo = 0, lo = 0, c2 = 0;
+      var hiLin = 0, allLin = 0, modSum = 0, modN = 0;
       for (var f = from; f < to; f++) {
         e += frames.rms[f] * frames.rms[f];
         fl += frames.flux[f];
         ce += frames.centroid[f];
         var gate = Math.min(1, frames.rms[f] / 0.05);
         vo += frames.flatness[f] * gate;
-        // frontend 在每个 STFT 帧已经算好线性低频占比；旧缓存/外部帧缺字段时跳过该项。
         if (frames.lowRatio) lo += frames.lowRatio[f] || 0;
-        // 局部峰 + 全曲上分位阈值：衡量每秒显著瞬态数量，避免把持续噪声当鼓点。
         if (f > 0 && f + 1 < frames.count && frames.flux[f] >= fluxP75 &&
             frames.flux[f] >= frames.flux[f - 1] && frames.flux[f] > frames.flux[f + 1] &&
             frames.rms[f] > 0.005) onsetCounts[r]++;
+        if ((f - from) % 4 === 0) {
+          var base = f * MEL, hSum = 0, aSum = 0;
+          for (var b = 0; b < MEL; b++) {
+            var lin = Math.expm1(Math.max(0, frames.mel[base + b]));
+            aSum += lin;
+            if (b >= highFrom) hSum += lin;
+          }
+          hiLin += hSum; allLin += aSum;
+        }
+        if ((f - from) % 2 === 0 && f >= 2) {
+          var mNow = f * MEL, mPrev = (f - 2) * MEL, md = 0;
+          for (var mb = midFrom; mb <= midTo; mb++) {
+            md += Math.abs((frames.mel[mNow + mb] || 0) - (frames.mel[mPrev + mb] || 0));
+          }
+          modSum += md / midBandCount * gate; modN++;
+        }
         c2++;
       }
       c2 = c2 || 1;
       rmsDb[r] = r2(20 * Math.log10(Math.max(1e-6, Math.sqrt(e / c2))));
       flux[r] = r2(fl / c2);
       centroid[r] = Math.round(ce / c2);
-      vocal[r] = r2(Math.min(1, vo / c2));
+      vocalFlat[r] = vo / c2;
+      vocalMod[r] = modN ? modSum / modN : 0;
       lowRatio[r] = r2(lo / c2);
+      highRatio[r] = allLin > 1e-9 ? r2(hiLin / allLin) : 0;
       transient[r] = r2(Math.min(1, onsetCounts[r] / 8) * Math.min(1, fluxScale / Math.max(1e-6, fluxP75) / 4));
     }
 
-    var cRows = Math.max(1, Math.ceil(rows / CHROMA_HOP_SEC));    var chroma = new Array(cRows * 12);
+    // 人声代理：中频谱峰度 + 中频共振峰变化率（音节调制的粗略代理，非 VAD）。
+    // 只用本曲内部相对分位归一化，供规划器判断"相对更空/更满"并给出有限置信度。
+    var sortedM = vocalMod.slice().sort(function (a, b) { return a - b; });
+    var modScale = Math.max(1e-4, sortedM[Math.floor(sortedM.length * 0.9)] || 1e-4);
+    for (var vj = 0; vj < rows; vj++) {
+      vocal[vj] = Math.min(1, vocalFlat[vj] * 0.62 + Math.min(1, vocalMod[vj] / modScale) * 0.38);
+    }
+    var sortedV = vocal.slice().sort(function (a, b) { return a - b; });
+    var vLo = sortedV[Math.floor(sortedV.length * 0.2)] || 0;
+    var vHi = sortedV[Math.floor(sortedV.length * 0.8)] || 0;
+    var span = Math.max(0.02, vHi - vLo);
+    for (var vi = 0; vi < rows; vi++) {
+      vocal[vi] = Math.round(Math.max(0, Math.min(1, (vocal[vi] - vLo) / span)) * 100) / 100;
+    }
+
+    // 情绪色彩代理（0..1）：调式明暗、相对频谱亮度与能量水平共同决定，
+    // 只用于比较两首歌的走向是否突兀，不代表歌词语义。
+    var sortedDb = rmsDb.slice().sort(function (a, b) { return a - b; });
+    var sortedCe = centroid.slice().sort(function (a, b) { return a - b; });
+    var medDb = sortedDb[Math.floor(sortedDb.length * 0.5)] || -20;
+    var medCe = sortedCe[Math.floor(sortedCe.length * 0.5)] || 1500;
+    var modeBias = key && key.mode === 'minor' ? -0.11 : (key && key.mode === 'major' ? 0.10 : 0);
+    var valence = new Array(rows);
+    for (var vi2 = 0; vi2 < rows; vi2++) {
+      var brightTerm = Math.tanh((centroid[vi2] - medCe) / 950);
+      var levelTerm = (rmsDb[vi2] - medDb) / 9;
+      valence[vi2] = r2(Math.max(0, Math.min(1, 0.5 + modeBias + 0.20 * brightTerm + 0.16 * levelTerm)));
+    }
+
+    var cRows = Math.max(1, Math.ceil(rows / CHROMA_HOP_SEC));
+    var chroma = new Array(cRows * 12);
     for (var cr = 0; cr < cRows; cr++) {
       var f0 = Math.floor(cr * CHROMA_HOP_SEC * fps);
       var f1 = Math.min(frames.count, Math.floor((cr + 1) * CHROMA_HOP_SEC * fps));
@@ -168,17 +228,6 @@
       for (var w = 0; w < 12; w++) chroma[cr * 12 + w] = mx > 0 ? r2(ch[w] / mx) : 0;
     }
 
-    // 人声代理归一化：这个指标本质是"中频非平坦度"，它会对任何有调音乐都变高。
-    // 因此只用**相对**信息：本曲内部的低分位=伴奏段，高分位=人声/主奏段。
-    // 规划器需要的是"这段比本曲平均水平更空吗"，绝对阈值没有意义。
-    var sortedV = vocal.slice().sort(function (a, b) { return a - b; });
-    var vLo = sortedV[Math.floor(sortedV.length * 0.2)] || 0;
-    var vHi = sortedV[Math.floor(sortedV.length * 0.8)] || 0;
-    var span = Math.max(0.02, vHi - vLo);
-    for (var vi = 0; vi < rows; vi++) {
-      vocal[vi] = Math.round(Math.max(0, Math.min(1, (vocal[vi] - vLo) / span)) * 100) / 100;
-    }
-
     return {
       hopMs: 1000,
       chromaHopMs: CHROMA_HOP_SEC * 1000,
@@ -188,8 +237,10 @@
       centroid: centroid,
       vocal: vocal,
       lowRatio: lowRatio,
+      highRatio: highRatio,
+      valence: valence,
       transient: transient,
-      vocalRange: Math.round((vHi - vLo) * 100) / 100,
+      vocalRange: r2(vHi - vLo),
       chroma: chroma,
     };
   }
@@ -395,6 +446,7 @@
     }
     bounds.push(n);
 
+    var beatShiftMs = 3 * (frames.hopMs || 0);  // 与 rhythm.refineBeatTimesMs 的 onset 帧偏移一致
     var segs = [];
     var energies = [];
     for (var s = 0; s < bounds.length - 1; s++) {
@@ -403,8 +455,8 @@
       energies.push(e);
       segs.push({
         startBeat: a, endBeat: b,
-        startMs: Math.round(beatFrames[a] * frames.hopMs),
-        endMs: b < beatFrames.length ? Math.round(beatFrames[b] * frames.hopMs) : Math.round(durationMs),
+        startMs: Math.round(beatFrames[a] * frames.hopMs + beatShiftMs),
+        endMs: b < beatFrames.length ? Math.round(beatFrames[b] * frames.hopMs + beatShiftMs) : Math.round(durationMs),
         energy: Math.round(e * 1000) / 1000,
       });
     }
@@ -413,141 +465,212 @@
     var p75 = sorted[Math.floor(sorted.length * 0.75)] || 0;
 
     var median = sorted[Math.floor(sorted.length * 0.5)] || 0;
+
+    // 段落特征向量用于重复段聚类：反复出现的相似高能量段更可能是副歌而非一次性主歌。
+    var segVecs = [];
+    for (var sv = 0; sv < segs.length; sv++) {
+      var vec = new Float64Array(16), vc = 0;
+      for (var bi = segs[sv].startBeat; bi < Math.min(nb, segs[sv].endBeat); bi++) {
+        if (!rows[bi]) continue;
+        for (var vd = 0; vd < 16; vd++) vec[vd] += rows[bi][vd];
+        vc++;
+      }
+      var vn = 0;
+      for (var vd2 = 0; vd2 < 16; vd2++) { vec[vd2] /= (vc || 1); vn += vec[vd2] * vec[vd2]; }
+      vn = Math.sqrt(vn) || 1;
+      for (var vd3 = 0; vd3 < 16; vd3++) vec[vd3] /= vn;
+      segVecs.push(vec);
+    }
+    function segSim(i, j) {
+      var u = segVecs[i], v = segVecs[j], dot = 0;
+      if (!u || !v) return 0;
+      for (var q = 0; q < 16; q++) dot += u[q] * v[q];
+      return dot;
+    }
+    var bpbSeg = meter.beatsPerBar || 4;
     for (var t = 0; t < segs.length; t++) {
       var sg = segs[t];
       var isFirst = t === 0, isLast = t === segs.length - 1;
-      if (segs.length >= 2 && isFirst && sg.energy <= median) sg.type = 'intro';
-      else if (segs.length >= 2 && isLast && sg.energy <= median) sg.type = 'outro';
-      else if (sg.energy >= p75) sg.type = 'chorus';
-      else if (sg.energy <= p25 && segs.length > 2) sg.type = 'breakdown';
-      else sg.type = 'verse';
       var beatsInSeg = sg.endBeat - sg.startBeat;
-      sg.confidence = Math.min(1, 0.3 + (segs.length >= 3 ? 0.25 : 0) + (sg.type !== 'verse' ? 0.2 : 0) + (beatsInSeg >= 8 ? 0.15 : 0));
+      var barsInSeg = beatsInSeg / bpbSeg;
+      var repeats = 0, maxNeighborSim = 0;
+      for (var j = 0; j < segs.length; j++) {
+        if (j === t) continue;
+        var sim = segSim(t, j);
+        if (sim >= 0.93 && Math.abs(energies[j] - energies[t]) <= Math.max(0.025, median * 0.35)) repeats++;
+        if (j === t - 1 || j === t + 1) maxNeighborSim = Math.max(maxNeighborSim, sim);
+      }
+      var highRepeat = repeats >= 1 && sg.energy >= median * 0.96;
+      if (segs.length >= 2 && isFirst) {
+        sg.type = (sg.energy <= median * 1.12 || energies[1] > sg.energy * 1.14) ? 'intro'
+          : (highRepeat ? 'chorus' : 'verse');
+      } else if (segs.length >= 2 && isLast) {
+        sg.type = (sg.energy <= median * 1.05 || (sg.startMs >= durationMs * 0.80 && (sg.endMs - sg.startMs) < 32000))
+          ? 'outro' : (highRepeat ? 'chorus' : 'verse');
+      } else if (sg.energy <= Math.min(p25, median * 0.88) && segs.length > 2) {
+        sg.type = 'breakdown';
+      } else if (highRepeat || sg.energy >= p75) {
+        sg.type = (repeats === 0 && segs.length >= 6 && barsInSeg <= 12 && maxNeighborSim < 0.88)
+          ? 'bridge' : 'chorus';
+      } else {
+        sg.type = 'verse';
+      }
+      sg.role = sg.type;
+      sg.energyDb = r2(20 * Math.log10(Math.max(1e-5, sg.energy)));
+      sg.confidence = Math.min(1, 0.30 + (segs.length >= 3 ? 0.22 : 0) +
+        (repeats > 0 ? 0.16 : 0) + (sg.type !== 'verse' ? 0.1 : 0) +
+        (beatsInSeg >= 16 ? 0.16 : (beatsInSeg >= 8 ? 0.08 : 0)));
     }
 
     return {
       segments: segs,
       noveltyPeaksMs: peaks.map(function (i2) {
-        return Math.round(beatFrames[Math.min(beatFrames.length - 1, i2)] * frames.hopMs);
+        return Math.round(beatFrames[Math.min(beatFrames.length - 1, i2)] * frames.hopMs + beatShiftMs);
       }),
     };
   }
 
-  /* ---------------- 混音点候选池 ---------------- */
+  /* ---------------- 全曲混音点候选池 ----------------
+   * 不再把退出点锁死在最后 60s、入点锁死在前 75s：在所有小节头生成候选并附上
+   * 所属段落角色与乐句内位置，交给规划器按 linkType 与完整性挑选。 */
   function buildMixPoints(profile) {
     var beats = profile.beats;
-    var times = beats.timesMs;
+    var times = beats.timesMs || [];
     var n = times.length;
     var durationMs = profile.durationMs;
     var frames = profile.frames;
     var bpb = beats.beatsPerBar || 4;
-    var phrase = beats.phraseBeats || 8;
+    var meterPhase = beats.meterPhase || 0;
+    var phrase = Math.max(bpb * 2, Math.round((beats.phraseBeats || bpb * 4) / bpb) * bpb);
     var segments = profile.segments || [];
     var beatGaps = [];
-    for (var bg = 1; bg < times.length; bg++) beatGaps.push(times[bg] - times[bg - 1]);
+    for (var bg = 1; bg < times.length; bg++) {
+      var gap = times[bg] - times[bg - 1];
+      if (gap > 150 && gap < 2000) beatGaps.push(gap);
+    }
     beatGaps.sort(function (x, y) { return x - y; });
-    var phraseMs = (beatGaps[beatGaps.length >> 1] || 500) * phrase;
+    var beatMs = beatGaps[beatGaps.length >> 1] || 500;
+    var barMs = beatMs * bpb;
+    var phraseMs = beatMs * phrase;
+    var headSilence = profile.edges && profile.edges.headKnown ? (profile.edges.headSilenceMs || 0) : 0;
 
+    function clampIdx(i) { return Math.max(0, Math.min(frames.count - 1, i)); }
     function energyAt(ms) {
-      var i = Math.max(0, Math.min(frames.count - 1, Math.round(ms / frames.hopMs)));
-      return frames.rmsDb[i];
+      return frames.rmsDb[clampIdx(Math.round(ms / frames.hopMs))];
     }
-    function segmentStartNear(ms) {
-      for (var s = 1; s < segments.length; s++) {
-        if (Math.abs(segments[s].startMs - ms) <= Math.min(1500, phraseMs * 0.25)) return segments[s].type;
-      }
-      return null;
-    }
-    function vocalAt(ms, spanMs) {
-      var a = Math.max(0, Math.round((ms - (spanMs || 2000)) / frames.hopMs));
-      var b = Math.min(frames.count - 1, Math.round((ms + (spanMs || 2000)) / frames.hopMs));
+    function vocalAt(ms, beforeMs, afterMs) {
+      var a = clampIdx(Math.round((ms - beforeMs) / frames.hopMs));
+      var b = clampIdx(Math.round((ms + afterMs) / frames.hopMs));
       var s = 0, c = 0;
       for (var i = a; i <= b; i++) { s += frames.vocal[i]; c++; }
-      return c ? s / c : 0;
+      return c ? s / c : 0.5;
+    }
+    function segmentAt(ms) {
+      for (var s = 0; s < segments.length; s++) {
+        if (ms >= segments[s].startMs && ms < segments[s].endMs) return { seg: segments[s], index: s };
+      }
+      return { seg: null, index: -1 };
+    }
+    function isDownIdx(i) { return ((i - meterPhase) % bpb + bpb) % bpb === 0; }
+    function isPhraseIdx(i) {
+      return isDownIdx(i) && ((i - meterPhase) % phrase + phrase) % phrase === 0;
+    }
+    function decorate(i, side) {
+      var t = times[i];
+      var info = segmentAt(t + 1);
+      var seg = info.seg;
+      var isDown = isDownIdx(i), isPhrase = isPhraseIdx(i);
+      var atSectionStart = !!(seg && Math.abs(i - seg.startBeat) <= 1);
+      var barsFromStart = seg ? (i - seg.startBeat) / bpb : i / bpb;
+      var barsToEnd = seg ? Math.max(0, (seg.endBeat - i) / bpb) : null;
+      var e = energyAt(t);
+      var v = vocalAt(t, 1200, 1800);
+      var phraseBarPos = Math.floor(((i - meterPhase) % phrase + phrase) % phrase / bpb);
+      return {
+        tMs: Math.round(t * 10) / 10,
+        beatIndex: i, isDownbeat: isDown, isPhrase: isPhrase,
+        meterPhase: meterPhase, phraseBeats: phrase,
+        energyDb: Math.round(e * 10) / 10,
+        vocalGap: Math.round((1 - Math.min(1, v)) * 100) / 100,
+        vocal: Math.round(v * 100) / 100,
+        sectionType: seg ? (seg.type || 'unknown') : null,
+        sectionStartMs: seg ? seg.startMs : null,
+        sectionEndMs: seg ? seg.endMs : null,
+        segmentIndex: info.index,
+        isSectionStart: atSectionStart,
+        barsFromSectionStart: Math.round(barsFromStart * 100) / 100,
+        barsToSectionEnd: barsToEnd === null ? null : Math.round(barsToEnd * 100) / 100,
+        phraseBarPos: phraseBarPos,
+        phraseBars: Math.round(phrase / bpb),
+        barMs: Math.round(barMs * 10) / 10,
+        side: side,
+      };
     }
 
-    var exits = [];
-    var entries = [];
+    function selectDiverse(list, maxCount) {
+      list.sort(function (a, b) { return b.score - a.score || a.tMs - b.tMs; });
+      var picked = [], perSeg = {};
+      for (var i = 0; i < list.length && picked.length < maxCount; i++) {
+        var p = list[i], sg = p.segmentIndex;
+        if (sg < 0) { if (picked.length < 8) picked.push(p); continue; }
+        var prevTimes = perSeg[sg] || [];
+        var ok = true;
+        for (var j = 0; j < prevTimes.length; j++) {
+          if (Math.abs(prevTimes[j] - p.tMs) < phraseMs * 0.72) { ok = false; break; }
+        }
+        if (!ok) continue;
+        if (!perSeg[sg]) perSeg[sg] = [];
+        perSeg[sg].push(p.tMs);
+        picked.push(p);
+      }
+      picked.sort(function (a, b) { return a.tMs - b.tMs; });
+      return picked;
+    }
 
-    // 退出点：乐句头（A 尾段） + 段落边界 + 能量下降 + 静音起点
-    var tailFrom = Math.max(0, durationMs - 60000);
+    var exits = [], entries = [];
     for (var i = 0; i < n; i++) {
       var t = times[i];
-      if (t < tailFrom || t > durationMs - 1500) continue;
-      var isDown = ((i - beats.meterPhase) % bpb + bpb) % bpb === 0;
-      var isPhrase = ((i - beats.meterPhase) % phrase + phrase) % phrase === 0;
-      var e = energyAt(t);
-      var ePrev = energyAt(t - 4000);
-      var delta = e - ePrev;
-      var v = vocalAt(t, 1500);
-      var type = null, score = 0;
-      if (isPhrase && isDown) { type = 'phrase'; score = 0.55; }
-      else if (isDown) { type = 'bar'; score = 0.35; }
-      if (delta <= -2.5) { type = 'drop'; score = Math.max(score, 0.5 + Math.min(0.3, -delta / 20)); }
-      if (v < 0.12 && e < -30) { type = 'silence'; score = Math.max(score, 0.6); }
-      // 低中频密度窗口是独立的候选证据；它不是 VAD，只在有节拍锚点时加入。
-      if (!type && isDown && v < 0.22 && e > -38) { type = 'low-vocal'; score = 0.42; }
-      var exitSeg = segmentStartNear(t);
-      if (!type && exitSeg && isDown) { type = 'segment'; score = 0.46; }
-      if (!type) continue;
-      score += Math.min(0.2, Math.max(0, -delta) / 30);
-      score += (1 - Math.min(1, v)) * 0.15;
-      // 越靠近真尾奏越优先（但不要在最后 1.5s）
-      var tailBias = Math.min(0.15, (t - tailFrom) / 60000 * 0.15);
-
-      // 小节头吸附：'drop'/'silence' 候选是能量事件，未必落在拍上；
-      // 但节拍匹配的淡变必须在拍上开始，否则整段是"半拍错位"。
-      var snapIdx = i;
-      if (!isDown) {
-        var toDown = ((i - beats.meterPhase) % bpb + bpb) % bpb;
-        var shift = toDown <= bpb / 2 ? -toDown : (bpb - toDown);
-        snapIdx = Math.max(0, Math.min(n - 1, i + shift));
-        isDown = true;
-        isPhrase = ((snapIdx - beats.meterPhase) % phrase + phrase) % phrase === 0;
-        t = times[snapIdx];
+      if (!isDownIdx(i) || t > durationMs - 1200) continue;
+      if (t >= 0 && t >= durationMs * 0.01) {
+        var ep = decorate(i, 'exit');
+        var v = ep.vocal, delta = energyAt(t + 2000) - energyAt(t - 2000);
+        ep.energyDelta = Math.round(delta * 10) / 10;
+        var isOutro = ep.sectionType === 'outro';
+        var score = ep.isPhrase ? 0.62 : 0.38;
+        if (ep.sectionType === 'breakdown' && ep.isSectionStart) score = Math.max(score, 0.62);
+        if (isOutro) score = Math.max(score, ep.isSectionStart ? 0.68 : (ep.isPhrase ? 0.63 : 0.52));
+        if (ep.barsToSectionEnd !== null && ep.barsToSectionEnd <= 2 && ep.barsToSectionEnd > 0) score += 0.10;
+        if (v < 0.12 && ep.energyDb < -34) { ep.type = 'silence'; score = Math.max(score, 0.62); }
+        else if (delta <= -3) { ep.type = 'drop'; score = Math.max(score, 0.58 + Math.min(0.14, -delta / 60)); }
+        else if (ep.isSectionStart || (ep.barsToSectionEnd !== null && ep.barsToSectionEnd <= 2)) ep.type = 'segment';
+        else if (ep.isPhrase) ep.type = 'phrase';
+        else if (v < 0.22) ep.type = 'low-vocal';
+        else ep.type = 'bar';
+        score += (1 - v) * 0.12;
+        // 切在某段开头第一小节之后又不在小节/乐句完成位：容易砍掉刚进来的主歌/副歌。
+        if (!ep.isPhrase && ep.barsFromSectionStart > 0.5 && ep.barsFromSectionStart < ep.phraseBars &&
+            ep.barsToSectionEnd !== null && ep.barsToSectionEnd > 1) score -= 0.12;
+        ep.score = Math.round(Math.max(0, Math.min(1, score)) * 1000) / 1000;
+        exits.push(ep);
       }
-
-      exits.push({
-        tMs: Math.round(t), type: type, score: Math.round(Math.min(1, score + tailBias) * 1000) / 1000,
-        energyDb: Math.round(e * 10) / 10, energyDelta: Math.round(delta * 10) / 10,
-        vocalGap: Math.round((1 - Math.min(1, v)) * 100) / 100,
-        segmentBoundary: exitSeg || null,
-        beatIndex: snapIdx, isDownbeat: isDown, isPhrase: isPhrase,
-      });
+      var te = times[i];
+      if (!isDownIdx(i) || te + 250 < headSilence || te > Math.min(durationMs - 6000, durationMs * 0.88)) continue;
+      var np = decorate(i, 'entry');
+      var rise = energyAt(te + 4000) - energyAt(te);
+      np.energyRise = Math.round(rise * 10) / 10;
+      var scoreE = np.isSectionStart ? 0.68 : (np.isPhrase ? 0.57 : 0.37);
+      if (np.sectionType === 'intro' && np.isSectionStart) scoreE = 0.64;
+      scoreE += Math.min(0.10, Math.max(0, rise) / 40);
+      scoreE += (1 - np.vocal) * 0.10;
+      np.type = np.isSectionStart ? 'segment' : (np.isPhrase ? 'phrase' : 'bar');
+      np.score = Math.round(Math.max(0, Math.min(1, scoreE)) * 1000) / 1000;
+      entries.push(np);
     }
-    exits.sort(function (a, b) { return b.score - a.score; });
-    exits = exits.slice(0, 24).sort(function (a, b) { return a.tMs - b.tMs; });
 
-    // 进入点：B 前 75s 内的小节头 / 乐句头，偏好低人声与能量上升
-    var headTo = Math.min(durationMs - 1000, 75000);
-    for (var j = 0; j < n; j++) {
-      var tj = times[j];
-      if (tj > headTo) break;
-      var jDown = ((j - beats.meterPhase) % bpb + bpb) % bpb === 0;
-      var jPhrase = ((j - beats.meterPhase) % phrase + phrase) % phrase === 0;
-      if (!jDown) continue;
-      var e2 = energyAt(tj);
-      var rise = energyAt(tj + 4000) - e2;
-      var v2 = vocalAt(tj, 1500);
-      var score2 = jPhrase ? 0.6 : 0.4;
-      score2 += Math.min(0.2, Math.max(0, rise) / 15);
-      score2 += (1 - Math.min(1, v2)) * 0.2;
-      if (e2 < -42) score2 -= 0.15;
-      var entrySeg = segmentStartNear(tj);
-      if (entrySeg) score2 += 0.08;
-      entries.push({
-        tMs: Math.round(tj), type: entrySeg ? 'segment' : (jPhrase ? 'phrase' : 'bar'),
-        score: Math.round(Math.max(0, Math.min(1, score2)) * 1000) / 1000,
-        energyDb: Math.round(e2 * 10) / 10, energyRise: Math.round(rise * 10) / 10,
-        vocalGap: Math.round((1 - Math.min(1, v2)) * 100) / 100,
-        segmentBoundary: entrySeg || null,
-        beatIndex: j, isDownbeat: true, isPhrase: jPhrase,
-      });
-    }
-    entries.sort(function (a, b) { return b.score - a.score; });
-    entries = entries.slice(0, 24).sort(function (a, b) { return a.tMs - b.tMs; });
-
-    return { exits: exits, entries: entries };
+    return {
+      exits: selectDiverse(exits, 40),
+      entries: selectDiverse(entries, 40),
+    };
   }
 
   /* ---------------- 组装 profile ---------------- */
@@ -555,9 +678,11 @@
     var t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     var rhythm = RHY.analyze(frames);
     var key = estimateKey(frames);
-    var seconds = buildSecondFrames(frames);
+    var seconds = buildSecondFrames(frames, key);
 
-    var beatTimesMs = Array.prototype.slice.call(RHY.framesToMs(rhythm.beatFrames, frames.hopMs));
+    var beatTimesMs = RHY.refineBeatTimesMs
+      ? RHY.refineBeatTimesMs(rhythm.onset, rhythm.beatFrames, frames.hopMs)
+      : Array.prototype.slice.call(RHY.framesToMs(rhythm.beatFrames, frames.hopMs));
     var strengths = rhythm.beatStrengths.map(function (v) { return Math.round(v * 1000) / 1000; });
     var downbeats = [];
     var bpb = rhythm.meter.beatsPerBar || 4;
@@ -566,9 +691,30 @@
     var durationMs = meta.durationMs || Math.round(frames.durationSec * 1000);
     var struct = detectSegments(frames, rhythm.beatFrames, rhythm.meter, rhythm.phrase.beats, durationMs);
 
-    // 人声总判断：1Hz vocal 的高分位
-    var vsorted = Array.prototype.slice.call(seconds.vocal).sort(function (a, b) { return a - b; });
-    var vHigh = vsorted[Math.floor(vsorted.length * 0.9)] || 0;
+    var vocalConfidence = Math.max(0.2, Math.min(0.62, 0.22 + (seconds.vocalRange || 0) * 0.48));
+    var dbSorted = seconds.rmsDb.slice().sort(function (a, b) { return a - b; });
+    var p90Db = dbSorted[Math.floor(dbSorted.length * 0.9)] || -18;
+    var p20Db = dbSorted[Math.floor(dbSorted.length * 0.2)] || -30;
+    var meanDb = 0, trMean = 0, loMean = 0, hiMean = 0, valMean = 0, ceMean = 0, stN = 0;
+    for (var mi = 0; mi < seconds.rmsDb.length; mi++) {
+      meanDb += Math.pow(10, seconds.rmsDb[mi] / 10);
+      trMean += seconds.transient[mi] || 0;
+      loMean += seconds.lowRatio[mi] || 0;
+      hiMean += seconds.highRatio ? (seconds.highRatio[mi] || 0) : 0.12;
+      valMean += seconds.valence ? seconds.valence[mi] : 0.5;
+      ceMean += seconds.centroid[mi] || 1500;
+      stN++;
+    }
+    stN = stN || 1;
+    meanDb = meanDb / stN;
+    var integratedDb = r2(10 * Math.log10(Math.max(1e-9, meanDb)));
+    var arousal = Math.max(0, Math.min(1,
+      0.38 * Math.max(0, Math.min(1, ((rhythm.bpm || 120) - 70) / 90)) +
+      0.37 * Math.max(0, Math.min(1, (integratedDb + 26) / 18)) +
+      0.25 * trMean / stN));
+    var tempoConf = numLocal(rhythm.confidence, 0.3), beatConf = numLocal(rhythm.meter.confidence, 0.3);
+    var transientConfidence = Math.max(0.3, Math.min(0.85, 0.3 + (seconds.transient.length ?
+      (seconds.transient.slice().sort(function (a, b) { return a - b; })[Math.floor(seconds.transient.length * 0.9)] || 0) : 0) * 0.6));
 
     var profile = {
       v: PROFILE_VERSION,
@@ -613,12 +759,25 @@
       segments: struct.segments,
       noveltyPeaksMs: struct.noveltyPeaksMs,
       key: key,
+      loudness: {
+        integratedDb: integratedDb,
+        loudnessRangeDb: r2(p90Db - p20Db),
+        dynamicConfidence: 0.85,
+      },
+      emotion: {
+        valence: r2(valMean / stN),
+        arousal: r2(arousal),
+        warmth: r2(Math.max(0, Math.min(1, 0.5 + (loMean / stN - hiMean / stN) * 1.2))),
+        brightness: Math.round(ceMean / stN),
+        energyDb: integratedDb,
+        confidence: r2(Math.min(0.85, 0.4 + key.confidence * 0.3 + tempoConf * 0.1)),
+      },
       flags: {
-        // 注意：这里没有真正的人声检测（未引入 VAD 模型）。
-        // vocalDynamic 只表示"中频带密度在本曲内部有对比明显的段落"，
-        // 用于判断"有没有可用的器乐空隙"，不是"有没有人声"。
-        vocalDynamic: (seconds.vocalRange || 0) > 0.45,
-        vocalConfidence: 0.3,
+        // 相对人声代理（非 VAD）：vocalConfidence 随本曲对比度变化，规划器据此限权。
+        vocalDynamic: (seconds.vocalRange || 0) > 0.42,
+        vocalConfidence: r2(vocalConfidence),
+        transientConfidence: r2(transientConfidence),
+        beatConfidence: r2(beatConf),
         lowConfidence: rhythm.confidence < 0.35,
         isDjMix: frames.durationSec > 900,
         keyUsable: !!(key.stable && key.confidence >= 0.45),

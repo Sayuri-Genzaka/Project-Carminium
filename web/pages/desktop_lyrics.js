@@ -4,12 +4,12 @@
   var api = window.__electronAPI;
   var docEl = document.documentElement;
 
-  // 与主窗 _playTrackFly 完全同一套：淡出 170ms 上飘，淡入 430ms 从下方飞回。
+  // 与主窗 _playTrackFly 完全同一套（M3 Expressive）：淡出 100ms 上飘，淡入 280ms 空间弹簧飞回。
   var FLY_OUT_EASE = 'cubic-bezier(0.3, 0, 0.8, 0.15)';
-  var FLY_IN_EASE = 'cubic-bezier(0.3, 1.25, 0.44, 1)';
-  var FLY_OUT_MS = 170;
-  var FLY_IN_MS = 430;
-  var FLY_SUB_DELAY_MS = 60;
+  var FLY_IN_EASE = 'cubic-bezier(0.38, 1.21, 0.22, 1)';
+  var FLY_OUT_MS = 100;
+  var FLY_IN_MS = 280;
+  var FLY_SUB_DELAY_MS = 30;
 
   var root = document.getElementById('dl-root');
   var rowMain = document.getElementById('dl-row-main');
@@ -38,6 +38,7 @@
     locked: false,
     isDark: true,
     labels: {},
+    reduceMotion: false,
   };
 
   var items = [];
@@ -63,6 +64,12 @@
 
   function reducedMotion() {
     return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  // 设置里的「减弱动画效果」：换曲换句仍走 WAAPI（会被 motion.js 自动改成淡入淡出），
+  // 但长句的逐帧横向滚动属于空间位移，直接停在行首。
+  function motionReduced() {
+    return !!(window.Motion && window.Motion.isReduced && window.Motion.isReduced());
   }
 
   function nowMs() {
@@ -376,7 +383,7 @@
 
   // 溢出时让正在唱的词停在可视区偏左：按时间线性滚动会和实际唱到的位置脱节。
   function scrollOffsetFor(ms, item) {
-    if (overflowMain <= 0) return 0;
+    if (overflowMain <= 0 || motionReduced()) return 0;
     var vw = scrollMain.clientWidth;
 
     if (words && words.length && wordX.length === words.length) {
@@ -401,8 +408,10 @@
   }
 
   function needsTick() {
+    if (document.hidden) return false;
     if (!clock.playing) return false;
     if (words && words.length) return true;
+    if (motionReduced()) return false;
     return overflowMain > 1 || overflowSub > 1;
   }
 
@@ -495,6 +504,9 @@
     if (c.locked !== undefined) config.locked = !!c.locked;
     if (c.isDark !== undefined) config.isDark = !!c.isDark;
     if (c.labels) config.labels = c.labels;
+    if (c.reduceMotion !== undefined && window.Motion) {
+      window.Motion.setSetting(!!c.reduceMotion);
+    }
 
     var newTrackId = msg.track ? String(msg.track.id || '') : '';
     clock.position = Number(msg.position) || 0;
@@ -589,6 +601,9 @@
   dock.addEventListener('mousedown', function (e) { e.stopPropagation(); });
 
   window.addEventListener('resize', scheduleMeasure);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { scheduleMeasure(); scheduleTick(); }
+  });
 
   if (api && typeof api.onDesktopLyrics === 'function') {
     api.onDesktopLyrics(function (msg) {
@@ -603,6 +618,16 @@
 
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(scheduleMeasure);
+  }
+
+  if (window.Motion && typeof window.Motion.onChange === 'function') {
+    window.Motion.onChange(function () {
+      if (motionReduced()) {
+        if (mainText.__offset) { mainText.__offset = 0; mainText.style.transform = ''; }
+        if (subText.__offset) { subText.__offset = 0; subText.style.transform = ''; }
+      }
+      scheduleTick();
+    });
   }
 
   applyConfig();

@@ -76,6 +76,7 @@ EXTRAS = {
     'more_horiz', 'more_vert', 'airplay', 'upload_file',
     # 设置页 M3E list-item leading icon（ROW_ICONS 映射，提取器抓不到 key: 'name' 形式）
     'contrast', 'wallpaper', 'text_fields', 'movie', 'view_agenda',
+    'motion_photos_on', 'sync_alt',
     'speaker', 'equalizer', 'piano', 'compress', 'hearing', 'mic',
     'call_split', 'bolt', 'link', 'subtitles', 'sports_esports',
     'play_pause', 'cleaning_services',
@@ -87,6 +88,8 @@ EXTRAS = {
     'replay', 'forward', 'volume_up', 'volume_off', 'volume_down',
     'graphic_eq', 'check_circle', 'circle', 'radio_button_unchecked',
     'radio_button_checked', 'check_box', 'check_box_outline_blank',
+    # 投屏对话框与正在播放功能区（条件拼接，提取器抓不到）
+    'cast', 'cast_connected', 'tv_off',
     # 标题栏按钮（返回 / 更多 / 最小化 / 最大化 / 还原 / 关闭）
     'more_vert', 'crop_square', 'filter_none',
 }
