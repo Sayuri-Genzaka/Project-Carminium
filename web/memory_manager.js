@@ -321,8 +321,18 @@
       _reportToMain();
     }, REPORT_INTERVAL_MS);
 
+    var _visCleanupTimer = 0;
     document.addEventListener('visibilitychange', function () {
-      _cleanupCaches();
+      if (_visCleanupTimer) {
+        clearTimeout(_visCleanupTimer);
+        _visCleanupTimer = 0;
+      }
+      // 只在进入后台后空闲清理，不在恢复前台时同步清缓存，避免和窗口恢复竞争主线程导致音频卡顿
+      if (!document.hidden) return;
+      _visCleanupTimer = setTimeout(function () {
+        _visCleanupTimer = 0;
+        if (document.hidden) _cleanupCaches();
+      }, 600);
     });
 
     window.addEventListener('beforeunload', function () {

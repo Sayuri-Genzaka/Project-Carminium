@@ -20,7 +20,7 @@ try {
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
 const electron = require('electron');
-const { app, BrowserWindow, Menu, nativeImage, shell, dialog, nativeTheme } = electron;
+const { app, BrowserWindow, Menu, nativeImage, shell, dialog, nativeTheme, powerSaveBlocker } = electron;
 const path = require('path');
 const fs = require('fs');
 const { getInstance: getMemoryManager } = require('./memory_manager');
@@ -116,16 +116,16 @@ const _DISABLE_FEATURES_AGGRESSIVE = [
 ].join(',');
 
 const _ENABLE_FEATURES_MEM = [
-  'CalculateNativeWinOcclusion',
   'ReduceAcceptLanguage',
 ].join(',');
 
 app.commandLine.appendSwitch('disable-hang-monitor');
 app.commandLine.appendSwitch('disable-notifications');
-// 渲染侧的播放位置计时器（100ms）驱动进度、歌词、自动切歌；窗口最小化/隐藏到托盘后
-// Chromium 的后台节流会让它降到 1Hz 甚至 1/min，小窗和桌面歌词的进度就停在那。
+// 渲染侧的播放位置计时器与 AudioWorklet PCM 通道在窗口最小化/遮挡/隐藏到托盘后
+// 不能被 Chromium 后台节流或遮挡挂起，否则 200ms 原生环形缓冲会立刻欠载卡顿。
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-presentation-api');
 app.commandLine.appendSwitch('disable-speech-api');
 app.commandLine.appendSwitch('renderer-process-limit', '1');
@@ -1013,6 +1013,7 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      backgroundThrottling: false,
     },
   });
 
@@ -1313,6 +1314,30 @@ async function initializeApp() {
 
       player.on('track_changed', _updateWindowTitle);
       player.on('state_changed', _updateWindowTitle);
+      // 播放期间阻止 OS App Nap / 进程挂起，避免窗口最小化或被遮挡时音频欠载卡顿
+      let _psbId = null;
+      const _syncPowerSaveBlocker = () => {
+        try {
+          const playing = player && player.state === 'playing';
+          if (playing) {
+            if (_psbId === null || !powerSaveBlocker.isStarted(_psbId)) {
+              _psbId = powerSaveBlocker.start('prevent-app-suspension');
+            }
+          } else if (_psbId !== null) {
+            if (powerSaveBlocker.isStarted(_psbId)) powerSaveBlocker.stop(_psbId);
+            _psbId = null;
+          }
+        } catch {  }
+      };
+      player.on('state_changed', _syncPowerSaveBlocker);
+      app.once('before-quit', () => {
+        try {
+          if (_psbId !== null && powerSaveBlocker.isStarted(_psbId)) {
+            powerSaveBlocker.stop(_psbId);
+          }
+          _psbId = null;
+        } catch {  }
+      });
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.on('show', _updateWindowTitle);
         mainWindow.on('restore', _updateWindowTitle);
