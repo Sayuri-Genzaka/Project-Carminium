@@ -119,8 +119,8 @@ build:windows:
       Pop-Location
       # 安装依赖（postinstall 自动执行 electron-builder install-app-deps）
       npm ci
-      # 打包 Windows 便携版
-      npx electron-builder --win
+      # 打包 Windows 便携版（经 electron-build.js 注入 CARMINIUM_VERSION）
+      node scripts/electron-build.js --win --publish never
       # 重命名并上传到包仓库
       $art = (Get-ChildItem dist-electron\*.exe | Select-Object -First 1).FullName
       $dest = "Carminium-$env:VERSION-windows-x64.exe"
@@ -160,8 +160,8 @@ build:linux:
     - cd native && zig build copy -Doptimize=ReleaseFast && cd ..
     # 安装依赖
     - npm ci
-    # 打包 Linux deb + AppImage
-    - npx electron-builder --linux
+    # 打包 Linux deb + AppImage（经 electron-build.js 注入 CARMINIUM_VERSION）
+    - node scripts/electron-build.js --linux --publish never
     # 重命名并上传产物
     - |
       for f in dist-electron/*.deb dist-electron/*.AppImage; do
