@@ -744,14 +744,14 @@ class NativeRenderer extends EventEmitter {
       if (!f.queue.length && !f.endPending && !f.upstreamPaused) continue;
       active = true;
       if (f.lastTick === 0) f.lastTick = now;
-      const dt = Math.max(0, Math.min(200, now - f.lastTick));
+      const dt = Math.max(0, Math.min(1000, now - f.lastTick));
       f.lastTick = now;
 
       // 渲染侧还没准备好接收这一路流时，只让队列涨到高水位再压住上游，
       // 不向渲染侧发送，避免待推送队列在渲染侧堆积后集中灌入导致溢出。
       if (!f.ready) continue;
 
-      const maxCredit = Math.round(sr * 0.25);
+      const maxCredit = Math.round(sr * 1.0);
       f.creditFrames = Math.min(maxCredit, f.creditFrames + dt * sr / 1000);
 
       let sent = 0;

@@ -63,7 +63,8 @@ const _DISABLE_FEATURES_NORMAL = [
   'ReaderMode',
   'MediaEngagementBypassAutoplayPolicies',
   'NoStatePrefetch',
-  'AudioServiceOutOfProcess',
+  // 注意：不要禁用 AudioServiceOutOfProcess——把 AudioService 塞进主进程会和
+  // macOS AppKit 窗口最小化/恢复动画争抢主线程与进程调度，导致音频必卡一下。
   'LoadingPredictor',
   'TextFragmentAnchor',
   'PasswordManager',
