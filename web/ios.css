@@ -51,8 +51,8 @@ html[data-platform="ios"] .now-playing-pane .np-volume {
   display: none !important;
 }
 
-/* iPad (>= 768px): keep original desktop 3-mode layout intact, only respect Safe Area */
-@media (min-width: 768px) {
+/* iPad (>= 768px in both dimensions): keep original desktop 3-mode layout intact, only respect Safe Area */
+@media (min-width: 768px) and (min-height: 561px) {
   html[data-platform="ios"] .app-root {
     grid-template-rows: calc(36px + var(--ios-safe-top)) 1fr;
   }
@@ -63,11 +63,25 @@ html[data-platform="ios"] .now-playing-pane .np-volume {
   html[data-platform="ios"] .now-playing-pane.fullscreen {
     padding-top: calc(16px + var(--ios-safe-top));
     padding-bottom: calc(12px + var(--ios-safe-bottom));
+    padding-left: max(20px, var(--ios-safe-left));
+    padding-right: max(20px, var(--ios-safe-right));
   }
 }
 
-/* ── iPhone Mode (max-width: 767px) ───────────────────────────────────── */
-@media (max-width: 767px) {
+/* Always ensure fullscreen background layers track viewport size across orientation changes */
+html[data-platform="ios"] .now-playing-pane.fullscreen .np-bg,
+html[data-platform="ios"] .now-playing-pane.fullscreen .np-bg-mesh,
+html[data-platform="ios"] .now-playing-pane.fullscreen .np-bg-pixels,
+html[data-platform="ios"] .now-playing-pane.fullscreen .np-bg-nomand-layer,
+html[data-platform="ios"] .now-playing-pane.fullscreen .np-bg-nomand-layer > canvas {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+/* ── Phone Mode (Portrait max-width 767px OR Landscape max-height 560px) ── */
+@media (max-width: 767px), (max-height: 560px) and (orientation: landscape) {
   html[data-platform="ios"] {
     --ios-bottom-nav-h: 64px;
     --ios-mini-h: 60px;
@@ -82,7 +96,7 @@ html[data-platform="ios"] .now-playing-pane .np-volume {
     flex-direction: column;
     grid-template-columns: none !important;
     grid-template-rows: none !important;
-    width: 100vw;
+    width: 100%;
     height: 100dvh;
     overflow: hidden;
   }
@@ -692,9 +706,9 @@ html[data-platform="ios"] .now-playing-pane .np-volume {
   html[data-platform="ios"] .now-playing-pane.fullscreen {
     position: fixed !important;
     inset: 0 !important;
-    width: 100vw !important;
-    height: 100dvh !important;
-    padding: calc(10px + var(--ios-safe-top)) 18px calc(14px + var(--ios-safe-bottom)) !important;
+    width: 100% !important;
+    height: 100% !important;
+    padding: calc(10px + var(--ios-safe-top)) max(18px, var(--ios-safe-right)) calc(14px + var(--ios-safe-bottom)) max(18px, var(--ios-safe-left)) !important;
     box-sizing: border-box;
     grid-template-columns: 1fr !important;
     justify-content: stretch !important;
@@ -1420,5 +1434,123 @@ html[data-platform="ios"] .now-playing-pane .np-volume {
       animation: none !important;
       transition: none !important;
     }
+  }
+}
+
+/* ── Phone Landscape Layout (e.g. iPhone 844×390 / 932×430) ────────────── */
+@media (max-height: 560px) and (orientation: landscape) {
+  html[data-platform="ios"] {
+    --ios-bottom-nav-h: 52px;
+    --ios-mini-h: 52px;
+    --ios-subbar-h: 42px;
+    --ios-page-px: max(16px, var(--ios-safe-left));
+  }
+
+  html[data-platform="ios"] .nav-drawer,
+  html[data-platform="ios"] body.settings-active .nav-drawer,
+  html[data-platform="ios"] body.nav-wide .nav-drawer {
+    padding: 2px max(12px, var(--ios-safe-right)) var(--ios-safe-bottom) max(12px, var(--ios-safe-left)) !important;
+  }
+  html[data-platform="ios"] .nav-drawer .nav-item,
+  html[data-platform="ios"] body.nav-wide .nav-drawer .nav-item {
+    min-height: 44px;
+    gap: 1px !important;
+  }
+  html[data-platform="ios"] .nav-drawer .nav-indicator {
+    width: 44px;
+    height: 24px;
+  }
+  html[data-platform="ios"] .mini-player,
+  html[data-platform="ios"] body:not(.player-collapsed) .mini-player {
+    left: max(12px, var(--ios-safe-left));
+    right: max(12px, var(--ios-safe-right));
+  }
+
+  /* Fullscreen Now Playing in Phone Landscape: compact topbar + 2-column split */
+  html[data-platform="ios"] .now-playing-pane.fullscreen {
+    padding: calc(6px + var(--ios-safe-top)) max(18px, var(--ios-safe-right)) calc(8px + var(--ios-safe-bottom)) max(18px, var(--ios-safe-left)) !important;
+    gap: 6px 18px !important;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen .np-top-bar {
+    min-height: 36px;
+  }
+
+  /* Solo mode in landscape: cover on left, track info + progress + controls on right */
+  html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) {
+    grid-template-columns: 1fr !important;
+    grid-template-rows: auto 1fr auto auto !important;
+    gap: 6px !important;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-panel--info.active {
+    display: grid !important;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: 1fr auto;
+    align-items: center;
+    column-gap: 20px;
+    row-gap: 6px;
+    max-width: 680px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-cover-wrap {
+    grid-column: 1;
+    grid-row: 1 / span 2;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-cover {
+    width: min(46dvh, 196px);
+    height: min(46dvh, 196px);
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen .np-progress-bar {
+    height: 24px !important;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen .np-main-controls,
+  html[data-platform="ios"] .now-playing-pane.fullscreen .np-secondary-controls {
+    max-width: 380px !important;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen .np-secondary-controls {
+    margin-bottom: 0 !important;
+  }
+
+  /* Lyrics & Queue modes in landscape: mini-info + controls on left, full-height lyrics/queue on right */
+  html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) {
+    grid-template-columns: minmax(220px, 40%) minmax(0, 1fr) !important;
+    grid-template-rows: auto 1fr auto !important;
+    grid-template-areas:
+      "topbar topbar"
+      "mini lyrics"
+      "main lyrics" !important;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen.ios-queue-open {
+    grid-template-columns: minmax(220px, 40%) minmax(0, 1fr) !important;
+    grid-template-rows: auto 1fr auto !important;
+    grid-template-areas:
+      "topbar topbar"
+      "mini queue"
+      "main queue" !important;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) .np-mini-info,
+  html[data-platform="ios"] .now-playing-pane.fullscreen.ios-queue-open .np-mini-info {
+    align-self: center;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) .np-mini-cover,
+  html[data-platform="ios"] .now-playing-pane.fullscreen.ios-queue-open .np-mini-cover {
+    width: min(32dvh, 128px);
+    height: min(32dvh, 128px);
+    border-radius: 14px !important;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) .np-mini-text,
+  html[data-platform="ios"] .now-playing-pane.fullscreen.ios-queue-open .np-mini-text {
+    align-items: center;
+    width: 100%;
+  }
+  html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-lyrics:not(.ios-queue-open) .np-main-controls,
+  html[data-platform="ios"] .now-playing-pane.fullscreen.ios-queue-open .np-main-controls {
+    max-width: 100% !important;
+    padding-left: 0 !important;
+    padding-right: 0 !important;
   }
 }

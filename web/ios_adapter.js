@@ -30,7 +30,7 @@
   }
 
   function _isPhone() {
-    return window.innerWidth <= 767;
+    return Math.min(window.innerWidth, window.innerHeight) <= 767;
   }
 
   function _normalizeNavItems(list) {
@@ -1879,9 +1879,21 @@
     _setupTouchGestures();
     _applyBottomNavLayout();
     _syncSubpageState({ skipAnim: true });
-    window.addEventListener('resize', function () {
+    var _orientTimer = null;
+    function _onViewportChange() {
       _applyBottomNavLayout();
       _syncSubpageState({ skipAnim: true });
+    }
+    window.addEventListener('resize', _onViewportChange);
+    window.addEventListener('orientationchange', function () {
+      _onViewportChange();
+      if (_orientTimer) clearTimeout(_orientTimer);
+      // iOS WKWebView 旋转动画结束后再补一次布局与画布尺寸同步，避免背景与播放页残留旧尺寸
+      _orientTimer = setTimeout(function () {
+        _orientTimer = null;
+        _onViewportChange();
+        try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+      }, 200);
     });
 
     if (window.__bridge && window.__bridge.on) {

@@ -1192,12 +1192,27 @@
       this._onContextRestored = this.onContextRestored.bind(this);
 
       var self = this;
-      this.observer = new ResizeObserver(function () {
-        var width = Math.max(1, canvas.clientWidth * window.devicePixelRatio * self.renderScale);
-        var height = Math.max(1, canvas.clientHeight * window.devicePixelRatio * self.renderScale);
+      this._orientTimer = 0;
+      this._syncCanvasSize = function () {
+        if (self._disposed || !self.canvas) return;
+        var width = Math.max(1, self.canvas.clientWidth * window.devicePixelRatio * self.renderScale);
+        var height = Math.max(1, self.canvas.clientHeight * window.devicePixelRatio * self.renderScale);
         self.onResize(width, height);
-      });
+        if (!self.paused) self.requestTick();
+      };
+      this._onViewportResize = function () {
+        if (self._disposed) return;
+        self._syncCanvasSize();
+        if (self._orientTimer) clearTimeout(self._orientTimer);
+        self._orientTimer = setTimeout(function () {
+          self._orientTimer = 0;
+          self._syncCanvasSize();
+        }, 200);
+      };
+      this.observer = new ResizeObserver(this._syncCanvasSize);
       this.observer.observe(canvas);
+      window.addEventListener('resize', this._onViewportResize);
+      window.addEventListener('orientationchange', this._onViewportResize);
 
       var gl = canvas.getContext('webgl', { antialias: true });
       if (!gl) throw new Error('WebGL not supported');
@@ -1736,6 +1751,14 @@
         this.albumLoadController = null;
       }
       if (this.observer) this.observer.disconnect();
+      if (this._orientTimer) {
+        clearTimeout(this._orientTimer);
+        this._orientTimer = 0;
+      }
+      if (this._onViewportResize) {
+        window.removeEventListener('resize', this._onViewportResize);
+        window.removeEventListener('orientationchange', this._onViewportResize);
+      }
       this.canvas.removeEventListener('webglcontextlost', this._onContextLost);
       this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored);
       if (this.tickHandle) {
