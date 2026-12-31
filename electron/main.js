@@ -1052,7 +1052,7 @@ function createMainWindow() {
     if (lastVisibility === state) return;
     lastVisibility = state;
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.webContents.send('bridge:event', 'app:visibility', state);
+    mainWindow.webContents.send('bridge:event', { event: 'app:visibility', payload: state });
   }
 
   mainWindow.on('blur', () => pushVisibility('background'));

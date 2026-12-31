@@ -461,10 +461,10 @@ class NativeRenderer extends EventEmitter {
 
     // 起播 / 恢复 / 拖动进度时预先灌进环形缓冲的水位。稳态水位就是这个值
     // （推一块 = 播一块，水位不再变化），所以它直接等于「渲染完 → 听到」的固定延迟，
-    // 也是视觉律动 / 圆饼频谱要回读的补偿量。原来 500ms 让整条管线慢半秒以上；
-    // 分块改成 25ms 后缓冲里有 7 块余量（175ms），200ms 既能兜住主线程的瞬时卡顿
-    // 又不会让画面 / 进度肉眼可见地落后。2 秒超时保留：设备异常时照旧兜底起播。
-    this.PREROLL_MS = 200;
+    // 也是视觉律动 / 圆饼频谱要回读的补偿量。
+    // macOS 上原生通道需经过 AppKit 主线程 IPC，最小化/恢复动画会短暂阻塞主线程
+    // 250–400ms，因此原生回退路径在 macOS 上使用 450ms 兜底。
+    this.PREROLL_MS = IS_MAC ? 450 : 200;
     this.PREROLL_TIMEOUT_MS = 2000;
     this._prerollTimer = null;
 
@@ -508,14 +508,27 @@ class NativeRenderer extends EventEmitter {
   async init(opts = {}) {
     if (this._initialized) await this.close();
 
-    if (!_loadDll()) {
+    const shareMode = (IS_WIN && opts.shareMode === SHARE_EXCLUSIVE) ? SHARE_EXCLUSIVE : SHARE_SHARED;
+    const deviceIndex = opts.deviceIndex != null ? opts.deviceIndex : -1;
+
+    const dllLoaded = _loadDll();
+    if (!dllLoaded) {
       // 原生库缺失或架构不匹配时，若已启用 Web Audio 引擎则自动回退为渲染侧直接出声，
       // 保留完整解码、音效与进度链路，不阻塞播放。
       if (this._webAudioEnabled) {
-        this._enterDummyMode(opts, { webAudioOutput: true });
+        this._enterDummyMode(opts, { webAudioOutput: true, reason: 'native_unavailable' });
         return this._initInfo();
       }
       throw new Error('carminium_audio native library not loaded: ' + LIB_NAME);
+    }
+
+    // macOS 默认输出设备（共享模式）直接由 Web Audio 实时线程输出到 CoreAudio：
+    // Electron 主进程即 macOS AppKit 主线程，最小化/恢复动画或菜单栏追踪会阻塞
+    // ipcMain.on('audio_output') 250–400ms，走主进程 IPC 转发 PCM 必然欠载卡顿。
+    // 原生 dylib 仍保持加载，继续提供原生容器探测、歌词索引与设备列表能力。
+    if (IS_MAC && this._webAudioEnabled && deviceIndex < 0) {
+      this._enterDummyMode(opts, { webAudioOutput: true, reason: 'macos_direct' });
+      return this._initInfo();
     }
 
     if (_nativeInitFailed) {
@@ -523,8 +536,6 @@ class NativeRenderer extends EventEmitter {
       return this._initInfo();
     }
 
-    const shareMode = (IS_WIN && opts.shareMode === SHARE_EXCLUSIVE) ? SHARE_EXCLUSIVE : SHARE_SHARED;
-    const deviceIndex = opts.deviceIndex != null ? opts.deviceIndex : -1;
     const sampleRate = opts.sampleRate || 0;
     const channels = opts.channels || 2;
 
@@ -601,8 +612,13 @@ class NativeRenderer extends EventEmitter {
     }
 
     if (this._webAudioOutput) {
-      console.warn('[wasapi] Native library unavailable — falling back to Web Audio direct output: sampleRate=' +
-        this._sampleRate + ', channels=' + this._channels);
+      if (extra && extra.reason === 'macos_direct') {
+        console.log('[wasapi] macOS default output — using Web Audio direct CoreAudio output: sampleRate=' +
+          this._sampleRate + ', channels=' + this._channels);
+      } else {
+        console.warn('[wasapi] Native library unavailable — falling back to Web Audio direct output: sampleRate=' +
+          this._sampleRate + ', channels=' + this._channels);
+      }
     } else {
       console.warn('[wasapi] Dummy mode active: sampleRate=' + this._sampleRate +
         ', channels=' + this._channels + ' — audio output disabled');
