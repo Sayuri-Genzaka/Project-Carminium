@@ -507,6 +507,7 @@ const FLOATING_EVENTS = new Set([
   'queue_changed',
   'liked_changed',
   'lyrics_changed',
+  'lyrics_offset_changed',
   'settings_changed',
 ]);
 
@@ -687,6 +688,9 @@ class Bridge extends EventEmitter {
     player.on('queue_changed', (queueJson) => this._emit('queue_changed', queueJson));
     player.on('liked_changed', (liked) => this._emit('liked_changed', liked));
     player.on('lyrics_changed', (trackId) => this._emit('lyrics_changed', trackId));
+    player.on('lyrics_offset_changed', (trackId, offsetMs) => {
+      this._emit('lyrics_offset_changed', _dump({ trackId, offsetMs }));
+    });
 player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
     player.on('settings_changed', (settingsJson) => {
@@ -2947,6 +2951,9 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
 
     ipcMain.handle('apply_lyrics', (_e, trackId, lyrics) => {
       this._lib.updateLyrics(trackId, lyrics);
+      // 手动替换为新歌词源时重置旧歌词的时间偏移，避免错误偏移套用到新歌词上
+      this._lib.setTrackLyricsOffset(trackId, 0);
+      this._player.updateTrackLyricsOffset(trackId, 0);
       this._player.updateTrackLyrics(trackId, lyrics);
 
       return _dump({ success: true });
@@ -2955,6 +2962,16 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
     ipcMain.handle('apply_lyrics_temporary', (_e, trackId, lyrics) => {
       this._player.updateTrackLyrics(trackId, lyrics);
       return _dump({ success: true });
+    });
+
+    ipcMain.handle('get_track_lyrics_offset', (_e, trackId) => {
+      return this._lib.getTrackLyricsOffset(trackId);
+    });
+
+    ipcMain.handle('set_track_lyrics_offset', (_e, trackId, offsetMs) => {
+      const saved = this._lib.setTrackLyricsOffset(trackId, offsetMs);
+      this._player.updateTrackLyricsOffset(trackId, saved);
+      return _dump({ success: true, trackId: String(trackId || ''), offsetMs: saved });
     });
 
     ipcMain.handle('get_embedded_lyrics', async (_e, trackId) => {

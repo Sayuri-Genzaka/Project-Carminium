@@ -109,6 +109,7 @@ class DesktopLyricsController {
 
     this._hoverTimer = null;
     this._hoverInside = false;
+    this._lyricsOffsetMs = 0;
 
     this._onTrackChanged = () => {
       this._rebuildLyrics();
@@ -118,12 +119,20 @@ class DesktopLyricsController {
       this._rebuildLyrics();
       this._pushState();
     };
+    this._onLyricsOffsetChanged = (_trackId, offsetMs) => {
+      this._lyricsOffsetMs = Number(offsetMs) || 0;
+      if (this._cfg.enabled && this._doc && this._doc.count > 0) {
+        this._lineIdx = this._doc.indexAt(this._effectivePos(this._player.position));
+      }
+      this._pushState();
+    };
     this._onPositionChanged = (pos) => this._onPosition(pos);
     this._onStateChanged = () => this._pushState();
     this._onThemeUpdated = () => this._pushState();
 
     player.on('track_changed', this._onTrackChanged);
     player.on('lyrics_changed', this._onLyricsChanged);
+    player.on('lyrics_offset_changed', this._onLyricsOffsetChanged);
     player.on('position_changed', this._onPositionChanged);
     player.on('state_changed', this._onStateChanged);
     nativeTheme.on('updated', this._onThemeUpdated);
@@ -645,15 +654,20 @@ class DesktopLyricsController {
     this._lineIdx = -1;
   }
 
+  _effectivePos(posMs) {
+    return Math.max(0, (Number(posMs) || 0) - (this._lyricsOffsetMs || 0));
+  }
+
   _rebuildLyrics() {
     this._releaseDoc();
     // 窗口未开启时不必持有解析文档
     if (!this._cfg.enabled) return;
     const track = this._player.getCurrentTrackWithLyrics ? this._player.getCurrentTrackWithLyrics() : this._player.currentTrack;
+    this._lyricsOffsetMs = Number(track && track.lyrics_offset_ms) || 0;
     const raw = track && track.lyrics ? String(track.lyrics) : '';
     if (!raw) return;
     this._doc = LyricsDocument.load(raw);
-    this._lineIdx = this._doc.count > 0 ? this._doc.indexAt(Number(this._player.position) || 0) : -1;
+    this._lineIdx = this._doc.count > 0 ? this._doc.indexAt(this._effectivePos(this._player.position)) : -1;
   }
 
   _indexAt(positionMs) {
@@ -665,7 +679,7 @@ class DesktopLyricsController {
     // 隐藏窗口不再接收高频 position 推送（状态在重新显示时由 _pushState 对齐）
     const win = this._win;
     if (!win || win.isDestroyed() || !win.isVisible()) return;
-    const ms = Number(pos) || 0;
+    const ms = this._effectivePos(pos);
 
     if (this._doc && this._doc.count > 0) {
       const idx = this._doc.indexAt(ms);
@@ -724,7 +738,7 @@ class DesktopLyricsController {
         showTranslation: cfg.showTranslation,
       }),
       playing: !!this._player.isPlaying,
-      position: Number(this._player.position) || 0,
+      position: this._effectivePos(this._player.position),
     };
   }
 
@@ -768,6 +782,7 @@ class DesktopLyricsController {
     try {
       this._player.removeListener('track_changed', this._onTrackChanged);
       this._player.removeListener('lyrics_changed', this._onLyricsChanged);
+      this._player.removeListener('lyrics_offset_changed', this._onLyricsOffsetChanged);
       this._player.removeListener('position_changed', this._onPositionChanged);
       this._player.removeListener('state_changed', this._onStateChanged);
     } catch { }

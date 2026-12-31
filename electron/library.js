@@ -214,6 +214,15 @@ CREATE TABLE IF NOT EXISTS track_aliases (
     updated_at REAL NOT NULL
 );
 
+-- 每首歌曲独立的歌词时间偏移（毫秒，正值延后 / 负值提前）。
+-- 单独成表且不绑定 tracks 外键：本地库、外部拖入文件（external_tracks）及
+-- Subsonic/WebDAV/SMB 远程曲目都能按 track_id 持久化，重扫媒体库时也不会被覆盖。
+CREATE TABLE IF NOT EXISTS track_lyrics_offsets (
+    track_id   TEXT PRIMARY KEY,
+    offset_ms  INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+
 -- 歌手链接：只保存「显示名 → 库内歌手名」的映射，不改 tracks 里的原始标签。
 -- 一个链接包含 2–3 个名称；name 必须是 members 之一，避免显示名与库内实体脱节。
 CREATE TABLE IF NOT EXISTS artist_links (
@@ -2940,6 +2949,35 @@ tryAlter('ALTER TABLE tracks ADD COLUMN genre TEXT');
     ).run(id, text(next.zh_title), text(next.source), text(next.custom), Date.now() / 1000);
     this._trackAliasCache = null;
     return this.getTrackAlias(id);
+  }
+
+  getTrackLyricsOffset(trackId) {
+    const id = String(trackId || '');
+    if (!id) return 0;
+    try {
+      const row = this._db.prepare('SELECT offset_ms FROM track_lyrics_offsets WHERE track_id=?').get(id);
+      if (!row || !Number.isFinite(Number(row.offset_ms))) return 0;
+      return Math.max(-10000, Math.min(10000, Math.round(Number(row.offset_ms))));
+    } catch {
+      return 0;
+    }
+  }
+
+  setTrackLyricsOffset(trackId, offsetMs) {
+    const id = String(trackId || '');
+    if (!id) return 0;
+    const clamped = Math.max(-10000, Math.min(10000, Math.round(Number(offsetMs) || 0)));
+    if (clamped === 0) {
+      this._db.prepare('DELETE FROM track_lyrics_offsets WHERE track_id=?').run(id);
+      return 0;
+    }
+    this._db.prepare(
+      `INSERT INTO track_lyrics_offsets (track_id, offset_ms, updated_at)
+       VALUES (?,?,?)
+       ON CONFLICT(track_id) DO UPDATE SET
+         offset_ms=excluded.offset_ms, updated_at=excluded.updated_at`
+    ).run(id, clamped, Date.now() / 1000);
+    return clamped;
   }
 
   clearPlayHistory() {

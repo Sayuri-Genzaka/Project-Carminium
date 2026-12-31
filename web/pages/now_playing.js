@@ -312,6 +312,9 @@ let _lyricsCascadePlaying = false;
   let _autoSearchGen = 0;
 
   let lyricsTimeOffset = 0;
+  let _lyricsOffsetSaveTimer = null;
+  let _pendingLyricsOffsetTrackId = null;
+  let _pendingLyricsOffsetMs = 0;
 
   let lyricsSource = null;
   let _pendingLyricsSource = null;
@@ -1095,6 +1098,37 @@ let _lyricsCascadePlaying = false;
     _refreshLyricTimeLabels();
   }
 
+  function _flushPendingLyricsOffset() {
+    if (_lyricsOffsetSaveTimer) {
+      clearTimeout(_lyricsOffsetSaveTimer);
+      _lyricsOffsetSaveTimer = null;
+    }
+    if (_pendingLyricsOffsetTrackId != null) {
+      var tid = _pendingLyricsOffsetTrackId;
+      var ms = _pendingLyricsOffsetMs;
+      _pendingLyricsOffsetTrackId = null;
+      _pendingLyricsOffsetMs = 0;
+      try { App.utils.call('set_track_lyrics_offset', tid, ms); } catch (_) {}
+    }
+  }
+
+  function _applyLyricsTimeOffset(nextOffsetMs, persist) {
+    var clamped = Math.max(-10000, Math.min(10000, Math.round(Number(nextOffsetMs) || 0)));
+    lyricsTimeOffset = clamped;
+    _updateOffsetDisplay();
+    if (lyricsData.length > 0) {
+      _updateLyrics(_lastKnownPositionMs);
+    }
+    if (persist && App.state && App.state.currentTrack && App.state.currentTrack.id != null) {
+      var trackId = App.state.currentTrack.id;
+      App.state.currentTrack.lyrics_offset_ms = clamped;
+      _pendingLyricsOffsetTrackId = trackId;
+      _pendingLyricsOffsetMs = clamped;
+      if (_lyricsOffsetSaveTimer) clearTimeout(_lyricsOffsetSaveTimer);
+      _lyricsOffsetSaveTimer = setTimeout(_flushPendingLyricsOffset, 250);
+    }
+  }
+
   function _openLyricsSettings() {
     if (!els.lyricsSettingsPopup) return;
     if (els.bgModeMenu && els.bgModeMenu.style.display !== 'none') _closeBgModeMenu();
@@ -1613,18 +1647,22 @@ let _lyricsCascadePlaying = false;
     });
     if (els.lyricsOffsetDec) {
       els.lyricsOffsetDec.addEventListener('click', function () {
-        lyricsTimeOffset -= 200;
-        if (lyricsTimeOffset < -10000) lyricsTimeOffset = -10000;
-        _updateOffsetDisplay();
+        _applyLyricsTimeOffset(lyricsTimeOffset - 200, true);
       });
     }
     if (els.lyricsOffsetInc) {
       els.lyricsOffsetInc.addEventListener('click', function () {
-        lyricsTimeOffset += 200;
-        if (lyricsTimeOffset > 10000) lyricsTimeOffset = 10000;
-        _updateOffsetDisplay();
+        _applyLyricsTimeOffset(lyricsTimeOffset + 200, true);
       });
     }
+    if (els.lyricsOffsetValue) {
+      els.lyricsOffsetValue.style.cursor = 'pointer';
+      els.lyricsOffsetValue.title = '0ms';
+      els.lyricsOffsetValue.addEventListener('click', function () {
+        if (lyricsTimeOffset !== 0) _applyLyricsTimeOffset(0, true);
+      });
+    }
+    window.addEventListener('beforeunload', _flushPendingLyricsOffset);
     if (els.lyricsFontSizeSlider) {
       // 拖动过程只改本地预览，松手才落盘——和设置页均衡器滑块一个范式，
       // 避免每帧一次 save_settings + 广播回灌。
@@ -2462,10 +2500,18 @@ let _lyricsCascadePlaying = false;
     _lyricLineEls = null;
     _lyricScrollEls = null;
     _miniLrcClear();
-    lyricsTimeOffset = 0;
+    var nextTrackId = track ? track.id : null;
+    if (_pendingLyricsOffsetTrackId != null && _pendingLyricsOffsetTrackId !== nextTrackId) {
+      _flushPendingLyricsOffset();
+    }
+    var savedOffset = (track && typeof track.lyrics_offset_ms === 'number' && isFinite(track.lyrics_offset_ms))
+      ? Math.max(-10000, Math.min(10000, Math.round(track.lyrics_offset_ms)))
+      : 0;
+    lyricsTimeOffset = savedOffset;
+    _updateOffsetDisplay();
     // 切歌或无歌词时释放上一首的判定键，避免旧曲目被判定状态拖住
-    if (!track || !track.lyrics || _lyricsTrackId !== track.id) _autoContentModeKey = '';
-    _lyricsTrackId = track ? track.id : null;
+    if (!track || !track.lyrics || _lyricsTrackId !== nextTrackId) _autoContentModeKey = '';
+    _lyricsTrackId = nextTrackId;
     interludes = [];
     _activeInterlude = null;
     _interludeExiting = false;
