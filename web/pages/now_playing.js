@@ -900,6 +900,22 @@ let _lyricsCascadePlaying = false;
   var _nomandBg = null;
   var _nomandBgFailed = false;
   var _nomandBgRunning = false;
+  var _nomandBgDisposeTimer = null;
+  var _dynamicCoverDisposeTimer = null;
+
+  function _cancelNomandBgDispose() {
+    if (_nomandBgDisposeTimer) {
+      clearTimeout(_nomandBgDisposeTimer);
+      _nomandBgDisposeTimer = null;
+    }
+  }
+
+  function _cancelDynamicCoverDispose() {
+    if (_dynamicCoverDisposeTimer) {
+      clearTimeout(_dynamicCoverDisposeTimer);
+      _dynamicCoverDisposeTimer = null;
+    }
+  }
 
   function _ensureNomandBg() {
     if (_nomandBg || _nomandBgFailed) return _nomandBg;
@@ -932,15 +948,30 @@ let _lyricsCascadePlaying = false;
     var bg = _nomandBg;
     if (!bg) { _nomandBgRunning = false; return; }
     if (run !== _nomandBgRunning) {
-      _nomandBgRunning = run;
       if (run) {
+        _cancelNomandBgDispose();
+        _nomandBgRunning = true;
         bg.setEffect(_nomandBgEffect);
         bg.setAlbum(_meshBgAlbumUrl);
         bg.start();
+      } else if (_isBackground()) {
+        // 仅因窗口进入后台不可见时延迟 15s 再销毁 Paper Shaders WebGL，避免最小化/恢复同步重编着色器
+        if (!_nomandBgDisposeTimer) {
+          _nomandBgDisposeTimer = setTimeout(function () {
+            _nomandBgDisposeTimer = null;
+            if (_nomandBg && !_nomandBgShouldRun()) {
+              _nomandBgRunning = false;
+              _nomandBg.stop();
+            }
+          }, 15000);
+        }
       } else {
+        _cancelNomandBgDispose();
+        _nomandBgRunning = false;
         bg.stop();
       }
     } else if (run) {
+      _cancelNomandBgDispose();
       bg.setEffect(_nomandBgEffect);
       bg.setAlbum(_meshBgAlbumUrl);
     }
@@ -1325,22 +1356,34 @@ let _lyricsCascadePlaying = false;
     }
 
     if (nextHidden) {
-      _clearDynamicCover();
+      // 动态封面先只 pause()，持续在后台 15s 后再卸载视频解码器，避免短时间最小化/恢复反复拆建 VideoToolbox
+      _syncDynamicCoverPlayback(false);
+      if (!_dynamicCoverDisposeTimer) {
+        _dynamicCoverDisposeTimer = setTimeout(function () {
+          _dynamicCoverDisposeTimer = null;
+          if (_isBackground()) _clearDynamicCover();
+        }, 15000);
+      }
       _syncBgActivity();
       _stopBeatLoop();
-      _syncDynamicCoverPlayback(false);
       return;
     }
 
     _cancelMeshBgDispose();
+    _cancelNomandBgDispose();
+    _cancelDynamicCoverDispose();
     // 窗口刚从最小化恢复时，把可能涉及 WebGL 重建与视频解码的视觉恢复延后一帧（80ms），
-    // 错开系统恢复动画与音频 PCM IPC，避免主线程卡顿导致音频破音。
+    // 错开系统恢复动画与音频渲染，避免主线程卡顿。
     _bgRestoreTimer = setTimeout(function () {
       _bgRestoreTimer = null;
       if (_isBackground()) return;
       _syncBgActivity();
       if (_videoBg) _videoBg.onFullscreenChange();
-      _loadDynamicCover(App.state && App.state.currentTrack);
+      var cur = App.state && App.state.currentTrack;
+      var curId = cur && cur.id != null ? cur.id : '';
+      if (!_dynamicCoverActive || _dynamicCoverTrackId !== curId) {
+        _loadDynamicCover(cur);
+      }
       _syncDynamicCoverPlayback(App.state && App.state.playbackState === 'playing');
     }, 80);
   }

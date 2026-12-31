@@ -480,9 +480,7 @@
         this._limiter.connect(this._hearingProtectionFilter);
         this._hearingProtectionFilter.connect(this._safetyGainNode);
         this._safetyGainNode.connect(this._fadeGain);
-        this._fadeGain.connect(this._outputNode);
-
-        this._outputNode.connect(this._ctx.destination);
+        this._wireFinalOutput();
 
         this._analyser = this._ctx.createAnalyser();
         this._analyser.fftSize = 512;
@@ -499,9 +497,6 @@
           this._tickFadeSuspend();
           if (this.onOutput && e.data) this.onOutput(e.data);
         };
-        if (this._webAudioOutput) {
-          this._outputNode.port.postMessage({ type: 'set_passthrough', enabled: true });
-        }
 
         if (this._settingsCache) {
           this.applyAudioSettings(this._settingsCache);
@@ -518,11 +513,30 @@
       this._nullSink = !!enabled;
     }
 
-    setWebAudioOutput(enabled) {
-      this._webAudioOutput = !!enabled;
-      if (this._outputNode && this._outputNode.port) {
-        this._outputNode.port.postMessage({ type: 'set_passthrough', enabled: this._webAudioOutput });
+    _wireFinalOutput() {
+      if (!this._fadeGain || !this._ctx) return;
+      try { this._fadeGain.disconnect(); } catch (e) {  }
+      if (this._outputNode) {
+        try { this._outputNode.disconnect(); } catch (e) {  }
       }
+      if (this._webAudioOutput) {
+        // 直出模式直接连到 AudioContext.destination，彻底旁路 OutputCaptureProcessor，
+        // 避免每 128 帧拷贝与 40Hz postMessage 唤醒渲染主线程。
+        this._fadeGain.connect(this._ctx.destination);
+      } else if (this._outputNode) {
+        this._fadeGain.connect(this._outputNode);
+        this._outputNode.connect(this._ctx.destination);
+        if (this._outputNode.port) {
+          this._outputNode.port.postMessage({ type: 'set_passthrough', enabled: false });
+        }
+      }
+    }
+
+    setWebAudioOutput(enabled) {
+      var next = !!enabled;
+      if (next === this._webAudioOutput && this._fadeGain) return;
+      this._webAudioOutput = next;
+      this._wireFinalOutput();
     }
 
     // 0..100 的滑杆值 → 0..1（设置里统一是整数百分比）
