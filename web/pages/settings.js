@@ -1268,6 +1268,10 @@
       sections.push(_buildDebugSection());
     }
 
+    if (typeof window.__responsiveFilterSettingsSections === 'function') {
+      sections = window.__responsiveFilterSettingsSections(sections);
+    }
+
     return sections;
   }
 
@@ -1965,6 +1969,9 @@
     if (!section || section.isPage) return;
     if (_lastSettings) {
       _bindSectionRows(section, _lastSettings);
+    }
+    if (typeof window.__responsiveBindSettingsSection === 'function') {
+      window.__responsiveBindSettingsSection(page.container, section, _lastSettings);
     }
   }
 

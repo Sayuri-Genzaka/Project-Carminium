@@ -133,8 +133,9 @@ const DEFAULTS = {
   volume_normalization: false,
   volume_normalization_target: '-14',
   onboarding_complete: false,
-  // 上次看过 What's New 的版本号（version.json 的 version 原值）；升级后据此判断是否展示更新弹窗
-  whats_new_seen_version: '',
+  // 紧凑布局（手机/平板）底部导航栏自定义：常驻入口（最多 4 个）与「更多」的展开方式
+  ios_nav_items: ['your_mix', 'music', 'albums', 'settings'],
+  ios_nav_more_style: 'popup',
   // 启动时后台检查更新；发现新版本时是否在应用内提示
   update_auto_check: true,
   update_notify: true,

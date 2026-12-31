@@ -233,10 +233,6 @@
 
   function _finish() {
     var p = App.utils.call('save_settings', JSON.stringify({ onboarding_complete: true }));
-    // 首次安装的用户刚走完引导，把当前版本记为已看过 What's New，避免下次启动再弹一次
-    if (App.whatsNew && App.whatsNew.markCurrentSeen) {
-      p = p.then(function () { return App.whatsNew.markCurrentSeen(); });
-    }
     p.then(function () {
       _close();
     }).catch(function () { _close(); });

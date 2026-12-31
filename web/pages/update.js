@@ -159,15 +159,6 @@
         '<div class="update-pivot-panel" id="update-panel-content" role="tabpanel" aria-labelledby="update-tab-content" data-panel="content"' + (tabContent ? '' : ' hidden') + '>' +
           '<div class="settings-group update-content-group">' +
             '<div class="md-seglist update-content-list">' +
-              '<button class="settings-row update-link-row" id="update-whats-new" type="button">' +
-                '<span class="settings-row-body">' +
-                  '<span class="settings-row-label" data-i18n="update.features.entry">' + _esc(_t('update.features.entry')) + '</span>' +
-                  '<span class="settings-row-sub" data-i18n="update.features.sub">' + _esc(_t('update.features.sub')) + '</span>' +
-                '</span>' +
-                '<span class="settings-row-trailing">' +
-                  '<span class="material-symbols-rounded update-chevron" aria-hidden="true">chevron_right</span>' +
-                '</span>' +
-              '</button>' +
               '<div class="update-release" id="update-release" data-state="idle"></div>' +
             '</div>' +
           '</div>' +
@@ -282,13 +273,6 @@
         _runCheck({ manual: true });
       });
     }
-
-    var entry = document.getElementById('update-whats-new');
-    if (entry) entry.addEventListener('click', _openWhatsNew);
-  }
-
-  function _openWhatsNew() {
-    if (App.whatsNew && App.whatsNew.showCurrent) App.whatsNew.showCurrent();
   }
 
   function _bindSettingsRows() {

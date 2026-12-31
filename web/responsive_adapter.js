@@ -1,0 +1,1763 @@
+(function () {
+  'use strict';
+
+  /* ═══════════════════════════════════════════════════════════════════
+     宽度驱动自适应布局适配层（responsive_adapter.js）
+     - 布局断点：phone ≤ 767px / tablet 768–1099px / desktop ≥ 1100px
+       由 html[data-layout] 标记（index.html 头部内联脚本先行落位，这里负责后续切换）
+     - 手机布局移植自 mobile 分支 ios_adapter.js：
+         底部导航栏（4 个常驻入口 + 「更多」）、迷你播放器 → 全屏 Now Playing Sheet、
+         两级设置页、子页面标题栏与返回、页面推入/推出转场、左缘滑动返回
+     - 平板布局复用「迷你播放器 + 全屏 Sheet」，导航保留左侧轨道
+     ═══════════════════════════════════════════════════════════════════ */
+
+  var PHONE_MAX = 767;
+  var TABLET_MAX = 1099;
+
+  var NAV_CATALOG = [
+    { id: 'your_mix',  btnId: 'nav-your-mix',      icon: 'auto_awesome', labelKey: 'nav.yourMix',  fallback: '发现' },
+    { id: 'roam',      btnId: 'nav-roam',          icon: 'explore',      labelKey: 'nav.roam',     fallback: '漫游' },
+    { id: 'music',     btnId: 'nav-music',         icon: 'music_note',   labelKey: 'nav.music',    fallback: '音乐' },
+    { id: 'albums',    btnId: 'nav-albums',        icon: 'album',        labelKey: 'nav.albums',   fallback: '专辑' },
+    { id: 'artists',   btnId: 'nav-artists',       icon: 'person',       labelKey: 'nav.artists',  fallback: '艺术家' },
+    { id: 'folders',   btnId: 'nav-folders',       icon: 'folder_open',  labelKey: 'nav.folders',  fallback: '媒体库' },
+    { id: 'history',   btnId: 'nav-history',       icon: 'history',      labelKey: 'nav.history',  fallback: '历史' },
+    { id: 'liked',     btnId: 'nav-liked',         icon: 'favorite',     labelKey: 'nav.liked',    fallback: '喜爱' },
+    { id: 'playlists', btnId: 'nav-playlists-btn', icon: 'queue_music',  labelKey: 'nav.playlists', fallback: '歌单' },
+    { id: 'settings',  btnId: 'nav-settings',      icon: 'settings',     labelKey: 'nav.settings', fallback: '设置' },
+  ];
+  var DEFAULT_NAV_ITEMS = ['your_mix', 'music', 'albums', 'settings'];
+  var MAX_NAV_ITEMS = 4;
+
+  var _navItems = DEFAULT_NAV_ITEMS.slice();
+  var _moreStyle = 'popup'; // 'popup' | 'page'
+  var _morePopupEl = null;
+  var _lastLayout = null;
+  var _desktopNavOrder = null;
+
+  function _t(key, fallback) {
+    if (window.App && App.i18n && App.i18n.t) {
+      var val = App.i18n.t(key);
+      if (val && val !== key) return val;
+    }
+    return fallback || key;
+  }
+
+  function _isPhone() {
+    return (window.innerWidth || 1280) <= PHONE_MAX;
+  }
+
+  function _isCompact() {
+    return (window.innerWidth || 1280) <= TABLET_MAX;
+  }
+
+  function _layout() {
+    return document.documentElement.getAttribute('data-layout') || 'desktop';
+  }
+
+  function _syncLayoutAttr() {
+    var l = _isPhone() ? 'phone' : (_isCompact() ? 'tablet' : 'desktop');
+    if (document.documentElement.getAttribute('data-layout') !== l) {
+      document.documentElement.setAttribute('data-layout', l);
+    }
+    return l;
+  }
+
+  window.App = window.App || {};
+  window.App.responsive = {
+    breakpoints: { phone: PHONE_MAX, tablet: TABLET_MAX },
+    layout: _layout,
+    isPhone: _isPhone,
+    isCompact: _isCompact,
+    closeSheet: function (immediate) { _closePhoneNowPlaying(immediate); },
+  };
+
+  function _normalizeNavItems(list) {
+    var out = [];
+    var seen = {};
+    var valid = {};
+    NAV_CATALOG.forEach(function (c) { valid[c.id] = 1; });
+    (Array.isArray(list) ? list : []).forEach(function (id) {
+      if (!valid[id] || seen[id] || out.length >= MAX_NAV_ITEMS) return;
+      seen[id] = 1;
+      out.push(id);
+    });
+    return out.length ? out : DEFAULT_NAV_ITEMS.slice();
+  }
+
+  function _getHiddenNavItems() {
+    var shown = {};
+    _navItems.forEach(function (id) { shown[id] = 1; });
+    return NAV_CATALOG.filter(function (c) { return !shown[c.id]; });
+  }
+
+  // ── 1. 设置页挂载：底部导航自定义分组（仅手机布局出现）─────────────
+
+  function _addBottomNavGroup(sections) {
+    if (!_isPhone()) return sections;
+    return sections.map(function (sec) {
+      if (!sec || sec.id !== 'appearance' || sec.isPage || !Array.isArray(sec.groups)) return sec;
+      var exists = sec.groups.some(function (g) { return g && g.titleKey === 'ios.group.bottomNav'; });
+      if (exists) return sec;
+      var groups = sec.groups.concat([{
+        titleKey: 'ios.group.bottomNav',
+        rows: [
+          {
+            type: 'action',
+            bind: 'ios_nav_items',
+            icon: 'dock_to_bottom',
+            label: '自定义底部导航栏入口',
+            sub: '挑选最多 4 个常用页面放到底部，其余自动收进「更多」',
+            buttonText: '自定义',
+            buttonIcon: 'edit',
+            onAction: function () {
+              _openNavEditor(document.getElementById('page-container'));
+            },
+          },
+          {
+            type: 'select',
+            bind: 'ios_nav_more_style',
+            icon: 'more_horiz',
+            label: '「更多」展开方式',
+            sub: '决定点击底栏「更多」时如何呈现其余页面',
+            options: [
+              { value: 'popup', label: '浮层菜单（推荐）' },
+              { value: 'page', label: '独立页面（桌面分段列表）' },
+            ],
+            onChange: function (val) {
+              _moreStyle = (val === 'page') ? 'page' : 'popup';
+            },
+          },
+        ],
+      }]);
+      return Object.assign({}, sec, { groups: groups });
+    });
+  }
+
+  window.__responsiveFilterSettingsSections = _addBottomNavGroup;
+
+  function _refreshNavCard(container) {
+    if (!container) return;
+    var row = container.querySelector('.settings-row[data-bind="ios_nav_items"]');
+    if (!row) return;
+    var body = row.querySelector('.settings-row-body');
+    if (!body) return;
+    var chips = body.querySelector('#ios-nav-chips');
+    if (!chips) {
+      chips = document.createElement('div');
+      chips.id = 'ios-nav-chips';
+      chips.className = 'settings-np-secondary-chips';
+      chips.style.marginTop = '8px';
+      body.appendChild(chips);
+    }
+    chips.innerHTML = _navItems.map(function (id) {
+      var item = NAV_CATALOG.find(function (c) { return c.id === id; });
+      if (!item) return '';
+      return '<span class="md-chip settings-np-chip">' +
+        '<span class="material-symbols-rounded">' + item.icon + '</span>' +
+        '<span class="settings-np-chip-label">' + _t(item.labelKey, item.fallback) + '</span>' +
+      '</span>';
+    }).join('');
+  }
+
+  function _openNavEditor() {
+    var draft = _navItems.slice();
+    var overlay = document.createElement('div');
+    overlay.className = 'dialog-overlay open';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:100020;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.48);padding:16px;box-sizing:border-box;';
+
+    function renderModal() {
+      var gridHtml = NAV_CATALOG.map(function (item) {
+        var idx = draft.indexOf(item.id);
+        var selected = idx >= 0;
+        var disabled = !selected && draft.length >= MAX_NAV_ITEMS;
+        return '' +
+          '<button type="button" class="np-actions-editor-item' +
+            (selected ? ' selected' : '') + (disabled ? ' disabled' : '') +
+            '" data-nav-id="' + item.id + '"' + (disabled ? ' disabled' : '') + '>' +
+            '<span class="material-symbols-rounded np-actions-editor-item-icon">' + item.icon + '</span>' +
+            '<span class="settings-row-body"><span class="np-actions-editor-item-label">' +
+              _t(item.labelKey, item.fallback) +
+            '</span></span>' +
+            '<span class="material-symbols-rounded np-actions-editor-check">' +
+              (selected ? 'check_circle' : 'radio_button_unchecked') +
+            '</span>' +
+          '</button>';
+      }).join('');
+
+      overlay.innerHTML = '' +
+        '<div class="md-dialog np-actions-editor" style="background:var(--md-surface-container-high);border-radius:28px;padding:20px;width:min(380px,calc(100vw - 24px));display:flex;flex-direction:column;gap:14px;">' +
+          '<div style="font-size:18px;font-weight:600;color:var(--md-on-surface);">自定义底部导航栏</div>' +
+          '<div class="np-actions-editor-body">' +
+            '<p class="np-actions-editor-hint">选择 1~4 个常用页面常驻底部导航栏，其余页面自动收纳到「更多」中。</p>' +
+            '<div class="np-actions-editor-grid md-seglist">' + gridHtml + '</div>' +
+          '</div>' +
+          '<div style="display:flex;align-items:center;gap:8px;justify-content:flex-end;">' +
+            '<span class="np-actions-editor-count">已选 ' + draft.length + ' / ' + MAX_NAV_ITEMS + '</span>' +
+            '<button type="button" class="btn-text" data-role="cancel">取消</button>' +
+            '<button type="button" class="btn-filled" data-role="save">保存</button>' +
+          '</div>' +
+        '</div>';
+
+      overlay.querySelectorAll('[data-nav-id]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = this.getAttribute('data-nav-id');
+          var i = draft.indexOf(id);
+          if (i >= 0) {
+            if (draft.length > 1) draft.splice(i, 1);
+          } else if (draft.length < MAX_NAV_ITEMS) {
+            draft.push(id);
+          }
+          renderModal();
+        });
+      });
+
+      var cancelBtn = overlay.querySelector('[data-role="cancel"]');
+      var saveBtn = overlay.querySelector('[data-role="save"]');
+      if (cancelBtn) cancelBtn.addEventListener('click', close);
+      if (saveBtn) {
+        saveBtn.addEventListener('click', function () {
+          _navItems = _normalizeNavItems(draft);
+          if (window.App && App.utils && App.utils.call) {
+            App.utils.call('save_settings', JSON.stringify({ ios_nav_items: _navItems }));
+          }
+          _applyBottomNavLayout();
+          _refreshNavCard(document.getElementById('page-container'));
+          close();
+        });
+      }
+    }
+
+    function close() {
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    }
+
+    overlay.addEventListener('click', function (e) {
+      if (e.target === overlay) close();
+    });
+
+    renderModal();
+    document.body.appendChild(overlay);
+  }
+
+  window.__responsiveBindSettingsSection = function (container, section, settings) {
+    if (!container || !section) return;
+    if (settings) {
+      if (Array.isArray(settings.ios_nav_items)) {
+        _navItems = _normalizeNavItems(settings.ios_nav_items);
+      }
+      if (settings.ios_nav_more_style) {
+        _moreStyle = settings.ios_nav_more_style === 'page' ? 'page' : 'popup';
+      }
+    }
+    if (section.id === 'appearance') {
+      _refreshNavCard(container);
+    }
+  };
+
+  // ── 2. 底部导航（手机）与「更多」────────────────────────────────────
+
+  function _closeMorePopup() {
+    if (_morePopupEl) _morePopupEl.hidden = true;
+    var moreBtn = document.getElementById('nav-more');
+    if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function _navIdForButton(btn) {
+    if (!btn) return '';
+    var id = btn.id;
+    if (id === 'nav-playlists-btn') return 'playlists';
+    if (id === 'nav-settings') return 'settings';
+    for (var i = 0; i < NAV_CATALOG.length; i++) {
+      if (NAV_CATALOG[i].btnId === id) return NAV_CATALOG[i].id;
+    }
+    return btn.getAttribute('data-page') || '';
+  }
+
+  function _navigateToNavItem(id) {
+    _closeMorePopup();
+    _morePageOpen = false;
+    if (!window.App) return;
+    if (id === 'roam') {
+      var roamBtn = document.getElementById('nav-roam');
+      if (roamBtn) roamBtn.click();
+      _syncNavActiveState((App.state && App.state.currentPage) || '');
+      return;
+    }
+    if (typeof App.navigate === 'function') {
+      App.navigate(id);
+      _syncNavActiveState(id);
+      return;
+    }
+    var item = NAV_CATALOG.find(function (c) { return c.id === id; });
+    var el = item && document.getElementById(item.btnId);
+    if (el) el.click();
+  }
+
+  var _morePageOpen = false;
+
+  function _syncNavActiveState(pageId) {
+    if (!_isPhone()) return;
+    var navMain = document.querySelector('#nav-drawer .nav-main');
+    if (!navMain) return;
+    if (_morePageOpen && !document.querySelector('#page-container .ios-more-page')) _morePageOpen = false;
+    if (_morePageOpen) pageId = '__more__';
+    var roamOn = !!(window.App && App.roam && typeof App.roam.isActive === 'function' && App.roam.isActive());
+    var inBar = _navItems.indexOf(pageId) >= 0;
+    navMain.querySelectorAll('.nav-item').forEach(function (b) {
+      if (b.id === 'nav-more') {
+        b.classList.toggle('active', !roamOn && !inBar && pageId !== '');
+        return;
+      }
+      var id = _navIdForButton(b);
+      if (!id) return;
+      if (b.id === 'nav-roam') {
+        b.classList.toggle('active', roamOn);
+        return;
+      }
+      b.classList.toggle('active', !roamOn && id === pageId);
+    });
+  }
+
+  function _openMorePopup() {
+    if (!_morePopupEl) {
+      _morePopupEl = document.createElement('div');
+      _morePopupEl.className = 'ios-more-popup mdx';
+      _morePopupEl.id = 'ios-more-popup';
+      _morePopupEl.hidden = true;
+      document.body.appendChild(_morePopupEl);
+      document.addEventListener('click', function (e) {
+        if (!_morePopupEl || _morePopupEl.hidden) return;
+        var moreBtn = document.getElementById('nav-more');
+        if (_morePopupEl.contains(e.target) || (moreBtn && moreBtn.contains(e.target))) return;
+        _closeMorePopup();
+      });
+    }
+
+    var hidden = _getHiddenNavItems();
+    _morePopupEl.innerHTML =
+      '<div class="md-seglist">' +
+      hidden.map(function (item) {
+        return '' +
+          '<button type="button" class="nav-submenu-item" data-ios-more-id="' + item.id + '">' +
+            '<span class="material-symbols-rounded nav-submenu-item-icon">' + item.icon + '</span>' +
+            '<span class="nav-submenu-item-name">' + _t(item.labelKey, item.fallback) + '</span>' +
+          '</button>';
+      }).join('') +
+      '</div>';
+
+    _morePopupEl.querySelectorAll('[data-ios-more-id]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        _navigateToNavItem(this.getAttribute('data-ios-more-id'));
+      });
+    });
+
+    _morePopupEl.hidden = false;
+    var moreBtn = document.getElementById('nav-more');
+    if (moreBtn) moreBtn.setAttribute('aria-expanded', 'true');
+  }
+
+  function _openMorePage() {
+    _closeMorePopup();
+    var container = document.getElementById('page-container');
+    if (!container) return;
+    _morePageOpen = true;
+    document.body.classList.remove('settings-active');
+    var hidden = _getHiddenNavItems();
+    container.innerHTML = '' +
+      '<div class="ios-more-page">' +
+        '<div class="page-top">' +
+          '<div class="page-header">' +
+            '<div class="page-header-left">' +
+              '<h1 class="page-title">' + _t('nav.more', '更多') + '</h1>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="md-seglist ios-more-list">' +
+          hidden.map(function (item) {
+            return '' +
+              '<button type="button" class="nav-submenu-item" data-ios-more-id="' + item.id + '">' +
+                '<span class="material-symbols-rounded nav-submenu-item-icon">' + item.icon + '</span>' +
+                '<span class="nav-submenu-item-name">' + _t(item.labelKey, item.fallback) + '</span>' +
+              '</button>';
+          }).join('') +
+        '</div>' +
+      '</div>';
+    container.querySelectorAll('[data-ios-more-id]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        _navigateToNavItem(this.getAttribute('data-ios-more-id'));
+      });
+    });
+    _syncNavActiveState('__more__');
+  }
+
+  function _captureDesktopNavOrder() {
+    var navMain = document.querySelector('#nav-drawer .nav-main');
+    if (!navMain) return;
+    _desktopNavOrder = Array.prototype.slice.call(navMain.children);
+  }
+
+  function _restoreDesktopNavOrder() {
+    var navMain = document.querySelector('#nav-drawer .nav-main');
+    if (!navMain || !_desktopNavOrder) return;
+    _desktopNavOrder.forEach(function (el) {
+      if (el && el.parentNode === navMain) navMain.appendChild(el);
+      else if (el) navMain.appendChild(el);
+    });
+  }
+
+  function _applyBottomNavLayout() {
+    var navMain = document.querySelector('#nav-drawer .nav-main');
+    if (!navMain) return;
+    var phone = _isPhone();
+    var moreBtn = document.getElementById('nav-more');
+
+    if (!phone) {
+      // 平板/桌面：恢复原始顺序与全部入口，隐藏底栏专属按钮
+      _restoreDesktopNavOrder();
+      NAV_CATALOG.forEach(function (item) {
+        var el = document.getElementById(item.btnId);
+        if (el) el.classList.remove('ios-nav-hidden');
+      });
+      if (moreBtn) moreBtn.classList.add('ios-nav-hidden');
+      return;
+    }
+
+    var shownSet = {};
+    _navItems.forEach(function (id) { shownSet[id] = 1; });
+
+    // 按用户配置的顺序重排底栏常驻入口，其余收进「更多」
+    _navItems.forEach(function (id) {
+      var item = NAV_CATALOG.find(function (c) { return c.id === id; });
+      var el = item && document.getElementById(item.btnId);
+      if (el) {
+        el.classList.remove('ios-nav-hidden');
+        navMain.appendChild(el);
+      }
+    });
+
+    NAV_CATALOG.forEach(function (item) {
+      if (shownSet[item.id]) return;
+      var el = document.getElementById(item.btnId);
+      if (el) el.classList.add('ios-nav-hidden');
+    });
+
+    if (moreBtn) {
+      var hasHidden = _getHiddenNavItems().length > 0;
+      moreBtn.classList.toggle('ios-nav-hidden', !hasHidden);
+      navMain.appendChild(moreBtn);
+    }
+  }
+
+  // ── 3. 二级页面标题栏、返回拦截与两级设置（手机）────────────────────
+
+  var _subpageTitleText = '';
+  var _wasSubpage = false;
+  var _suppressNextPopAnim = false;
+  var _pendingRevealEl = null;
+  var _pendingRevealTimer = null;
+
+  function _clearInlineMotion(el) {
+    if (!el) return;
+    el.style.transition = '';
+    el.style.transform = '';
+    el.style.borderRadius = '';
+    el.style.opacity = '';
+    el.style.visibility = '';
+    el.classList.remove('mobile-swipe-dragging');
+  }
+
+  function _releasePendingReveal() {
+    if (_pendingRevealTimer) {
+      clearTimeout(_pendingRevealTimer);
+      _pendingRevealTimer = null;
+    }
+    if (_pendingRevealEl) {
+      var el = _pendingRevealEl;
+      _pendingRevealEl = null;
+      _clearInlineMotion(el);
+    }
+  }
+
+  function _holdElementHiddenUntilNextRender(el) {
+    if (!el) return;
+    _releasePendingReveal();
+    _pendingRevealEl = el;
+    el.style.visibility = 'hidden';
+    _pendingRevealTimer = setTimeout(_releasePendingReveal, 450);
+  }
+
+  function _playPageTransition(el, kind) {
+    if (!el || !_isPhone()) return;
+    _clearInlineMotion(el);
+    el.classList.remove('page-enter', 'mobile-anim-push-in', 'mobile-anim-pop-in');
+    void el.offsetWidth;
+    var cls = (kind === 'pop') ? 'mobile-anim-pop-in' : 'mobile-anim-push-in';
+    el.classList.add(cls);
+    var done = false;
+    function cleanup() {
+      if (done) return;
+      done = true;
+      el.classList.remove(cls);
+      el.removeEventListener('animationend', cleanup);
+    }
+    el.addEventListener('animationend', cleanup);
+    setTimeout(cleanup, 380);
+  }
+
+  function _ensureSubpageTitleEl() {
+    var left = document.querySelector('.title-bar-left');
+    if (!left) return null;
+    var el = document.getElementById('ios-subpage-title');
+    if (!el) {
+      el = document.createElement('span');
+      el.id = 'ios-subpage-title';
+      el.className = 'ios-subpage-title';
+      left.appendChild(el);
+    }
+    return el;
+  }
+
+  function _setSubpageTitle(text) {
+    _subpageTitleText = text || '';
+    var el = _ensureSubpageTitleEl();
+    if (el) el.textContent = _subpageTitleText;
+  }
+
+  function _detectSubpage() {
+    if (!_isPhone()) return false;
+    if (document.body.classList.contains('np-fullscreen')) return false;
+    if (document.body.classList.contains('ios-settings-detail')) return true;
+
+    var curPage = (window.App && App.state && App.state.currentPage) || '';
+    var curParams = (window.App && App.state && App.state.currentPageParams) || null;
+    if (curPage === 'search' || curPage === 'about' || curPage === 'yearly_report') return true;
+    if (curPage === 'playlists' && curParams && curParams.playlist_id) return true;
+    if (curPage === 'your_mix' && curParams && curParams.mix_detail) return true;
+
+    var container = document.getElementById('page-container');
+    if (!container) return false;
+    if (container.querySelector('.detail-header, .artist-detail-body, .ym-mix-detail-page, .search-page, .playlist-header')) {
+      return true;
+    }
+    return false;
+  }
+
+  function _syncSubpageState(opts) {
+    opts = opts || {};
+    var prevSub = _wasSubpage;
+    var isSub = _detectSubpage();
+    _wasSubpage = isSub;
+
+    var curPage = (window.App && App.state && App.state.currentPage) || '';
+    var isSettingsDetail = document.body.classList.contains('ios-settings-detail');
+
+    document.body.classList.toggle('ios-subpage', isSub);
+
+    var backBtn = document.getElementById('title-bar-back');
+    if (backBtn && isSub) {
+      backBtn.disabled = false;
+      backBtn.style.opacity = '1';
+      backBtn.style.pointerEvents = 'auto';
+    }
+
+    if (!isSettingsDetail) {
+      var titleEl = _ensureSubpageTitleEl();
+      if (titleEl) {
+        if (!isSub) {
+          titleEl.textContent = '';
+        } else if (curPage === 'search') {
+          titleEl.textContent = _t('common.search', '搜索');
+        } else if (curPage === 'about') {
+          titleEl.textContent = _t('settings.section.about', '关于');
+        } else if (curPage === 'yearly_report') {
+          titleEl.textContent = _t('yearlyReport.title', '年度周报');
+        } else {
+          var h = document.querySelector('#page-container .detail-name, #page-container .ym-mix-detail-title, #page-container .playlist-title');
+          titleEl.textContent = h ? (h.textContent || '').trim() : '';
+        }
+      }
+    }
+
+    _releasePendingReveal();
+
+    if (!opts.skipAnim && !isSettingsDetail && !document.body.classList.contains('np-fullscreen')) {
+      var container = document.getElementById('page-container');
+      if (isSub && !prevSub) {
+        _playPageTransition(container, 'push');
+      } else if (!isSub && prevSub) {
+        if (!_suppressNextPopAnim) {
+          _playPageTransition(container, 'pop');
+        }
+      }
+    }
+    _suppressNextPopAnim = false;
+  }
+
+  function _enhanceSettingsTwoLevel() {
+    var nav = document.getElementById('settings-nav');
+    if (!nav || nav.dataset.iosTwoLevelBound === '1') return;
+    nav.dataset.iosTwoLevelBound = '1';
+
+    document.body.classList.remove('ios-settings-detail');
+    _setSubpageTitle('');
+
+    nav.querySelectorAll('.settings-nav-item').forEach(function (item) {
+      if (!item.querySelector('.ios-settings-chevron')) {
+        var chev = document.createElement('span');
+        chev.className = 'material-symbols-rounded ios-settings-chevron';
+        chev.textContent = 'chevron_right';
+        item.appendChild(chev);
+      }
+      item.addEventListener('click', function () {
+        if (!_isPhone()) return;
+        var labelEl = this.querySelector('.settings-nav-label');
+        _setSubpageTitle(labelEl ? (labelEl.textContent || '').trim() : '');
+        document.body.classList.add('ios-settings-detail');
+        var pane = document.getElementById('content-pane');
+        if (pane) pane.scrollTop = 0;
+        _syncSubpageState({ skipAnim: true });
+        _playPageTransition(document.querySelector('.settings-content'), 'push');
+      });
+    });
+
+    _syncSubpageState({ skipAnim: true });
+  }
+
+  function _exitSettingsDetail(skipAnim) {
+    if (!document.body.classList.contains('ios-settings-detail')) return false;
+    var sc = document.querySelector('.settings-content');
+    document.body.classList.remove('ios-settings-detail');
+    _clearInlineMotion(sc);
+    _setSubpageTitle('');
+    var pane = document.getElementById('content-pane');
+    if (pane) pane.scrollTop = 0;
+    _syncSubpageState({ skipAnim: true });
+    if (!skipAnim) {
+      _playPageTransition(document.querySelector('.settings-nav'), 'pop');
+    }
+    return true;
+  }
+
+  function _setupSubpageObserver() {
+    _ensureSubpageTitleEl();
+
+    // 手机布局拦截标题栏返回按钮：
+    // 1) 设置二级 → 一级分类列表；2) 原位详情（专辑/艺术家/探新混合）→ 回父列表
+    var backBtn = document.getElementById('title-bar-back');
+    if (backBtn) {
+      backBtn.addEventListener('click', function (e) {
+        if (!_isPhone()) return;
+        if (_exitSettingsDetail()) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return;
+        }
+        var curPage = (window.App && App.state && App.state.currentPage) || '';
+        var c = document.getElementById('page-container');
+        if (c && curPage === 'albums' && c.querySelector('.detail-header')) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          App.navigate('albums');
+          return;
+        }
+        if (c && curPage === 'artists' && c.querySelector('.artist-detail-body')) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          App.navigate('artists');
+          return;
+        }
+        if (c && curPage === 'your_mix' && c.querySelector('.ym-mix-detail-page')) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          App.navigate('your_mix');
+          return;
+        }
+      }, true);
+    }
+
+    var container = document.getElementById('page-container');
+    if (container && window.MutationObserver) {
+      var mo = new MutationObserver(function () {
+        if (!document.getElementById('settings-nav')) {
+          document.body.classList.remove('ios-settings-detail');
+        } else {
+          _enhanceSettingsTwoLevel();
+        }
+        _syncSubpageState();
+        if (_isPhone()) _syncNavActiveState((App.state && App.state.currentPage) || '');
+      });
+      mo.observe(container, { childList: true, subtree: false });
+    }
+  }
+
+  // ── 4. 全屏 Now Playing Sheet（迷你播放器 ⇄ 整窗 Sheet）───────────────
+
+  var _suppressSegCapture = false;
+  // 紧凑布局只保留 solo / lyrics 两种模式；记住桌面侧栏原本的内容模式，
+  // 窗口放宽回桌面（≥1100px）时还原，避免手机上的临时切换污染桌面右栏。
+  var _compactBaseMode = null;
+
+  function _rememberCompactBaseMode() {
+    if (_compactBaseMode) return;
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    if (pane.classList.contains('np-content-duo')) _compactBaseMode = 'duo';
+    else if (pane.classList.contains('np-content-lyrics')) _compactBaseMode = 'lyrics';
+    else if (pane.classList.contains('np-content-solo')) _compactBaseMode = 'solo';
+  }
+
+  function _restoreCompactBaseMode() {
+    if (!_compactBaseMode) return;
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    var base = _compactBaseMode;
+    _compactBaseMode = null;
+    if (window.App && App.nowPlaying && typeof App.nowPlaying.setContentMode === 'function') {
+      App.nowPlaying.setContentMode(base, false);
+    }
+  }
+
+  function _setPhoneNpMode(mode) {
+    if (_isCompact()) _rememberCompactBaseMode();
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    pane.classList.remove('ios-queue-open');
+    var qPanel = pane.querySelector('.np-panel--queue');
+    if (qPanel) qPanel.classList.remove('active');
+    if (window.App && App.nowPlaying && typeof App.nowPlaying.setContentMode === 'function') {
+      _suppressSegCapture = true;
+      try {
+        App.nowPlaying.setContentMode(mode, false);
+      } finally {
+        _suppressSegCapture = false;
+      }
+      return;
+    }
+    var targetSeg = pane.querySelector('.np-content-seg[data-mode="' + mode + '"]');
+    if (targetSeg) {
+      _suppressSegCapture = true;
+      try {
+        targetSeg.click();
+      } finally {
+        _suppressSegCapture = false;
+      }
+    } else {
+      pane.classList.remove('np-content-solo', 'np-content-duo', 'np-content-lyrics');
+      pane.classList.add('np-content-' + mode);
+    }
+  }
+
+  // 直接走桌面 updateQueue 渲染（空队列与桌面一致：列表清空），不再自造空态卡片
+  function _refreshPhoneQueuePanel() {
+    var q = (window.App && App.state && Array.isArray(App.state.queue)) ? App.state.queue : [];
+    var idx = (window.App && App.state && typeof App.state.currentQueueIndex === 'number')
+      ? App.state.currentQueueIndex
+      : 0;
+    if (window.App && App.nowPlaying && typeof App.nowPlaying.updateQueue === 'function') {
+      App.nowPlaying.updateQueue(q, idx);
+    }
+  }
+
+  var _npSheetCloseTimer = null;
+  var _amCoverGhost = null;
+  var _amHiddenTarget = null;
+  var _amPendingCleanup = null;
+
+  var _AM_SPRING = 'cubic-bezier(0.28, 0.88, 0.24, 1)';
+  var _AM_SHEET_EASE = 'cubic-bezier(0.32, 0.72, 0, 1)';
+
+  function _reducedMotion() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  function _cancelActiveCoverMorph() {
+    if (_amPendingCleanup) {
+      var fn = _amPendingCleanup;
+      _amPendingCleanup = null;
+      fn();
+    }
+    if (_amCoverGhost && _amCoverGhost.parentNode) {
+      _amCoverGhost.parentNode.removeChild(_amCoverGhost);
+    }
+    _amCoverGhost = null;
+    if (_amHiddenTarget) {
+      _amHiddenTarget.style.opacity = '';
+      _amHiddenTarget = null;
+    }
+  }
+
+  function _readRadiusPx(el, fallback) {
+    if (!el) return fallback;
+    var r = parseFloat(window.getComputedStyle(el).borderRadius);
+    return isFinite(r) ? r : fallback;
+  }
+
+  function _spawnCoverGhost(sourceEl, targetRect, targetRadius) {
+    var ghost = document.createElement('div');
+    ghost.className = 'mobile-am-cover-ghost';
+    ghost.style.left = targetRect.left + 'px';
+    ghost.style.top = targetRect.top + 'px';
+    ghost.style.width = targetRect.width + 'px';
+    ghost.style.height = targetRect.height + 'px';
+    ghost.style.borderRadius = targetRadius + 'px';
+
+    var img = sourceEl && sourceEl.querySelector('img');
+    var src = img && img.style.display !== 'none' ? img.getAttribute('src') : '';
+    if (!src) {
+      var fallbackImg = document.getElementById('np-cover-img') || document.getElementById('mini-cover-img');
+      if (fallbackImg && fallbackImg.style.display !== 'none') src = fallbackImg.getAttribute('src') || '';
+    }
+    if (src) {
+      var gImg = document.createElement('img');
+      gImg.src = src;
+      gImg.alt = '';
+      ghost.appendChild(gImg);
+    } else {
+      var icon = document.createElement('span');
+      icon.className = 'material-symbols-rounded';
+      icon.textContent = 'music_note';
+      icon.style.fontSize = Math.max(20, Math.round(targetRect.width * 0.38)) + 'px';
+      ghost.appendChild(icon);
+    }
+    document.body.appendChild(ghost);
+    return ghost;
+  }
+
+  function _morphCover(fromRect, fromRadius, toEl, sourceEl, durationMs, easing, premeasuredToRect, premeasuredToRadius) {
+    if (_reducedMotion() || !fromRect || !toEl || !toEl.animate) return false;
+    if (fromRect.width < 4 || fromRect.height < 4) return false;
+    var toRect = premeasuredToRect || toEl.getBoundingClientRect();
+    if (!toRect || toRect.width < 4 || toRect.height < 4) return false;
+
+    _cancelActiveCoverMorph();
+
+    var toRadius = (typeof premeasuredToRadius === 'number') ? premeasuredToRadius : _readRadiusPx(toEl, 14);
+    var growing = toRect.width >= fromRect.width;
+    var baseRect = growing ? toRect : fromRect;
+    var baseRadius = growing ? toRadius : fromRadius;
+    var ghost = _spawnCoverGhost(sourceEl || toEl, baseRect, baseRadius);
+    _amCoverGhost = ghost;
+    _amHiddenTarget = toEl;
+    toEl.style.opacity = '0';
+
+    var frames;
+    if (growing) {
+      var dx = fromRect.left - toRect.left;
+      var dy = fromRect.top - toRect.top;
+      var sx = fromRect.width / toRect.width;
+      var sy = fromRect.height / toRect.height;
+      var startRadius = Math.round(fromRadius / Math.max(0.12, Math.min(sx, sy)));
+      frames = [
+        {
+          transform: 'translate3d(' + dx.toFixed(1) + 'px, ' + dy.toFixed(1) + 'px, 0) scale(' + sx.toFixed(4) + ', ' + sy.toFixed(4) + ')',
+          borderRadius: startRadius + 'px',
+          boxShadow: '0 6px 18px rgba(0, 0, 0, 0.18)'
+        },
+        {
+          transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
+          borderRadius: toRadius + 'px',
+          boxShadow: '0 16px 40px rgba(0, 0, 0, 0.28)'
+        }
+      ];
+    } else {
+      var sdx = toRect.left - fromRect.left;
+      var sdy = toRect.top - fromRect.top;
+      var ssx = toRect.width / fromRect.width;
+      var ssy = toRect.height / fromRect.height;
+      var endRadius = Math.round(toRadius / Math.max(0.12, Math.min(ssx, ssy)));
+      frames = [
+        {
+          transform: 'translate3d(0px, 0px, 0) scale(1, 1)',
+          borderRadius: fromRadius + 'px',
+          boxShadow: '0 16px 40px rgba(0, 0, 0, 0.28)'
+        },
+        {
+          transform: 'translate3d(' + sdx.toFixed(1) + 'px, ' + sdy.toFixed(1) + 'px, 0) scale(' + ssx.toFixed(4) + ', ' + ssy.toFixed(4) + ')',
+          borderRadius: endRadius + 'px',
+          boxShadow: '0 4px 12px rgba(0, 0, 0, 0.14)'
+        }
+      ];
+    }
+
+    var finished = false;
+    function finish() {
+      if (finished) return;
+      finished = true;
+      if (_amCoverGhost === ghost) _amCoverGhost = null;
+      if (ghost.parentNode) ghost.parentNode.removeChild(ghost);
+      if (_amHiddenTarget === toEl) _amHiddenTarget = null;
+      toEl.style.opacity = '';
+    }
+    _amPendingCleanup = finish;
+
+    var anim = ghost.animate(frames, {
+      duration: durationMs || 400,
+      easing: easing || _AM_SPRING,
+      fill: 'forwards'
+    });
+    anim.onfinish = finish;
+    anim.oncancel = finish;
+    setTimeout(finish, (durationMs || 400) + 90);
+    return true;
+  }
+
+  function _getVisibleNpCoverEl(pane) {
+    if (!pane) return null;
+    var isCompactMode = pane.classList.contains('np-content-lyrics') || pane.classList.contains('ios-queue-open');
+    return document.getElementById(isCompactMode ? 'np-mini-cover' : 'np-cover');
+  }
+
+  function _animateStaggerIn(els, dy, duration, delay) {
+    if (_reducedMotion()) return;
+    els.forEach(function (el) {
+      if (!el || !el.animate || window.getComputedStyle(el).display === 'none') return;
+      el.animate([
+        { opacity: 0, transform: 'translate3d(0, ' + (dy || 16) + 'px, 0)' },
+        { opacity: 1, transform: 'translate3d(0, 0, 0)' }
+      ], {
+        duration: duration || 300,
+        delay: delay || 50,
+        easing: _AM_SHEET_EASE,
+        fill: 'backwards'
+      });
+    });
+  }
+
+  function _glideElementFrom(el, prevRect, duration) {
+    if (_reducedMotion() || !el || !prevRect || !el.animate) return;
+    if (window.getComputedStyle(el).display === 'none') return;
+    var nowRect = el.getBoundingClientRect();
+    var dy = prevRect.top - nowRect.top;
+    if (Math.abs(dy) < 1.5) return;
+    el.animate([
+      { transform: 'translate3d(0, ' + dy.toFixed(1) + 'px, 0)' },
+      { transform: 'translate3d(0, 0, 0)' }
+    ], {
+      duration: duration || 360,
+      easing: _AM_SPRING,
+      fill: 'none'
+    });
+  }
+
+  function _captureNpModeTransition(pane) {
+    if (!pane || !pane.classList.contains('fullscreen') || _reducedMotion()) return null;
+    var fromCover = _getVisibleNpCoverEl(pane);
+    var fromIsCompact = pane.classList.contains('np-content-lyrics') || pane.classList.contains('ios-queue-open');
+    var mainCtrl = pane.querySelector('.np-main-controls');
+    return {
+      fromIsCompact: fromIsCompact,
+      fromCoverEl: fromCover,
+      fromCoverRect: fromCover ? fromCover.getBoundingClientRect() : null,
+      fromCoverRadius: _readRadiusPx(fromCover, fromIsCompact ? 10 : 16),
+      mainCtrlRect: mainCtrl ? mainCtrl.getBoundingClientRect() : null
+    };
+  }
+
+  function _playNpModeTransition(pane, snap) {
+    if (!pane || !snap || _reducedMotion()) return;
+    var toIsCompact = pane.classList.contains('np-content-lyrics') || pane.classList.contains('ios-queue-open');
+    var toCover = _getVisibleNpCoverEl(pane);
+    var mainCtrl = pane.querySelector('.np-main-controls');
+
+    // 1. 封面共享元素 morph：solo 大封面 ⇄ 歌词/队列顶部迷你封面
+    if (snap.fromIsCompact !== toIsCompact && snap.fromCoverRect && toCover) {
+      _morphCover(snap.fromCoverRect, snap.fromCoverRadius, toCover, snap.fromCoverEl, 400, _AM_SPRING);
+    }
+
+    // 2. 底部主控制条 FLIP 滑移
+    if (mainCtrl && snap.mainCtrlRect) {
+      _glideElementFrom(mainCtrl, snap.mainCtrlRect, 360);
+    }
+
+    // 3. 内容错峰浮现
+    if (pane.classList.contains('ios-queue-open')) {
+      if (!snap.fromIsCompact) {
+        _animateStaggerIn([pane.querySelector('.np-mini-text')], 12, 280, 60);
+      }
+      _animateStaggerIn([pane.querySelector('.np-panel--queue')], 22, 320, 50);
+    } else if (pane.classList.contains('np-content-lyrics')) {
+      if (!snap.fromIsCompact) {
+        _animateStaggerIn([pane.querySelector('.np-mini-text')], 12, 280, 60);
+      }
+      _animateStaggerIn([pane.querySelector('.np-panel--lyrics')], 22, 340, 55);
+    } else {
+      _animateStaggerIn([
+        pane.querySelector('.np-track-meta'),
+        pane.querySelector('.np-progress-wrap'),
+        pane.querySelector('.np-secondary-controls')
+      ], 14, 300, 75);
+    }
+  }
+
+  function _resetMainDepth() {
+    var cp = document.getElementById('content-pane');
+    if (!cp) return;
+    cp.style.transition = '';
+    cp.style.transform = '';
+    cp.style.borderRadius = '';
+    cp.style.filter = '';
+  }
+
+  function _notifySheet(enter) {
+    if (window.App && App.nowPlaying) {
+      var fn = enter ? App.nowPlaying.compactSheetEnter : App.nowPlaying.compactSheetLeave;
+      if (typeof fn === 'function') {
+        try { fn(); } catch (e) { /* noop */ }
+      }
+    }
+  }
+
+  function _openPhoneNowPlaying() {
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    if (_npSheetCloseTimer) {
+      clearTimeout(_npSheetCloseTimer);
+      _npSheetCloseTimer = null;
+    }
+    _cancelActiveCoverMorph();
+    _clearInlineMotion(pane);
+    _resetMainDepth();
+
+    // 1. 在隐藏迷你播放器之前量取它和封面的位置
+    var mini = document.getElementById('mini-player');
+    var miniCover = mini ? mini.querySelector('.mini-player-cover') : null;
+    var miniRect = mini ? mini.getBoundingClientRect() : null;
+    var miniCoverRect = miniCover ? miniCover.getBoundingClientRect() : null;
+    var miniCoverRadius = _readRadiusPx(miniCover, 12);
+
+    pane.classList.remove('collapsed', 'ios-queue-open', 'mobile-sheet-closing');
+    var qPanel = pane.querySelector('.np-panel--queue');
+    if (qPanel) qPanel.classList.remove('active');
+
+    // 紧凑布局同样支持三种内容模式（duo = pivot 队列/歌词浏览视图，与桌面默认一致），缺类时兜底 duo
+    if (!pane.classList.contains('np-content-solo') &&
+        !pane.classList.contains('np-content-lyrics') &&
+        !pane.classList.contains('np-content-duo')) {
+      _setPhoneNpMode('duo');
+    }
+
+    pane.classList.add('fullscreen');
+    document.body.classList.remove('player-collapsed');
+    document.body.classList.add('np-fullscreen');
+    _syncSubpageState({ skipAnim: true });
+    _notifySheet(true);
+
+    if (!_reducedMotion() && pane.animate) {
+      // 2. 先量取落位后的封面位置，再启动 Sheet 位移动画
+      var targetCover = _getVisibleNpCoverEl(pane);
+      var targetCoverRect = targetCover ? targetCover.getBoundingClientRect() : null;
+      var targetCoverRadius = _readRadiusPx(targetCover, 16);
+
+      var startY = miniRect ? Math.max(0, miniRect.top) : window.innerHeight;
+      pane.animate([
+        { transform: 'translate3d(0, ' + startY.toFixed(0) + 'px, 0)', borderRadius: '22px', opacity: 0.65 },
+        { transform: 'translate3d(0, 0, 0)', borderRadius: '0px', opacity: 1 }
+      ], {
+        duration: 360,
+        easing: _AM_SHEET_EASE,
+        fill: 'none'
+      });
+
+      if (miniCoverRect && targetCover && targetCoverRect) {
+        _morphCover(miniCoverRect, miniCoverRadius, targetCover, miniCover, 400, _AM_SPRING, targetCoverRect, targetCoverRadius);
+      }
+
+      _animateStaggerIn([
+        pane.querySelector('.np-top-bar'),
+        pane.querySelector('.np-track-meta'),
+        pane.querySelector('.np-mini-text'),
+        pane.querySelector('.np-progress-wrap'),
+        pane.querySelector('.np-main-controls'),
+        pane.querySelector('.np-secondary-controls'),
+        pane.querySelector('.np-panel--lyrics.active')
+      ], 16, 300, 60);
+    }
+  }
+
+  function _finishClosePhoneNowPlaying() {
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    _clearInlineMotion(pane);
+    _resetMainDepth();
+    var cBig = document.getElementById('np-cover');
+    var cMini = document.getElementById('np-mini-cover');
+    if (cBig) cBig.style.visibility = '';
+    if (cMini) cMini.style.visibility = '';
+    pane.classList.remove('fullscreen', 'ios-queue-open', 'mobile-sheet-opening', 'mobile-sheet-closing');
+    var qPanel = pane.querySelector('.np-panel--queue');
+    if (qPanel) qPanel.classList.remove('active');
+    pane.classList.add('collapsed');
+    document.body.classList.remove('np-fullscreen');
+    document.body.classList.add('player-collapsed');
+    _notifySheet(false);
+    _syncSubpageState({ skipAnim: true });
+  }
+
+  function _closePhoneNowPlaying(immediate) {
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    if (_npSheetCloseTimer) {
+      clearTimeout(_npSheetCloseTimer);
+      _npSheetCloseTimer = null;
+    }
+    if (immediate || _reducedMotion() || !pane.classList.contains('fullscreen') || !pane.animate) {
+      _cancelActiveCoverMorph();
+      _finishClosePhoneNowPlaying();
+      return;
+    }
+
+    // 1. 先在落位（0,0）量取当前封面
+    var fromCover = _getVisibleNpCoverEl(pane);
+    var fromCoverRect = fromCover ? fromCover.getBoundingClientRect() : null;
+    var fromCoverRadius = _readRadiusPx(fromCover, 16);
+
+    // 2. 露出下方主页面与迷你播放器后量取迷你封面落点
+    _resetMainDepth();
+    document.body.classList.remove('np-fullscreen');
+    document.body.classList.add('player-collapsed');
+
+    var mini = document.getElementById('mini-player');
+    var miniCover = mini ? mini.querySelector('.mini-player-cover') : null;
+    var miniRect = mini ? mini.getBoundingClientRect() : null;
+    var miniCoverRect = miniCover ? miniCover.getBoundingClientRect() : null;
+    var miniCoverRadius = _readRadiusPx(miniCover, 12);
+
+    if (fromCoverRect && miniCover && miniCoverRect && miniCoverRect.width >= 4 && miniCoverRect.height >= 4) {
+      if (fromCover) fromCover.style.visibility = 'hidden';
+      _morphCover(fromCoverRect, fromCoverRadius, miniCover, fromCover, 360, _AM_SHEET_EASE, miniCoverRect, miniCoverRadius);
+    }
+
+    var endY = miniRect && miniRect.height > 0 ? Math.max(window.innerHeight * 0.72, miniRect.top) : window.innerHeight;
+    pane.classList.add('mobile-sheet-closing');
+    pane.style.transition = 'none';
+
+    var sheetAnim = pane.animate([
+      { transform: 'translate3d(0, 0, 0)', borderRadius: '0px', opacity: 1 },
+      { transform: 'translate3d(0, ' + endY.toFixed(0) + 'px, 0)', borderRadius: '24px', opacity: 0 }
+    ], {
+      duration: 310,
+      easing: _AM_SHEET_EASE,
+      fill: 'forwards'
+    });
+
+    var done = false;
+    function onEnd() {
+      if (done) return;
+      done = true;
+      if (_npSheetCloseTimer) {
+        clearTimeout(_npSheetCloseTimer);
+        _npSheetCloseTimer = null;
+      }
+      try { sheetAnim.cancel(); } catch (e) { /* noop */ }
+      _finishClosePhoneNowPlaying();
+    }
+    sheetAnim.onfinish = onEnd;
+    _npSheetCloseTimer = setTimeout(onEnd, 350);
+  }
+
+  function _setupPhonePlaybackBehavior() {
+    if (_isCompact()) {
+      _closePhoneNowPlaying(true);
+    }
+
+    var mini = document.getElementById('mini-player');
+    if (mini) {
+      var miniSwipeSuppressClickUntil = 0;
+
+      // 点击迷你播放器主体 → 直接展开全屏 Sheet
+      mini.addEventListener('click', function (e) {
+        if (!_isCompact()) return;
+        if (Date.now() < miniSwipeSuppressClickUntil) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return;
+        }
+        if (e.target.closest('button') || e.target.closest('.mini-player-progress-inline')) return;
+        e.stopImmediatePropagation();
+        _openPhoneNowPlaying();
+      }, true);
+
+      // 迷你播放器左右滑动：下一首 / 上一首
+      var mActive = false;
+      var mLocked = false;
+      var mStartX = 0;
+      var mStartY = 0;
+      var mStartTime = 0;
+      var mLastDx = 0;
+      var mSlideTimer = null;
+
+      mini.addEventListener('touchstart', function (e) {
+        if (!_isCompact() || e.touches.length !== 1) return;
+        if (e.target.closest('button') || e.target.closest('.mini-player-progress-inline')) return;
+        var t = e.touches[0];
+        mActive = true;
+        mLocked = false;
+        mStartX = t.clientX;
+        mStartY = t.clientY;
+        mStartTime = Date.now();
+        mLastDx = 0;
+      }, { passive: true });
+
+      mini.addEventListener('touchmove', function (e) {
+        if (!mActive || e.touches.length !== 1) return;
+        var leftEl = mini.querySelector('.mini-player-left');
+        if (!leftEl) return;
+        var t = e.touches[0];
+        var dx = t.clientX - mStartX;
+        var dy = Math.abs(t.clientY - mStartY);
+
+        if (!mLocked) {
+          if (dy > 14 && dy > Math.abs(dx)) {
+            mActive = false;
+            return;
+          }
+          if (Math.abs(dx) > 10 && Math.abs(dx) > dy * 1.2) {
+            mLocked = true;
+            if (mSlideTimer) { clearTimeout(mSlideTimer); mSlideTimer = null; }
+            leftEl.style.transition = 'none';
+          } else {
+            return;
+          }
+        }
+
+        if (e.cancelable) e.preventDefault();
+        mLastDx = dx;
+        var damped = Math.max(-88, Math.min(88, dx * 0.72));
+        var op = Math.max(0.45, 1 - Math.abs(dx) / 210);
+        leftEl.style.transform = 'translate3d(' + damped.toFixed(1) + 'px, 0, 0)';
+        leftEl.style.opacity = op.toFixed(3);
+      }, { passive: false });
+
+      function _finishMiniSwipe(cancelled) {
+        if (!mActive) return;
+        var wasLocked = mLocked;
+        var dx = mLastDx;
+        var dt = Math.max(1, Date.now() - mStartTime);
+        var vx = dx / dt;
+        mActive = false;
+        mLocked = false;
+        mLastDx = 0;
+
+        if (!wasLocked) return;
+        miniSwipeSuppressClickUntil = Date.now() + 340;
+
+        var leftEl = mini.querySelector('.mini-player-left');
+        if (!leftEl) return;
+
+        var triggerNext = !cancelled && (dx < -46 || vx < -0.42);
+        var triggerPrev = !cancelled && (dx > 46 || vx > 0.42);
+
+        if (triggerNext || triggerPrev) {
+          var outX = triggerNext ? -46 : 46;
+          var inX = triggerNext ? 34 : -34;
+          leftEl.style.transition = 'transform 130ms cubic-bezier(0.3, 0, 0.8, 0.15), opacity 130ms ease';
+          leftEl.style.transform = 'translate3d(' + outX + 'px, 0, 0)';
+          leftEl.style.opacity = '0';
+
+          mSlideTimer = setTimeout(function () {
+            if (window.App && App.backend) {
+              if (triggerNext && typeof App.backend.next_track === 'function') {
+                App.backend.next_track();
+              } else if (triggerPrev && typeof App.backend.prev_track === 'function') {
+                App.backend.prev_track();
+              }
+            }
+            leftEl.style.transition = 'none';
+            leftEl.style.transform = 'translate3d(' + inX + 'px, 0, 0)';
+            leftEl.style.opacity = '0';
+            void leftEl.offsetWidth;
+            leftEl.style.transition = 'transform 250ms cubic-bezier(0.28, 0.88, 0.24, 1), opacity 220ms ease';
+            leftEl.style.transform = 'translate3d(0, 0, 0)';
+            leftEl.style.opacity = '1';
+            mSlideTimer = setTimeout(function () {
+              leftEl.style.transition = '';
+              leftEl.style.transform = '';
+              leftEl.style.opacity = '';
+              mSlideTimer = null;
+            }, 260);
+          }, 130);
+        } else {
+          leftEl.style.transition = 'transform 220ms cubic-bezier(0.28, 0.88, 0.24, 1), opacity 200ms ease';
+          leftEl.style.transform = 'translate3d(0, 0, 0)';
+          leftEl.style.opacity = '1';
+          mSlideTimer = setTimeout(function () {
+            leftEl.style.transition = '';
+            leftEl.style.transform = '';
+            leftEl.style.opacity = '';
+            mSlideTimer = null;
+          }, 230);
+        }
+      }
+
+      mini.addEventListener('touchend', function () { _finishMiniSwipe(false); }, { passive: true });
+      mini.addEventListener('touchcancel', function () { _finishMiniSwipe(true); }, { passive: true });
+    }
+
+    // 左上收起按钮 → 收回迷你播放器
+    var collapseBtn = document.getElementById('btn-collapse');
+    if (collapseBtn) {
+      collapseBtn.addEventListener('click', function (e) {
+        if (!_isCompact()) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        _closePhoneNowPlaying();
+      }, true);
+    }
+
+    // 顶栏右侧队列按钮：与歌词互斥（打开队列时把大封面 morph 成顶部迷你封面）
+    var queueBtn = document.getElementById('btn-ios-queue');
+    if (queueBtn) {
+      queueBtn.addEventListener('click', function (e) {
+        if (!_isCompact()) return;
+        e.preventDefault();
+        var pane = document.getElementById('now-playing-pane');
+        if (!pane) return;
+        var snap = _captureNpModeTransition(pane);
+        var qPanel = pane.querySelector('.np-panel--queue');
+        if (pane.classList.contains('ios-queue-open')) {
+          _setPhoneNpMode('solo');
+          _playNpModeTransition(pane, snap);
+        } else {
+          pane.classList.add('ios-queue-open');
+          if (qPanel) qPanel.classList.add('active');
+          _playNpModeTransition(pane, snap);
+          requestAnimationFrame(function () {
+            _refreshPhoneQueuePanel();
+          });
+        }
+      });
+    }
+
+    // 点击 solo / lyrics 分段：捕获阶段先量封面位置，冒泡阶段在 now_playing 更新完类后播转场
+    var contentSwitch = document.getElementById('np-content-switch');
+    if (contentSwitch) {
+      var pendingSegSnap = null;
+      contentSwitch.addEventListener('click', function (e) {
+        if (_suppressSegCapture || !_isCompact()) return;
+        var seg = e.target.closest('.np-content-seg');
+        if (!seg) return;
+        var pane = document.getElementById('now-playing-pane');
+        if (!pane || !pane.classList.contains('fullscreen')) return;
+        var targetMode = seg.getAttribute('data-mode');
+        var curIsQueue = pane.classList.contains('ios-queue-open');
+        var curIsLyrics = !curIsQueue && pane.classList.contains('np-content-lyrics');
+        var curIsSolo = !curIsQueue && pane.classList.contains('np-content-solo');
+        if ((targetMode === 'solo' && curIsSolo) || (targetMode === 'lyrics' && curIsLyrics)) {
+          pendingSegSnap = null;
+          return;
+        }
+        pendingSegSnap = _captureNpModeTransition(pane);
+      }, true);
+
+      contentSwitch.addEventListener('click', function (e) {
+        if (_suppressSegCapture) return;
+        var seg = e.target.closest('.np-content-seg');
+        if (!seg) return;
+        var pane = document.getElementById('now-playing-pane');
+        if (!pane) return;
+        pane.classList.remove('ios-queue-open');
+        var qPanel = pane.querySelector('.np-panel--queue');
+        if (qPanel) qPanel.classList.remove('active');
+        if (pendingSegSnap && _isCompact()) {
+          var snap = pendingSegSnap;
+          pendingSegSnap = null;
+          _playNpModeTransition(pane, snap);
+        }
+      }, false);
+    }
+
+    // 点击歌词/队列顶部的迷你信息条 → 回到 solo 大封面
+    var npMiniInfo = document.getElementById('np-mini-info');
+    if (npMiniInfo) {
+      npMiniInfo.addEventListener('click', function (e) {
+        if (!_isCompact()) return;
+        if (e.target.closest('button')) return;
+        var pane = document.getElementById('now-playing-pane');
+        if (!pane || !pane.classList.contains('fullscreen')) return;
+        if (pane.classList.contains('np-content-lyrics') || pane.classList.contains('ios-queue-open')) {
+          var snap = _captureNpModeTransition(pane);
+          _setPhoneNpMode('solo');
+          _playNpModeTransition(pane, snap);
+        }
+      });
+    }
+
+    // 紧凑布局键盘兜底：Esc 依次关「更多」弹层 / 设置二级 / 全屏播放 Sheet
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape' || !_isCompact()) return;
+      if (window.App && App.utils && App.utils.hasOpenModal && App.utils.hasOpenModal()) return;
+      if (_morePopupEl && !_morePopupEl.hidden) {
+        e.preventDefault();
+        _closeMorePopup();
+        return;
+      }
+      if (document.body.classList.contains('ios-settings-detail')) {
+        e.preventDefault();
+        _exitSettingsDetail();
+        return;
+      }
+      var pane = document.getElementById('now-playing-pane');
+      if (pane && pane.classList.contains('fullscreen')) {
+        e.preventDefault();
+        _closePhoneNowPlaying();
+      }
+    });
+
+    // 手机底部导航：捕获阶段统一接管（避免桌面侧栏的旧点击逻辑掺和）
+    var navDrawer = document.getElementById('nav-drawer');
+    if (navDrawer) {
+      navDrawer.addEventListener('click', function (e) {
+        if (!_isPhone()) return;
+        var btn = e.target.closest('.nav-item');
+        if (!btn) return;
+        if (btn.id === 'nav-roam') {
+          _closeMorePopup();
+          _suppressNextPopAnim = true;
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (btn.id === 'nav-more') {
+          if (_moreStyle === 'page') {
+            _openMorePage();
+          } else if (_morePopupEl && !_morePopupEl.hidden) {
+            _closeMorePopup();
+          } else {
+            _openMorePopup();
+          }
+          return;
+        }
+        _suppressNextPopAnim = true;
+        _closeMorePopup();
+        document.body.classList.remove('ios-settings-detail');
+        var moreEl = document.getElementById('nav-more');
+        if (moreEl) moreEl.classList.remove('active');
+        var id = _navIdForButton(btn);
+        if (id) _navigateToNavItem(id);
+      }, true);
+    }
+  }
+
+  // ── 5. 触摸手势：长按上下文菜单、左缘滑动返回 ────────────────────────
+
+  function _setupTouchGestures() {
+    // 长按（500ms）→ 合成 contextmenu，供曲目/专辑/艺术家行弹出右键菜单
+    var lpTimer = null;
+    var lpStartX = 0;
+    var lpStartY = 0;
+
+    document.addEventListener('touchstart', function (e) {
+      if (e.touches.length !== 1) return;
+      var t = e.touches[0];
+      lpStartX = t.clientX;
+      lpStartY = t.clientY;
+      if (e.target.closest('.np-queue-drag')) return;
+      var target = e.target.closest('.track-row, .album-card, .artist-row, .np-queue-item');
+      if (!target) return;
+      lpTimer = setTimeout(function () {
+        lpTimer = null;
+        var ev = new MouseEvent('contextmenu', {
+          bubbles: true,
+          cancelable: true,
+          clientX: lpStartX,
+          clientY: lpStartY,
+          button: 2,
+        });
+        target.dispatchEvent(ev);
+      }, 500);
+    }, { passive: true });
+
+    document.addEventListener('touchmove', function (e) {
+      if (!lpTimer || e.touches.length !== 1) return;
+      var t = e.touches[0];
+      if (Math.hypot(t.clientX - lpStartX, t.clientY - lpStartY) > 12) {
+        clearTimeout(lpTimer);
+        lpTimer = null;
+      }
+    }, { passive: true });
+
+    ['touchend', 'touchcancel'].forEach(function (name) {
+      document.addEventListener(name, function () {
+        if (lpTimer) {
+          clearTimeout(lpTimer);
+          lpTimer = null;
+        }
+      }, { passive: true });
+    });
+
+    function _getActiveSubpageDragTarget() {
+      if (document.body.classList.contains('ios-settings-detail')) {
+        return document.querySelector('.settings-content');
+      }
+      if (document.body.classList.contains('ios-subpage')) {
+        return document.getElementById('page-container');
+      }
+      return null;
+    }
+
+    function _triggerActiveSubpageBack(skipPopAnim) {
+      if (document.body.classList.contains('ios-settings-detail')) {
+        _exitSettingsDetail(skipPopAnim);
+        return;
+      }
+      if (skipPopAnim) _suppressNextPopAnim = true;
+      var backBtn = document.getElementById('title-bar-back');
+      if (backBtn) backBtn.click();
+    }
+
+    // iOS 式左缘滑动返回（手机布局；覆盖二级设置页）
+    var edgeActive = false;
+    var edgeLocked = false;
+    var edgeStartX = 0;
+    var edgeStartY = 0;
+    var edgeStartTime = 0;
+    var edgeLastDx = 0;
+    var edgeTarget = null;
+
+    document.addEventListener('touchstart', function (e) {
+      if (!_isPhone() || e.touches.length !== 1) return;
+      if (document.body.classList.contains('np-fullscreen')) return;
+      if (e.target && e.target.closest && e.target.closest('#mini-player')) return;
+      var t = e.touches[0];
+      var target = _getActiveSubpageDragTarget();
+      if (target && t.clientX <= 36) {
+        edgeActive = true;
+        edgeLocked = false;
+        edgeStartX = t.clientX;
+        edgeStartY = t.clientY;
+        edgeStartTime = Date.now();
+        edgeLastDx = 0;
+        edgeTarget = target;
+      } else {
+        edgeActive = false;
+        edgeTarget = null;
+      }
+    }, { passive: true });
+
+    document.addEventListener('touchmove', function (e) {
+      if (!edgeActive || !edgeTarget || e.touches.length !== 1) return;
+      var t = e.touches[0];
+      var dx = t.clientX - edgeStartX;
+      var dy = Math.abs(t.clientY - edgeStartY);
+
+      if (!edgeLocked) {
+        if (dy > 14 && dy > dx) {
+          edgeActive = false;
+          edgeTarget = null;
+          return;
+        }
+        if (dx > 10 && dx > dy * 1.15) {
+          edgeLocked = true;
+          edgeTarget.style.transition = 'none';
+          edgeTarget.classList.add('mobile-swipe-dragging');
+        } else {
+          return;
+        }
+      }
+
+      if (e.cancelable) e.preventDefault();
+      var clamped = Math.max(0, dx);
+      edgeLastDx = clamped;
+      edgeTarget.style.transform = 'translate3d(' + clamped + 'px, 0, 0)';
+    }, { passive: false });
+
+    function _finishEdgeSwipe(cancelled) {
+      if (!edgeActive || !edgeTarget) return;
+      var target = edgeTarget;
+      var wasLocked = edgeLocked;
+      var dx = edgeLastDx;
+      var dt = Math.max(1, Date.now() - edgeStartTime);
+      var vx = dx / dt;
+      edgeActive = false;
+      edgeLocked = false;
+      edgeTarget = null;
+      edgeLastDx = 0;
+
+      if (!wasLocked) return;
+
+      var shouldCommit = !cancelled && (dx > window.innerWidth * 0.30 || vx > 0.45);
+      if (shouldCommit) {
+        target.style.transition = 'transform 200ms cubic-bezier(0.32, 0.72, 0, 1)';
+        target.style.transform = 'translate3d(100%, 0, 0)';
+        setTimeout(function () {
+          if (target.id === 'page-container') {
+            // 先把旧详情页占住，等 App.navigate() 换回父页，避免返回瞬间闪出旧页
+            _holdElementHiddenUntilNextRender(target);
+            _triggerActiveSubpageBack(false);
+          } else {
+            _triggerActiveSubpageBack(false);
+            _clearInlineMotion(target);
+          }
+        }, 205);
+      } else {
+        target.style.transition = 'transform 240ms cubic-bezier(0.32, 0.72, 0, 1)';
+        target.style.transform = 'translate3d(0, 0, 0)';
+        setTimeout(function () {
+          _clearInlineMotion(target);
+        }, 245);
+      }
+    }
+
+    document.addEventListener('touchend', function () { _finishEdgeSwipe(false); }, { passive: true });
+    document.addEventListener('touchcancel', function () { _finishEdgeSwipe(true); }, { passive: true });
+  }
+
+  // ── 6. 布局切换与启动 ───────────────────────────────────────────────
+
+  var _stashedNavWide = false;
+  var _stashedNavWidth = 0;
+  var _desktopWasCollapsed = false;
+  var _desktopBaseTab = null;
+
+  // 桌面上的宽侧栏（body.nav-wide + --nav-w）只在桌面布局生效：
+  // 平板保留 96px 轨道，手机是底部导航，进入紧凑布局先摘掉、回桌面再还回去。
+  function _syncNavWideForLayout(layout) {
+    var root = document.getElementById('app-root');
+    if (!root) return;
+    if (layout === 'desktop') {
+      if (_stashedNavWide) {
+        _stashedNavWide = false;
+        document.body.classList.add('nav-wide');
+        if (_stashedNavWidth) root.style.setProperty('--nav-w', _stashedNavWidth + 'px');
+      }
+      return;
+    }
+    if (document.body.classList.contains('nav-wide')) {
+      _stashedNavWide = true;
+      _stashedNavWidth = parseInt(root.style.getPropertyValue('--nav-w'), 10) || 0;
+      document.body.classList.remove('nav-wide');
+      root.style.removeProperty('--nav-w');
+    }
+  }
+
+  function _onLayoutChange(prev, next) {
+    var pane = document.getElementById('now-playing-pane');
+
+    if (prev === 'desktop' && next !== 'desktop') {
+      // 桌面三栏 → 紧凑：若正在全屏，强制切回两种内容模式以匹配 Sheet 布局；
+      // 同时记住桌面原本是否已折叠（回桌面时照原样还回去）。
+      _desktopWasCollapsed = document.body.classList.contains('player-collapsed');
+      var activeTabEl = pane ? pane.querySelector('.np-pivot-tab.active') : null;
+      _desktopBaseTab = activeTabEl ? activeTabEl.getAttribute('data-tab') : 'info';
+      if (pane && pane.classList.contains('fullscreen')) {
+        if (!pane.classList.contains('np-content-solo') &&
+            !pane.classList.contains('np-content-lyrics') &&
+            !pane.classList.contains('np-content-duo')) {
+          _setPhoneNpMode('duo');
+        }
+        _notifySheet(true);
+      }
+      _syncSubpageState({ skipAnim: true });
+    } else if (prev && prev !== 'desktop' && next === 'desktop') {
+      // 紧凑 → 桌面：清掉仅属于紧凑 Sheet 的临时状态
+      _cancelActiveCoverMorph();
+      _closeMorePopup();
+      document.body.classList.remove('ios-settings-detail', 'ios-subpage');
+      if (pane) {
+        pane.classList.remove('ios-queue-open', 'mobile-sheet-opening', 'mobile-sheet-closing');
+        var qp = pane.querySelector('.np-panel--queue');
+        if (qp) qp.classList.remove('active');
+        // 紧凑布局把播放面板强制收成迷你播放器；回到桌面时恢复桌面三栏的展开形态
+        // （用户在桌面本来就折叠过的，或者当前仍在全屏 Sheet 里的，保持原样）。
+        if (!pane.classList.contains('fullscreen') && !_desktopWasCollapsed) {
+          pane.classList.remove('collapsed', 'expanding', 'collapsing', 'fs-transitioning');
+          document.body.classList.remove('player-collapsed', 'player-expanding', 'player-collapsing');
+        }
+        // 还原桌面侧栏右栏的标签（紧凑布局里为 Sheet 切换过 info/lyrics）
+        if (!pane.classList.contains('fullscreen') && window.App && App.nowPlaying &&
+            typeof App.nowPlaying.switchTab === 'function') {
+          try { App.nowPlaying.switchTab(_desktopBaseTab || 'info', false); } catch (e) { /* noop */ }
+        }
+      }
+      _desktopWasCollapsed = false;
+      _desktopBaseTab = null;
+      _restoreCompactBaseMode();
+    } else if (prev === 'phone' && next === 'tablet') {
+      document.body.classList.remove('ios-settings-detail', 'ios-subpage');
+      _closeMorePopup();
+      _cancelActiveCoverMorph();
+    } else if (prev === 'tablet' && next === 'phone') {
+      _syncSubpageState({ skipAnim: true });
+    }
+  }
+
+  function _applyLayout() {
+    var next = _syncLayoutAttr();
+    if (next !== _lastLayout) {
+      var prev = _lastLayout;
+      _lastLayout = next;
+      _onLayoutChange(prev, next);
+    }
+    _syncNavWideForLayout(next);
+    _applyBottomNavLayout();
+    _syncSubpageState({ skipAnim: true });
+    if (next === 'phone') _syncNavActiveState((window.App && App.state && App.state.currentPage) || '');
+  }
+
+  function _applyNavSettings(s) {
+    if (!s) return;
+    if (Array.isArray(s.ios_nav_items)) {
+      _navItems = _normalizeNavItems(s.ios_nav_items);
+    }
+    if (s.ios_nav_more_style) {
+      _moreStyle = s.ios_nav_more_style === 'page' ? 'page' : 'popup';
+    }
+    _applyBottomNavLayout();
+    _syncNavWideForLayout(_layout());
+  }
+
+  function _loadNavPrefs() {
+    if (!window.App || !App.utils || !App.utils.call) return;
+    App.utils.call('get_settings').then(function (raw) {
+      try {
+        _applyNavSettings(JSON.parse(raw));
+      } catch (e) { /* noop */ }
+    }).catch(function () {});
+  }
+
+  // app.js 启动恢复设置时会调用 App.navLayout.applySettings（恢复桌面宽侧栏）；
+  // 紧凑布局下必须紧跟其后把 nav-wide 摘掉，否则平板左侧轨道会被撑成宽侧栏。
+  function _wrapNavLayout() {
+    if (!window.App || !App.navLayout || typeof App.navLayout.applySettings !== 'function') return;
+    if (App.navLayout.__respWrapped) return;
+    var orig = App.navLayout.applySettings;
+    App.navLayout.applySettings = function (settings) {
+      var out = orig.call(App.navLayout, settings);
+      _syncNavWideForLayout(_layout());
+      return out;
+    };
+    App.navLayout.__respWrapped = true;
+  }
+
+  function _init() {
+    _wrapNavLayout();
+    _captureDesktopNavOrder();
+    _lastLayout = _syncLayoutAttr();
+    _syncNavWideForLayout(_lastLayout);
+    _setupSubpageObserver();
+    _setupPhonePlaybackBehavior();
+    _setupTouchGestures();
+    _applyBottomNavLayout();
+    _syncSubpageState({ skipAnim: true });
+    if (_isPhone()) _syncNavActiveState((window.App && App.state && App.state.currentPage) || '');
+
+    window.addEventListener('resize', _applyLayout);
+
+    if (window.__bridge && window.__bridge.on) {
+      window.__bridge.on('settings_changed', function (raw) {
+        try {
+          _applyNavSettings(typeof raw === 'string' ? JSON.parse(raw) : raw);
+        } catch (e) { /* noop */ }
+      });
+    }
+
+    setTimeout(_loadNavPrefs, 250);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', _init);
+  } else {
+    _init();
+  }
+})();

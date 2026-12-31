@@ -232,13 +232,6 @@
       });
     }
 
-    var whatsNew = container.querySelector('#about-whats-new');
-    if (whatsNew) {
-      whatsNew.addEventListener('click', function () {
-        if (App.whatsNew && App.whatsNew.showCurrent) App.whatsNew.showCurrent();
-      });
-    }
-
     _bindUpdateRow(container);
 
     var feedback = container.querySelector('#about-feedback');

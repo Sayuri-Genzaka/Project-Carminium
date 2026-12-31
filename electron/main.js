@@ -999,8 +999,8 @@ function createMainWindow() {
   mainWindow = new BrowserWindow({
     width: 1152,
     height: 864,
-    minWidth: 960,
-    minHeight: 520,
+    minWidth: 380,
+    minHeight: 480,
     title: APP_DISPLAY_NAME,
     icon: appIcon,
     show: false,

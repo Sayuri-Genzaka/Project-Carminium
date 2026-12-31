@@ -61,6 +61,8 @@
     if (overrideLimits) return overrideLimits;
 
     var body = document.body.classList;
+    /* 平板/手机布局（≤1099px）由响应式层接管，三栏阈值不再适用 */
+    if ((window.innerWidth || 1280) <= 1099) return null;
     if (body.contains('settings-active')) return LIMITS.settings;
 
     /* 全窗口/影院视图：判据直接看播放面板是不是 fullscreen（两种模式都会加这个类） */
@@ -134,7 +136,7 @@
   function apply() {
     build();
 
-    if (hiddenContext()) {
+    if (hiddenContext() || !viewLimits()) {
       setAxis(null);
       return;
     }

@@ -214,6 +214,13 @@
     var pr = state.pane.getBoundingClientRect();
     if (pr.width < 80 || pr.height < 80) return; /* 全窗口视图/切页把内容区藏了 */
 
+    /* 手机布局隐藏了 .page-dock（改为页面内联搜索框），这里必须同步停止
+       搬运——否则搜索框会被搬进 display:none 的 dock 里直接消失。 */
+    if (document.documentElement.getAttribute('data-layout') === 'phone') {
+      if (docked) _undock(true);
+      return;
+    }
+
     var bottom = state.title.getBoundingClientRect().bottom;
     if (window.__dockDbg) window.__dockDbg.push('ev d=' + docked + ' b=' + Math.round(bottom) + '/' + Math.round(pr.top));
     if (!docked && bottom <= pr.top - OUT_GAP) _dock();

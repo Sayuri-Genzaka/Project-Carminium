@@ -725,7 +725,6 @@
               return;
             }
             navigate('your_mix');
-            if (App.whatsNew && App.whatsNew.checkAndStart) App.whatsNew.checkAndStart(settings || {});
             if (App.pages && App.pages.update && App.pages.update.autoCheckOnStart) {
               App.pages.update.autoCheckOnStart(settings || {});
             }

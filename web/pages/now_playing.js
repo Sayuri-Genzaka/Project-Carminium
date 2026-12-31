@@ -7477,12 +7477,56 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     }
     var pane = document.getElementById('now-playing-pane');
     if (!pane) return;
+    // 紧凑布局（手机/平板）：面板是全窗 Sheet，换页前必须收回迷你播放器，
+    // 否则新页会被盖在 Sheet 底下（且底栏不显示）。
+    if (App.responsive && typeof App.responsive.isCompact === 'function' && App.responsive.isCompact()) {
+      if (pane.classList.contains('theater')) _exitTheater();
+      if (pane.classList.contains('fullscreen') && typeof App.responsive.closeSheet === 'function') {
+        App.responsive.closeSheet(true);
+      }
+      return;
+    }
     if (pane.classList.contains('theater')) {
       if (instant || !pane.classList.contains('fullscreen')) _exitTheater();
     }
     if (!pane.classList.contains('fullscreen')) return;
     // _toggleFullscreen 已覆盖：剧场先退、默认全窗时收到底栏、否则回到侧栏
     _toggleFullscreen(instant);
+  };
+
+  // 紧凑布局 Now Playing Sheet 由适配层（responsive_adapter.js）负责开合动画与类切换；
+  // 这里只做播放面板自身的联动：面板激活、节拍/背景循环、封面尺寸与歌词滚动。
+  np.compactSheetEnter = function () {
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    _clearExpandTimers();
+    _closeTransientPopups();
+    _applyContentModePanels(true);
+    if (pane.classList.contains('ios-queue-open')) {
+      var qPanel = pane.querySelector('.np-panel--queue');
+      if (qPanel) qPanel.classList.add('active');
+    }
+    if (_videoBg && _videoBg.onFullscreenChange) _videoBg.onFullscreenChange();
+    _startBeatLoop();
+    _startMeshBg();
+    updatePivotIndicator();
+    _syncNpCoverSize();
+    requestAnimationFrame(function () {
+      _resyncLyricsScroll();
+      updatePivotIndicator();
+    });
+  };
+
+  np.compactSheetLeave = function () {
+    var pane = document.getElementById('now-playing-pane');
+    if (!pane) return;
+    _closeTransientPopups();
+    if (_videoBg && _videoBg.onFullscreenChange) _videoBg.onFullscreenChange();
+    // 回到迷你播放器形态：右栏/侧栏按当前内容模式还回标签，
+    // 别把 Sheet 里临时切到的 solo/info 标签带成桌面右栏的常驻标签。
+    switchTab(_npContentMode === 'solo' ? 'info' : 'lyrics', false);
+    _syncBgActivity();
+    requestAnimationFrame(_resyncLyricsScroll);
   };
 
   var _theaterIdleTimer = null;
@@ -8196,6 +8240,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       App.utils.call('save_settings', JSON.stringify({ np_content_mode: mode }));
     }
   }
+
+  // 供响应式适配层（responsive_adapter.js）在紧凑布局下切换 solo / lyrics 内容模式
+  np.setContentMode = setContentMode;
+  np.switchTab = switchTab;
 
   function _applyContentModePanels(forceFullscreen) {
     var pane = document.getElementById('now-playing-pane');

@@ -2,13 +2,24 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Project Carminium</title>
   <meta name="description" content="Carminium — 本地音乐播放器">
 
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="m3e_loading.css">
   <link rel="stylesheet" href="reduced_motion.css">
+  <link rel="stylesheet" href="responsive.css">
+  <script>
+    (function () {
+      function sync() {
+        var w = window.innerWidth || 1280;
+        document.documentElement.setAttribute('data-layout', w <= 767 ? 'phone' : (w <= 1099 ? 'tablet' : 'desktop'));
+      }
+      sync();
+      window.addEventListener('resize', sync, { passive: true });
+    })();
+  </script>
 </head>
 <body>
   <div class="cold-start" id="cold-start" role="status" aria-live="polite">
@@ -126,6 +137,19 @@
         <button class="nav-item nav-item-desktop-only nav-playlists-nav-item" id="nav-playlists-btn" data-i18n-aria-label="nav.playlists" aria-haspopup="menu" aria-expanded="false">
           <span class="nav-indicator" id="nav-playlists-indicator"></span>
           <span class="nav-label" data-i18n="nav.playlists">歌单</span>
+        </button>
+        <!-- 紧凑布局（手机断点）底部导航专用：设置与「更多」，桌面/平板断点下隐藏 -->
+        <button class="nav-item nav-item-mobile-only" data-page="settings" id="nav-settings" data-i18n-aria-label="nav.settings">
+          <span class="nav-indicator">
+            <span class="material-symbols-rounded">settings</span>
+          </span>
+          <span class="nav-label" data-i18n="nav.settings">设置</span>
+        </button>
+        <button class="nav-item nav-item-mobile-only" id="nav-more" data-i18n-aria-label="nav.more" aria-haspopup="menu" aria-expanded="false">
+          <span class="nav-indicator">
+            <span class="material-symbols-rounded">more_horiz</span>
+          </span>
+          <span class="nav-label" data-i18n="nav.more">更多</span>
         </button>
       </div>
 
@@ -689,12 +713,11 @@
 
   <script src="onboarding.js"></script>
 
-  <script src="whats_new.js"></script>
-
   <script src="title_alias.js"></script>
 
   <script src="pages/cast.js"></script>
 
   <script src="app.js"></script>
+  <script src="responsive_adapter.js"></script>
 </body>
 </html>
