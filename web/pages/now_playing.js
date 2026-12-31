@@ -2641,6 +2641,8 @@ let _lyricsCascadePlaying = false;
       setContentMode('solo', false);
       return;
     }
+    // 手机端仅支持 solo / lyrics 两态，不自动切入桌面双栏（duo）排版
+    if (_IS_IOS && Math.min(window.innerWidth, window.innerHeight) <= 767) return;
     setContentMode('duo', false);
     var pane = document.getElementById('now-playing-pane');
     if (pane && pane.classList.contains('fullscreen')) {
@@ -8469,6 +8471,9 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
   function setContentMode(mode, persist) {
     if (mode !== 'solo' && mode !== 'lyrics') mode = 'duo';
+    if (mode === 'duo' && _IS_IOS && Math.min(window.innerWidth, window.innerHeight) <= 767) {
+      mode = (_npContentMode === 'lyrics') ? 'lyrics' : 'solo';
+    }
     var changed = mode !== _npContentMode;
     var pane = document.getElementById('now-playing-pane');
     var flipState = changed ? _captureContentFlip() : null;
