@@ -68,6 +68,11 @@ html[data-platform="ios"] .now-playing-pane .np-volume {
   }
 }
 
+/* Always ensure album cover fills its square frame cleanly on mobile without letterboxing */
+html[data-platform="ios"] .np-cover img {
+  object-fit: cover !important;
+}
+
 /* Always ensure fullscreen background layers track viewport size across orientation changes */
 html[data-platform="ios"] .now-playing-pane.fullscreen .np-bg,
 html[data-platform="ios"] .now-playing-pane.fullscreen .np-bg-mesh,
@@ -768,10 +773,15 @@ html[data-platform="ios"] .now-playing-pane.fullscreen .np-bg-nomand-layer > can
     align-items: center;
     flex: 1 1 auto;
     min-height: 0;
+    height: auto !important;
+    max-height: none !important;
+    padding: 0 !important;
+    container-type: normal !important;
   }
   html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-cover {
-    width: min(82vw, 340px, 40dvh);
-    height: min(82vw, 340px, 40dvh);
+    width: min(82vw, 340px, 40dvh) !important;
+    height: min(82vw, 340px, 40dvh) !important;
+    aspect-ratio: 1 !important;
     max-width: 100%;
     max-height: 100%;
   }
@@ -1497,8 +1507,9 @@ html[data-platform="ios"] .now-playing-pane.fullscreen .np-bg-nomand-layer > can
     grid-row: 1 / span 2;
   }
   html[data-platform="ios"] .now-playing-pane.fullscreen.np-content-solo:not(.ios-queue-open) .np-cover {
-    width: min(46dvh, 196px);
-    height: min(46dvh, 196px);
+    width: min(46dvh, 196px) !important;
+    height: min(46dvh, 196px) !important;
+    aspect-ratio: 1 !important;
   }
   html[data-platform="ios"] .now-playing-pane.fullscreen .np-progress-bar {
     height: 24px !important;
