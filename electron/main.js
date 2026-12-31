@@ -1056,15 +1056,17 @@ function createMainWindow() {
     mainWindow.webContents.send('bridge:event', { event: 'app:visibility', payload: state });
   }
 
-  mainWindow.on('blur', () => pushVisibility('background'));
-  mainWindow.on('focus', () => pushVisibility('foreground'));
-
-  // 最小化/隐藏时窗口不一定失焦（被其他窗口盖住时也不失焦），
-  // 这几条一起兜住，保证后台期间的状态变化能在回前台时被对齐。
+  // 仅在窗口真正不可见（minimize / hide）时通知后台暂停渲染；
+  // 窗口仅仅失去焦点（blur）但仍显示在屏幕上时保持流体背景、动态封面与律动正常运行。
   mainWindow.on('minimize', () => pushVisibility('background'));
   mainWindow.on('restore', () => pushVisibility('foreground'));
   mainWindow.on('hide', () => pushVisibility('background'));
   mainWindow.on('show', () => pushVisibility('foreground'));
+  mainWindow.on('focus', () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMinimized() && mainWindow.isVisible()) {
+      pushVisibility('foreground');
+    }
+  });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (bridge && bridge.isFloatingWindowUrl(url)) {
