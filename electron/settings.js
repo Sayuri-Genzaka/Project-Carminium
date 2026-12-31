@@ -138,6 +138,9 @@ const DEFAULTS = {
   // 启动时后台检查更新；发现新版本时是否在应用内提示
   update_auto_check: true,
   update_notify: true,
+  // 更新检测源：'auto' = GitHub + GitLab + jsDelivr 镜像；也可固定为单个源。
+  // 中国大陆网络下 GitHub API 常不可达，jsDelivr 镜像走国内可达的 CDN。
+  update_source: 'auto',
 
   // 多声道空间化（只在 >2 声道素材上生效；立体声/单声道一律旁路）
   spatial_audio: true,

@@ -20,7 +20,10 @@
   var _checking = false;
   var _checkedAt = 0;
   var _notifiedVersion = '';
-  var _prefs = { autoCheck: true, notify: true };
+  var _prefs = { autoCheck: true, notify: true, source: 'auto' };
+  var UPDATE_SOURCES = ['auto', 'github', 'gitlab', 'jsdelivr', 'ghproxy', 'ghproxy_net'];
+  var _sourceDocBound = false;
+  var _pendingRecheck = false;
   var _notes = { status: 'idle', data: null };
   var _notesPromise = null;
   var _i18nHooked = false;
@@ -63,6 +66,14 @@
     }
   }
 
+  function _normSource(v) {
+    return UPDATE_SOURCES.indexOf(v) >= 0 ? v : 'auto';
+  }
+
+  function _sourceLabel(v) {
+    return _t('update.settings.source.' + _normSource(v));
+  }
+
   function _saveSetting(key, value) {
     if (!App.utils || !App.utils.call) return;
     var patch = {};
@@ -92,6 +103,7 @@
       if (s) {
         _prefs.autoCheck = s.update_auto_check !== false;
         _prefs.notify = s.update_notify !== false;
+        _prefs.source = _normSource(s.update_source);
       }
       return s;
     }).catch(function () { return null; });
@@ -164,6 +176,27 @@
         '<div class="update-pivot-panel" id="update-panel-settings" role="tabpanel" aria-labelledby="update-tab-settings" data-panel="settings"' + (tabContent ? ' hidden' : '') + '>' +
           '<div class="settings-group">' +
             '<div class="md-seglist">' +
+              '<div class="settings-row" id="update-source-row" data-bind="update_source">' +
+                '<div class="settings-row-body">' +
+                  '<p class="settings-row-label" data-i18n="update.settings.source.label">' + _esc(_t('update.settings.source.label')) + '</p>' +
+                  '<p class="settings-row-sub" data-i18n="update.settings.source.sub">' + _esc(_t('update.settings.source.sub')) + '</p>' +
+                '</div>' +
+                '<div class="settings-row-trailing">' +
+                  '<div class="md-dropdown md-select-dropdown" id="update-source-dropdown" data-bind="update_source">' +
+                    '<button class="md-dropdown-trigger" type="button" aria-haspopup="true" aria-expanded="false">' +
+                      '<span class="md-dropdown-value">' + _esc(_sourceLabel(_prefs.source)) + '</span>' +
+                      '<span class="material-symbols-rounded md-dropdown-arrow" aria-hidden="true">arrow_drop_down</span>' +
+                    '</button>' +
+                    '<div class="md-dropdown-menu mdx md-seglist" role="menu">' +
+                      UPDATE_SOURCES.map(function (v) {
+                        return '<div class="md-dropdown-item" data-value="' + v + '" role="menuitem" ' +
+                          'data-i18n="update.settings.source.' + v + '">' +
+                          _esc(_t('update.settings.source.' + v)) + '</div>';
+                      }).join('') +
+                    '</div>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
               '<div class="settings-row" id="update-auto-check-row" data-bind="update_auto_check">' +
                 '<div class="settings-row-body">' +
                   '<p class="settings-row-label" data-i18n="update.settings.autoCheck.label">' + _esc(_t('update.settings.autoCheck.label')) + '</p>' +
@@ -199,6 +232,7 @@
   function _init(container) {
     _bindHero();
     _bindSettingsRows();
+    _bindSourceDropdown();
     _bindPivot(container);
 
     if (App.i18n && App.i18n.applyToDOM) App.i18n.applyToDOM(container);
@@ -207,6 +241,7 @@
       App.i18n.onChange(function () {
         _paintHero();
         _paintNotes();
+        _paintSourceDropdown(_prefs.source);
       });
     }
 
@@ -217,6 +252,7 @@
       if (autoEl) autoEl.checked = !!_prefs.autoCheck;
       if (notifyEl) notifyEl.checked = !!_prefs.notify;
       _syncNotifyDisabled();
+      _paintSourceDropdown(_prefs.source);
     });
 
     _paintHero();
@@ -270,6 +306,88 @@
       notifyEl.addEventListener('change', function () {
         _prefs.notify = !!notifyEl.checked;
         _saveSetting('update_notify', _prefs.notify);
+      });
+    }
+  }
+
+  function _paintSourceDropdown(val) {
+    var dropdown = document.getElementById('update-source-dropdown');
+    if (!dropdown) return;
+    var source = _normSource(val);
+    var valueEl = dropdown.querySelector('.md-dropdown-value');
+    if (valueEl) valueEl.textContent = _sourceLabel(source);
+    dropdown.querySelectorAll('.md-dropdown-item').forEach(function (item) {
+      item.classList.toggle('selected', item.getAttribute('data-value') === source);
+    });
+  }
+
+  function _bindSourceDropdown() {
+    var dropdown = document.getElementById('update-source-dropdown');
+    if (!dropdown) return;
+    var trigger = dropdown.querySelector('.md-dropdown-trigger');
+    var menu = dropdown.querySelector('.md-dropdown-menu');
+    if (!trigger || !menu) return;
+
+    function positionMenu() {
+      var rect = trigger.getBoundingClientRect();
+      menu.style.top = rect.bottom + 'px';
+      menu.style.right = (window.innerWidth - rect.right) + 'px';
+      menu.style.width = rect.width + 'px';
+    }
+    function closeMenu() {
+      menu.classList.remove('open');
+      trigger.setAttribute('aria-expanded', 'false');
+    }
+    function openMenu() {
+      document.querySelectorAll('.md-dropdown-menu.open').forEach(function (m) {
+        if (m === menu) return;
+        m.classList.remove('open');
+        var t = m.parentElement.querySelector('.md-dropdown-trigger');
+        if (t) t.setAttribute('aria-expanded', 'false');
+      });
+      positionMenu();
+      menu.classList.add('open');
+      trigger.setAttribute('aria-expanded', 'true');
+    }
+
+    trigger.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (menu.classList.contains('open')) closeMenu(); else openMenu();
+    });
+
+    menu.querySelectorAll('.md-dropdown-item').forEach(function (item) {
+      item.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var val = _normSource(item.getAttribute('data-value'));
+        closeMenu();
+        _paintSourceDropdown(val);
+        if (val === _prefs.source) return;
+        _prefs.source = val;
+        _saveSetting('update_source', val);
+        // 换源后立刻按新源重查，旧结果作废
+        _check = null;
+        _checkedAt = 0;
+        if (_checking) _pendingRecheck = true;
+        else _runCheck({});
+      });
+    });
+
+    if (!_sourceDocBound) {
+      _sourceDocBound = true;
+      document.addEventListener('click', function () {
+        document.querySelectorAll('.md-dropdown-menu.open').forEach(function (m) {
+          m.classList.remove('open');
+          var t = m.parentElement.querySelector('.md-dropdown-trigger');
+          if (t) t.setAttribute('aria-expanded', 'false');
+        });
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e.key !== 'Escape') return;
+        document.querySelectorAll('.md-dropdown-menu.open').forEach(function (m) {
+          m.classList.remove('open');
+          var t = m.parentElement.querySelector('.md-dropdown-trigger');
+          if (t) t.setAttribute('aria-expanded', 'false');
+        });
       });
     }
   }
@@ -422,6 +540,12 @@
       return { ok: false, error: 'network' };
     }).then(function (res) {
       _checking = false;
+      if (_pendingRecheck) {
+        // 检查期间切换了更新源：丢弃旧源结果，按新源重查
+        _pendingRecheck = false;
+        _runCheck({});
+        return _check;
+      }
       _check = res;
       _checkedAt = Date.now();
       _paintHero();
@@ -453,6 +577,7 @@
     if (settings.update_auto_check === false) return;
     _prefs.autoCheck = true;
     _prefs.notify = settings.update_notify !== false;
+    _prefs.source = _normSource(settings.update_source);
 
     setTimeout(function tick() {
       if (App.utils && App.utils.hasOpenModal && App.utils.hasOpenModal()) {

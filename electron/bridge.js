@@ -97,6 +97,15 @@ const UPDATE_GH_WEB = 'https://github.com/' + UPDATE_GH_SLUG;
 const UPDATE_GL_PROJECT = 'Seirai-Haraguchi%2Fcarminium';
 const UPDATE_GL_API = 'https://gitlab.com/api/v4/projects/' + UPDATE_GL_PROJECT;
 const UPDATE_GL_WEB = 'https://gitlab.com/Seirai-Haraguchi/carminium';
+// 中国大陆备用源：GitHub API 不可达时，经 jsDelivr / gh-proxy / ghproxy.net 等国内可达镜像读取。
+const UPDATE_RAW_VERSION = 'https://raw.githubusercontent.com/' + UPDATE_GH_SLUG + '/main/version.json';
+const UPDATE_JSDELIVR_API = 'https://data.jsdelivr.com/v1/packages/gh/' + UPDATE_GH_SLUG;
+const UPDATE_JSDELIVR_CDN_PATH = '/gh/' + UPDATE_GH_SLUG + '@main/version.json';
+const UPDATE_JSDELIVR_CDN_HOSTS = ['cdn.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net'];
+// gh-proxy.com 支持代理 api.github.com，可拿到完整 release（日志 / 资产下载走镜像前缀）
+const UPDATE_GHPROXY_PREFIX = 'https://gh-proxy.com/';
+// ghproxy.net 只允许 releases / archive / raw / blob，用 raw version.json 判版本
+const UPDATE_GHPROXY_NET_PREFIX = 'https://ghproxy.net/';
 
 function _readVersionInfo() {
   try {
@@ -171,20 +180,27 @@ async function _getJson(url, signal, extraHeaders) {
   return resp.json();
 }
 
-async function _githubCandidate(signal) {
+async function _githubCandidate(signal, opts) {
+  opts = opts || {};
+  const apiBase = opts.apiBase || UPDATE_GH_API;
+  const webBase = opts.webBase || UPDATE_GH_WEB;
+  const source = opts.source || 'github';
+  const proxy = opts.proxy || '';
+  // 下载链接走镜像前缀，点「下载」在浏览器里能直接下
+  const dlUrl = (u) => (u && proxy ? proxy + u : u);
   const jsonHeaders = { Accept: 'application/vnd.github+json' };
 
   try {
-    const rel = await _getJson(UPDATE_GH_API + '/releases/latest', signal, jsonHeaders);
+    const rel = await _getJson(apiBase + '/releases/latest', signal, jsonHeaders);
     if (rel && rel.tag_name) {
       return {
         version: String(rel.tag_name).replace(/^[vV]/, ''),
         name: String(rel.name || rel.tag_name),
         notes: String(rel.body || ''),
         publishedAt: String(rel.published_at || ''),
-        url: String(rel.html_url || (UPDATE_GH_WEB + '/releases')),
-        downloadUrl: _pickUpdateAsset(rel.assets),
-        source: 'github',
+        url: String(rel.html_url || (webBase + '/releases')),
+        downloadUrl: dlUrl(_pickUpdateAsset(rel.assets)),
+        source,
       };
     }
   } catch (e) {
@@ -192,7 +208,7 @@ async function _githubCandidate(signal) {
   }
 
   // 没有 release（或 404）→ 退到 tags
-  const tags = await _getJson(UPDATE_GH_API + '/tags?per_page=10', signal, jsonHeaders);
+  const tags = await _getJson(apiBase + '/tags?per_page=10', signal, jsonHeaders);
   if (!Array.isArray(tags) || tags.length === 0) return null;
   const tag = String(tags[0].name || '');
   if (!tag) return null;
@@ -201,10 +217,18 @@ async function _githubCandidate(signal) {
     name: tag,
     notes: '',
     publishedAt: '',
-    url: UPDATE_GH_WEB + '/releases/tag/' + encodeURIComponent(tag),
+    url: webBase + '/releases/tag/' + encodeURIComponent(tag),
     downloadUrl: '',
-    source: 'github',
+    source,
   };
+}
+
+function _ghproxyCandidate(signal) {
+  return _githubCandidate(signal, {
+    apiBase: UPDATE_GHPROXY_PREFIX + UPDATE_GH_API,
+    proxy: UPDATE_GHPROXY_PREFIX,
+    source: 'ghproxy',
+  });
 }
 
 async function _gitlabCandidate(signal) {
@@ -244,6 +268,91 @@ async function _gitlabCandidate(signal) {
     downloadUrl: '',
     source: 'gitlab',
   };
+}
+
+async function _jsdelivrCandidate(signal) {
+  const isAbort = (e) => e && (e.name === 'AbortError' || e.name === 'TimeoutError');
+  const parentAborted = () => !!(signal && signal.aborted);
+
+  // 1) 包数据接口列出所有 tag，取版本号最大的一个（jsDelivr 不缓存 tag 列表，比 @main 新鲜）
+  let version = '';
+  {
+    const link = _childSignal(signal, 4500);
+    try {
+      const data = await _getJson(UPDATE_JSDELIVR_API, link.signal);
+      const versions = (data && Array.isArray(data.versions)) ? data.versions : [];
+      for (const v of versions) {
+        const ver = String((v && v.version) || '').replace(/^[vV]/, '');
+        // 只认纯数字版本号（如 1.3.400.0），nightly-YYYYMMDD 之类的标签不能参与比较
+        if (!/^\d+(?:\.\d+)+$/.test(ver)) continue;
+        if (!version || _isNewerVersion(ver, version)) version = ver;
+      }
+    } catch (e) {
+      if (isAbort(e) && parentAborted()) throw e;
+    } finally {
+      link.done();
+    }
+  }
+
+  // 2) CDN 上的 version.json 补代号；多个 jsDelivr 边缘节点依次兜底，失败不影响版本判断
+  let codename = '';
+  for (const host of UPDATE_JSDELIVR_CDN_HOSTS) {
+    const link = _childSignal(signal, 3000);
+    try {
+      const meta = await _getJson('https://' + host + UPDATE_JSDELIVR_CDN_PATH, link.signal);
+      if (meta && meta.version) {
+        const mv = String(meta.version).replace(/^[vV]/, '');
+        if (/^\d+(?:\.\d+)+$/.test(mv) && (!version || _isNewerVersion(mv, version))) version = mv;
+        codename = String(meta.codename || '');
+      }
+      if (codename || version) break;
+    } catch (e) {
+      if (isAbort(e) && parentAborted()) throw e;
+    } finally {
+      link.done();
+    }
+  }
+
+  if (!version) return null;
+  return {
+    version,
+    name: codename || ('v' + version),
+    notes: '',
+    publishedAt: '',
+    url: UPDATE_GH_WEB + '/releases',
+    downloadUrl: '',
+    source: 'jsdelivr',
+  };
+}
+
+// 单个 version.json 的镜像源（ghproxy.net 等只代理 raw 文件的镜像）
+async function _versionManifestCandidate(url, source, signal, timeoutMs) {
+  const link = _childSignal(signal, timeoutMs || 6000);
+  try {
+    const meta = await _getJson(url, link.signal);
+    const ver = String((meta && meta.version) || '').replace(/^[vV]/, '');
+    if (!/^\d+(?:\.\d+)+$/.test(ver)) return null;
+    return {
+      version: ver,
+      name: String((meta && meta.codename) || '') || ('v' + ver),
+      notes: '',
+      publishedAt: '',
+      url: UPDATE_GH_WEB + '/releases',
+      downloadUrl: '',
+      source,
+    };
+  } catch (e) {
+    if (e && (e.name === 'AbortError' || e.name === 'TimeoutError') && signal && signal.aborted) throw e;
+    return null;
+  } finally {
+    link.done();
+  }
+}
+
+function _ghproxyNetCandidate(signal) {
+  return _versionManifestCandidate(
+    UPDATE_GHPROXY_NET_PREFIX + UPDATE_RAW_VERSION, 'ghproxy_net', signal, 6000
+  );
 }
 
 // 当前版本的 GitHub 发布日志：优先按 tag 查（v1.2.3 / 1.2.3 都试），
@@ -405,12 +514,26 @@ async function _githubReleaseForVersion(version, signal) {
   return null;
 }
 
-// 并行问两边，谁先给出更高版本就用谁；全部失败才算失败。
+// 并行问可用源，谁给出更高版本就用谁；全部失败才算失败。
 // 单源超时 8s：GitHub 在部分网络下是黑洞，不能把整个检查拖到 12s。
 // 失败一次就冷却 10 分钟，避免连点几次都被同一个不可达的源拖着。
 const UPDATE_SOURCE_TIMEOUT_MS = 8000;
 const UPDATE_SOURCE_COOLDOWN_MS = 10 * 60 * 1000;
-const _updateCooldown = { github: 0, gitlab: 0 };
+const UPDATE_SOURCE_NAMES = ['github', 'gitlab', 'jsdelivr', 'ghproxy', 'ghproxy_net'];
+const UPDATE_SOURCE_RUNNERS = {
+  github: _githubCandidate,
+  gitlab: _gitlabCandidate,
+  jsdelivr: _jsdelivrCandidate,
+  ghproxy: _ghproxyCandidate,
+  ghproxy_net: _ghproxyNetCandidate,
+};
+const _updateCooldown = { github: 0, gitlab: 0, jsdelivr: 0, ghproxy: 0, ghproxy_net: 0 };
+
+function _normalizeUpdateSource(source) {
+  const s = String(source || '').trim().toLowerCase();
+  if (UPDATE_SOURCE_NAMES.indexOf(s) >= 0) return s;
+  return 'auto';
+}
 
 const CONTRIBUTORS_CACHE_MS = 10 * 60 * 1000;
 let _contributorsCache = { at: 0, list: [] };
@@ -432,12 +555,15 @@ function _childSignal(parent, ms) {
   };
 }
 
-async function _collectUpdateCandidates(signal) {
+async function _collectUpdateCandidates(signal, source) {
+  const src = _normalizeUpdateSource(source);
+  const names = src === 'auto' ? UPDATE_SOURCE_NAMES : [src];
   const now = Date.now();
-  if (_updateCooldown.github > now && _updateCooldown.gitlab > now) {
-    // 两边都在冷却，说明上次全挂了；这次照常重试
-    _updateCooldown.github = 0;
-    _updateCooldown.gitlab = 0;
+  // 手动指定的源无视冷却，必须真去问一次；自动模式全在冷却时说明上次全挂了，也重试
+  if (src !== 'auto') {
+    _updateCooldown[src] = 0;
+  } else if (names.every((n) => _updateCooldown[n] > now)) {
+    for (const n of names) _updateCooldown[n] = 0;
   }
 
   const wrap = (name, fn) => {
@@ -457,20 +583,48 @@ async function _collectUpdateCandidates(signal) {
   };
 
   const jobs = [];
-  if (_updateCooldown.github <= now) jobs.push(wrap('github', _githubCandidate));
-  if (_updateCooldown.gitlab <= now) jobs.push(wrap('gitlab', _gitlabCandidate));
+  for (const n of names) {
+    if (_updateCooldown[n] <= now) jobs.push(wrap(n, UPDATE_SOURCE_RUNNERS[n]));
+  }
   if (jobs.length === 0) return null;
 
-  const settled = await Promise.allSettled(jobs);
+  // 有源先成功后再等 1.5s 收其余源，避免 GitHub 黑洞把自动检查拖满 8s。
+  return new Promise((resolve) => {
+    const found = [];
+    let pending = jobs.length;
+    let graceTimer = null;
+    let done = false;
 
-  const found = [];
-  for (const r of settled) {
-    if (r.status === 'fulfilled' && r.value && r.value.version) found.push(r.value);
-  }
-  if (found.length === 0) return null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      if (found.length === 0) {
+        resolve(null);
+        return;
+      }
+      const score = (x) => (x.notes ? 2 : 0) + (x.downloadUrl ? 1 : 0);
+      found.sort((a, b) => {
+        if (_isNewerVersion(a.version, b.version)) return -1;
+        if (_isNewerVersion(b.version, a.version)) return 1;
+        // 版本相同时优先信息更全的候选（带发布日志 / 下载链接）
+        return score(b) - score(a);
+      });
+      resolve(found[0]);
+    };
 
-  found.sort((a, b) => (_isNewerVersion(a.version, b.version) ? -1 : (_isNewerVersion(b.version, a.version) ? 1 : 0)));
-  return found[0];
+    for (const job of jobs) {
+      job.then((v) => {
+        if (v && v.version) {
+          found.push(v);
+          if (!graceTimer && pending > 1) graceTimer = setTimeout(finish, 1500);
+        }
+      }, () => { }).then(() => {
+        pending--;
+        if (pending === 0) finish();
+      });
+    }
+  });
 }
 
 // 贡献者：匿名贡献者只有 name、没有 login / 头像，role 由前端按 key 翻译。
@@ -3214,7 +3368,8 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 12000);
       try {
-        const cand = await _collectUpdateCandidates(ctrl.signal);
+        const source = this._settings.get('update_source', 'auto');
+        const cand = await _collectUpdateCandidates(ctrl.signal, source);
         if (!cand) {
           return _dump(Object.assign(out, { ok: true, error: 'no_release' }));
         }
