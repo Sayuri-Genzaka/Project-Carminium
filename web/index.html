@@ -12,12 +12,38 @@
   <link rel="stylesheet" href="responsive.css">
   <script>
     (function () {
+      function layoutFor(w) {
+        return w <= 767 ? 'phone' : (w <= 1099 ? 'tablet' : 'desktop');
+      }
       function sync() {
         var w = window.innerWidth || 1280;
-        document.documentElement.setAttribute('data-layout', w <= 767 ? 'phone' : (w <= 1099 ? 'tablet' : 'desktop'));
+        document.documentElement.setAttribute('data-layout', layoutFor(w));
       }
       sync();
+
+      // 窗口拖拽调尺寸期间：拦下所有原生 resize 监听（布局切换 / 重排 / 重新渲染全部推迟到松手后
+      // 一次完成），只把尺寸变化交给 responsive_adapter.js 的 HUD 控制器；松手后由盾补发一条合成
+      // resize 事件，让全部监听（含下面的 sync 与适配层的 _applyLayout）在最终尺寸上跑一次。
+      // 🔴 这个监听必须是第一个注册的 window resize 监听（head 内联先于所有页面脚本执行）。
+      var shield = window.__resizeShield = { replaying: false };
+      window.addEventListener('resize', function (e) {
+        if (shield.replaying) return;
+        e.stopImmediatePropagation();
+        if (typeof window.__onWindowResizeGated === 'function') {
+          window.__onWindowResizeGated();
+        } else {
+          sync();
+        }
+      }, true);
       window.addEventListener('resize', sync, { passive: true });
+      shield.replay = function () {
+        shield.replaying = true;
+        try {
+          window.dispatchEvent(new Event('resize'));
+        } finally {
+          shield.replaying = false;
+        }
+      };
     })();
   </script>
 </head>

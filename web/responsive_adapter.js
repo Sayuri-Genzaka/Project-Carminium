@@ -1949,6 +1949,191 @@
     if (next === 'phone') _syncNavActiveState((window.App && App.state && App.state.currentPage) || '');
   }
 
+  // ── 7. 窗口调整尺寸 HUD：拖拽调窗口时冻结背后画面，居中显示分辨率与等效布局 ──
+  // 原生 resize 事件已被 index.html 头部内联的 window.__resizeShield 拦下（不派发给任何页面
+  // 监听），这里只接收尺寸变化信号：
+  //   · 连续两次以上 resize → 判定为交互式拖拽，弹出蒙层（模糊的窗口快照 + 表面蒙层），
+  //     给 <html> 挂 rz-frozen 让 #app-root 跳过布局/绘制，rz-protect 冻结过渡与动画；
+  //   · 拖拽停手 130ms（或单次 resize 等 80ms 无后续）→ 撤掉冻结，由盾补发一条合成 resize
+  //     让全部监听在最终尺寸上跑一次，HUD 随即淡出。
+  // 最大化 / 贴靠 / 程序化改尺寸只有单次 resize：不弹 HUD，80ms 后照常补发。
+  var RZ_SINGLE_WAIT = 80;
+  var RZ_DRAG_IDLE = 130;
+  var RZ_SNAP_TIMEOUT = 180;
+  var RZ_LABELS = {
+    desktop: ['resize.layout.desktop', 'PC', 'computer'],
+    phonePortrait: ['resize.layout.phonePortrait', '手机竖屏', 'smartphone'],
+    phoneLandscape: ['resize.layout.phoneLandscape', '手机横屏', 'smartphone'],
+    tabletPortrait: ['resize.layout.tabletPortrait', '平板竖屏', 'tablet'],
+    tabletLandscape: ['resize.layout.tabletLandscape', '平板横屏', 'tablet'],
+  };
+  var _rz = {
+    dragging: false,
+    events: 0,
+    active: false,
+    pending: false,
+    lastW: 0,
+    lastH: 0,
+    kind: '',
+    gen: 0,
+    timer: 0,
+    pendingTimer: 0,
+    fadeTimer: 0,
+    els: null,
+  };
+
+  function _rzKind(w, h) {
+    if (w > TABLET_MAX) return 'desktop';
+    if (w > PHONE_MAX) return w < h ? 'tabletPortrait' : 'tabletLandscape';
+    return w < h ? 'phonePortrait' : 'phoneLandscape';
+  }
+
+  function _ensureResizeHud() {
+    if (_rz.els) return _rz.els;
+    var root = document.createElement('div');
+    root.className = 'wr-hud';
+    root.id = 'window-resize-hud';
+    root.setAttribute('aria-hidden', 'true');
+    root.innerHTML =
+      '<img class="wr-hud-snap" alt="" decoding="async">' +
+      '<div class="wr-hud-scrim" aria-hidden="true"></div>' +
+      '<div class="wr-hud-content">' +
+        '<div class="wr-hud-size">' +
+          '<span class="wr-hud-num" data-rz="w">0</span>' +
+          '<span class="wr-hud-times" aria-hidden="true">×</span>' +
+          '<span class="wr-hud-num" data-rz="h">0</span>' +
+        '</div>' +
+        '<div class="wr-hud-chip">' +
+          '<span class="wr-hud-chip-icon material-symbols-rounded" data-rz="icon" aria-hidden="true">computer</span>' +
+          '<span class="wr-hud-chip-label" data-rz="label"></span>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(root);
+    _rz.els = {
+      root: root,
+      snap: root.querySelector('.wr-hud-snap'),
+      w: root.querySelector('[data-rz="w"]'),
+      h: root.querySelector('[data-rz="h"]'),
+      label: root.querySelector('[data-rz="label"]'),
+      icon: root.querySelector('[data-rz="icon"]'),
+    };
+    return _rz.els;
+  }
+
+  function _updateResizeHudContent() {
+    var els = _rz.els;
+    if (!els) return;
+    var ws = String(_rz.lastW), hs = String(_rz.lastH);
+    if (els.w.textContent !== ws) els.w.textContent = ws;
+    if (els.h.textContent !== hs) els.h.textContent = hs;
+    var kind = _rzKind(_rz.lastW, _rz.lastH);
+    if (kind !== _rz.kind) {
+      _rz.kind = kind;
+      var meta = RZ_LABELS[kind] || RZ_LABELS.desktop;
+      els.root.setAttribute('data-kind', kind);
+      els.label.textContent = _t(meta[0], meta[1]);
+      els.icon.textContent = meta[2];
+    }
+  }
+
+  function _clearResizeHudSnapshot() {
+    if (!_rz.els) return;
+    _rz.els.root.classList.remove('has-snap');
+    _rz.els.snap.removeAttribute('src');
+  }
+
+  function _requestResizeSnapshot() {
+    var api = window.__electronAPI;
+    if (!api || typeof api.invoke !== 'function') return Promise.resolve('');
+    return api.invoke('window_capture_frame').catch(function () { return ''; });
+  }
+
+  function _revealResizeHud(gen, url) {
+    if (gen !== _rz.gen || !_rz.dragging) return;
+    var els = _rz.els;
+    var first = !_rz.active;
+    _rz.pending = false;
+    _rz.active = true;
+    if (_rz.pendingTimer) { clearTimeout(_rz.pendingTimer); _rz.pendingTimer = 0; }
+    // 截图是发起时那一帧（不含 HUD），哪怕晚于 HUD 出现到达也可以安全补上
+    if (url && els) {
+      els.snap.src = url;
+      els.root.classList.add('has-snap');
+    }
+    _updateResizeHudContent();
+    if (first) {
+      document.documentElement.classList.add('rz-frozen');
+      els.root.classList.add('is-visible');
+    }
+  }
+
+  function _beginResizeHud() {
+    _rz.pending = true;
+    var gen = ++_rz.gen;
+    var els = _ensureResizeHud();
+    _clearResizeHudSnapshot();
+    _updateResizeHudContent();
+    document.documentElement.classList.add('rz-protect');
+    // 截图必须在 HUD 可见之前发起，否则快照里会带上 HUD 自己
+    _requestResizeSnapshot().then(function (url) {
+      _revealResizeHud(gen, url || '');
+    });
+    _rz.pendingTimer = setTimeout(function () {
+      _rz.pendingTimer = 0;
+      _revealResizeHud(gen, '');
+    }, RZ_SNAP_TIMEOUT);
+  }
+
+  function _endWindowResize() {
+    if (_rz.timer) { clearTimeout(_rz.timer); _rz.timer = 0; }
+    if (_rz.pendingTimer) { clearTimeout(_rz.pendingTimer); _rz.pendingTimer = 0; }
+    if (!_rz.dragging) return;
+    _rz.dragging = false;
+    _rz.events = 0;
+    var wasActive = _rz.active;
+    _rz.active = false;
+    _rz.pending = false;
+    _rz.gen++;
+    var root = document.documentElement;
+    root.classList.remove('rz-protect', 'rz-frozen');
+    // 松手：先撤冻结再补发 resize，让所有监听（适配层布局切换、播放面板、虚拟列表等）
+    // 在最终尺寸上只跑一次。
+    if (window.__resizeShield && typeof window.__resizeShield.replay === 'function') {
+      window.__resizeShield.replay();
+    } else {
+      window.dispatchEvent(new Event('resize'));
+    }
+    if (wasActive && _rz.els) {
+      _rz.els.root.classList.remove('is-visible');
+      if (_rz.fadeTimer) clearTimeout(_rz.fadeTimer);
+      _rz.fadeTimer = setTimeout(function () {
+        _rz.fadeTimer = 0;
+        if (!_rz.dragging && !_rz.active) _clearResizeHudSnapshot();
+      }, 220);
+    }
+  }
+
+  function _onWindowResizeGated() {
+    if (!document.body) {
+      if (window.__resizeShield && typeof window.__resizeShield.replay === 'function') {
+        window.__resizeShield.replay();
+      }
+      return;
+    }
+    if (_rz.fadeTimer) { clearTimeout(_rz.fadeTimer); _rz.fadeTimer = 0; }
+    _rz.lastW = window.innerWidth || 0;
+    _rz.lastH = window.innerHeight || 0;
+    _rz.events++;
+    _rz.dragging = true;
+    if (!_rz.active && !_rz.pending && _rz.events >= 2) _beginResizeHud();
+    if (_rz.active) _updateResizeHudContent();
+    if (_rz.timer) clearTimeout(_rz.timer);
+    var wait = (!_rz.active && !_rz.pending) ? RZ_SINGLE_WAIT : RZ_DRAG_IDLE;
+    _rz.timer = setTimeout(_endWindowResize, wait);
+  }
+
+  window.__onWindowResizeGated = _onWindowResizeGated;
+
   function _applyNavSettings(s) {
     if (!s) return;
     if (Array.isArray(s.ios_nav_items)) {
@@ -1997,6 +2182,13 @@
     if (_isPhone()) _syncNavActiveState((window.App && App.state && App.state.currentPage) || '');
 
     window.addEventListener('resize', _applyLayout);
+
+    if (window.App && App.i18n && typeof App.i18n.onChange === 'function') {
+      App.i18n.onChange(function () {
+        _rz.kind = '';
+        if (_rz.els) _updateResizeHudContent();
+      });
+    }
 
     if (window.__bridge && window.__bridge.on) {
       window.__bridge.on('settings_changed', function (raw) {

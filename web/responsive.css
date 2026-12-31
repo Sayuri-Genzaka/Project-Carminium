@@ -2380,3 +2380,146 @@ html[data-layout="phone"] #np-mobile-sheet .np-lyrics-source .np-lyrics-source-d
   overflow: visible !important;
   z-index: auto !important;
 }
+
+/* ═══════════════════════════════════════════════════════════════════════
+   窗口尺寸调整 HUD（responsive_adapter.js §7）
+   - html.rz-protect：拖拽期间冻结 #app-root 内的过渡与动画
+   - html.rz-frozen ：跳过 #app-root 子树的布局与绘制（背后画面已由快照冻结）
+   - .wr-hud        ：模糊快照 + 表面蒙层 + 居中分辨率 / 等效布局 chip
+   ═══════════════════════════════════════════════════════════════════════ */
+html.rz-protect #app-root,
+html.rz-protect #app-root *,
+html.rz-protect #app-root *::before,
+html.rz-protect #app-root *::after {
+  transition: none !important;
+  animation-play-state: paused !important;
+}
+html.rz-frozen #app-root {
+  content-visibility: hidden;
+}
+
+.wr-hud {
+  position: fixed;
+  inset: 0;
+  z-index: 1000000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  background: var(--md-surface);
+  transition: opacity 180ms var(--ease-standard), visibility 0s linear 180ms;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.wr-hud.is-visible {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 120ms var(--ease-standard), visibility 0s;
+}
+
+/* 冻结快照：拖拽开始时截下的窗口画面，放大出血避免模糊露边 */
+.wr-hud-snap {
+  position: absolute;
+  inset: -32px;
+  width: calc(100% + 64px);
+  height: calc(100% + 64px);
+  object-fit: cover;
+  opacity: 0;
+  filter: blur(16px) saturate(1.2);
+  pointer-events: none;
+}
+.wr-hud.has-snap .wr-hud-snap { opacity: .9; }
+
+/* 表面蒙层：把快照压成可读背景（无渐变，纯 M3E tonal surface） */
+.wr-hud-scrim {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--md-surface) 46%, transparent);
+}
+
+.wr-hud-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 22px;
+  max-width: 100%;
+  padding: 24px;
+  box-sizing: border-box;
+  text-align: center;
+}
+.wr-hud-size {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  font-family: var(--ui-font);
+  font-weight: 600;
+  font-size: clamp(42px, 9.5vmin, 76px);
+  line-height: .95;
+  letter-spacing: -.035em;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: 'tnum' 1;
+  color: var(--md-on-surface);
+  white-space: nowrap;
+}
+.wr-hud-num { display: inline-block; }
+.wr-hud-times {
+  margin: 0 .22em;
+  font-size: .62em;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--md-on-surface-variant);
+  transform: translateY(-.06em);
+}
+
+.wr-hud-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 48px);
+  height: 40px;
+  padding: 0 18px 0 14px;
+  box-sizing: border-box;
+  border-radius: var(--shape-full);
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
+  font-family: var(--ui-font);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+  letter-spacing: .01em;
+  white-space: nowrap;
+}
+.wr-hud-chip-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  font-size: 20px;
+  line-height: 20px;
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+  transition: transform 180ms var(--motion-spatial-quick);
+}
+.wr-hud[data-kind="phoneLandscape"] .wr-hud-chip-icon,
+.wr-hud[data-kind="tabletLandscape"] .wr-hud-chip-icon {
+  transform: rotate(90deg);
+}
+.wr-hud-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wr-hud,
+  .wr-hud.is-visible,
+  .wr-hud-chip-icon {
+    transition: none !important;
+  }
+}

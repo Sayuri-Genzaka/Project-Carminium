@@ -22,6 +22,8 @@ const BUSY_IPC_MS = 400;
 const BUSY_IPC_IGNORE = new Set([
   'open_folder_dialog', 'pick_cache_folder', 'pick_artist_image', 'pick_tag_editor_path',
   'renderer_ready',
+  // 窗口拖拽 HUD 冻结快照（拖拽中随时调用，慢一点也不该亮忙态）
+  'window_capture_frame',
   'get_dynamic_cover',
   // 后台过渡预渲染（worker_thread 约 0.3–6s）：纯预热，不能弹全局忙态遮罩
   'render_automix_transition',

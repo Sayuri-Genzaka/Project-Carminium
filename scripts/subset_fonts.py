@@ -90,6 +90,8 @@ EXTRAS = {
     'cast', 'cast_connected', 'tv_off',
     # 标题栏按钮（返回 / 更多 / 最小化 / 最大化 / 还原 / 关闭）
     'more_vert', 'crop_square', 'filter_none',
+    # 窗口拖拽尺寸 HUD 的等效设备 chip（responsive_adapter.js RZ_LABELS）
+    'smartphone', 'tablet',
 }
 
 # 排除误匹配（非图标的 textContent 赋值等）

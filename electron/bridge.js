@@ -1687,6 +1687,24 @@ player.on('playback_error', (errJson) => this._emit('playback_error', errJson));
   }
 
   registerIpcHandlers() {
+    // 窗口拖拽调尺寸 HUD：拖拽开始时截一张当前窗口画面当「冻结快照」
+    // （缩到 maxW 宽、PNG data URL，保留透明通道供亚克力窗口透底）。
+    ipcMain.handle('window_capture_frame', async (_e, maxW) => {
+      const win = this._mainWindow;
+      if (!win || win.isDestroyed()) return '';
+      try {
+        const image = await win.webContents.capturePage();
+        if (!image || image.isEmpty()) return '';
+        const size = image.getSize();
+        if (!size.width || !size.height) return '';
+        const limit = Math.max(160, Math.min(1600, parseInt(maxW, 10) || 720));
+        const out = size.width > limit ? image.resize({ width: limit, quality: 'good' }) : image;
+        return out.toDataURL();
+      } catch {
+        return '';
+      }
+    });
+
     ipcMain.on('audio_control_reply', (_e, id, value) => {
       const pending = this._controlAwaitPending;
       if (!pending) return;
