@@ -1030,11 +1030,11 @@
     var qPanel = pane.querySelector('.np-panel--queue');
     if (qPanel) qPanel.classList.remove('active');
 
-    // 紧凑布局同样支持三种内容模式（duo = pivot 队列/歌词浏览视图，与桌面默认一致），缺类时兜底 duo
+    // 紧凑布局只有两种内容模式：正在播放（solo）/ 歌词（lyrics）；桌面双栏（duo）或缺失时落到 solo
+    // （_setPhoneNpMode 会先记住桌面基态，回到桌面时还原 duo）
     if (!pane.classList.contains('np-content-solo') &&
-        !pane.classList.contains('np-content-lyrics') &&
-        !pane.classList.contains('np-content-duo')) {
-      _setPhoneNpMode('duo');
+        !pane.classList.contains('np-content-lyrics')) {
+      _setPhoneNpMode('solo');
     }
 
     pane.classList.add('fullscreen');
@@ -1635,17 +1635,15 @@
     var pane = document.getElementById('now-playing-pane');
 
     if (prev === 'desktop' && next !== 'desktop') {
-      // 桌面三栏 → 紧凑：若正在全屏，强制切回两种内容模式以匹配 Sheet 布局；
+      // 桌面三栏 → 紧凑：没有「双栏」，duo 或缺失一律落到 solo（两种内容模式匹配 Sheet 布局）；
       // 同时记住桌面原本是否已折叠（回桌面时照原样还回去）。
       _desktopWasCollapsed = document.body.classList.contains('player-collapsed');
       var activeTabEl = pane ? pane.querySelector('.np-pivot-tab.active') : null;
       _desktopBaseTab = activeTabEl ? activeTabEl.getAttribute('data-tab') : 'info';
+      if (pane && (!pane.classList.contains('np-content-solo') && !pane.classList.contains('np-content-lyrics'))) {
+        _setPhoneNpMode('solo');
+      }
       if (pane && pane.classList.contains('fullscreen')) {
-        if (!pane.classList.contains('np-content-solo') &&
-            !pane.classList.contains('np-content-lyrics') &&
-            !pane.classList.contains('np-content-duo')) {
-          _setPhoneNpMode('duo');
-        }
         _notifySheet(true);
       }
       _syncSubpageState({ skipAnim: true });

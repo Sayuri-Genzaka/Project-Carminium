@@ -275,48 +275,8 @@ html:not([data-layout="phone"]) .ios-settings-chevron {
   padding: 0 16px 44px !important;
 }
 
-/* duo：桌面对应「全屏双栏」——右栏 pivot（队列 / 歌词）+ 面板。紧凑单列竖向排布：
-   topbar / pivot / 面板 / 主控 / 次控 / 音量。音乐信息面板由 solo 承担，这里不显示 */
-:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-duo:not(.ios-queue-open) {
-  grid-template-columns: 1fr !important;
-  grid-template-rows: auto auto 1fr auto auto auto !important;
-  grid-template-areas:
-    "topbar"
-    "pivot"
-    "panel"
-    "main"
-    "secondary"
-    "volume" !important;
-}
-:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-duo:not(.ios-queue-open) .np-pivot {
-  grid-area: pivot !important;
-  display: flex !important;
-  justify-content: center;
-  align-self: center;
-  margin: 0 !important;
-  padding: 0 !important;
-}
-:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-duo:not(.ios-queue-open) .np-panel--info,
-:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-duo:not(.ios-queue-open) .np-panel--info.active {
-  display: none !important;
-}
-:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-duo:not(.ios-queue-open) .np-panel--queue.active,
-:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-duo:not(.ios-queue-open) .np-panel--lyrics.active {
-  grid-area: panel !important;
-  display: flex !important;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-  padding-top: 0 !important;
-  overflow: hidden !important;
-}
-:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-duo:not(.ios-queue-open) .np-panel--lyrics .np-lyrics-wrap {
-  height: 100%;
-  min-height: 0;
-}
-:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.np-content-duo:not(.ios-queue-open) .np-panel--lyrics .np-lyrics {
-  padding: 6% 8px 24% !important;
-}
+/* 紧凑布局没有「双栏」（duo 是桌面两列专用模式，段控件在顶栏隐藏，JS 落到 solo）：
+   内容模式只有 正在播放（solo）/ 歌词（lyrics），队列作为独立面板由顶栏队列按钮打开 */
 
 /* queue：与歌词互斥，由顶栏队列按钮打开 */
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.ios-queue-open {
@@ -953,7 +913,7 @@ html[data-layout="phone"] body.settings-active .content-pane {
   /* 7. Now Playing Sheet on iPhone:
         - Sidebar state removed (hidden unless .fullscreen)
         - #np-split-btn (Full window / Theater) removed
-        - Top #np-content-switch preserved, ONLY middle [data-mode="duo"] removed
+        - Top #np-content-switch keeps ONLY solo / lyrics (双栏 is desktop-only); queue via #btn-ios-queue
         - Apple Music mutual-exclusion logic between lyrics and queue
         - Secondary controls strictly match main controls width
         - Lyrics/Queue top #np-mini-info has NO pill/rounded-rect background */
@@ -986,12 +946,31 @@ html[data-layout="phone"] body.settings-active .content-pane {
     justify-content: space-between;
   }
 
-  /* 顶栏内容切换保留桌面三段（solo / duo / lyrics），duo 为队列·歌词浏览视图。
+  /* 顶栏内容切换：紧凑布局只有两段（正在播放 / 歌词），「双栏」是桌面两列模式、不出现。
    绝对定位 left:50% 下 auto 宽度受可用宽度（父宽一半）挤压 → 显式 max-content，
    否则选中段的伸缩标签“正在播放”会被 flex 压窄裁掉最后一个字 */
 :is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen .np-content-switch {
   width: max-content;
   max-width: 100%;
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen .np-content-seg[data-mode="duo"] {
+  display: none !important;
+}
+/* 移动端顶栏队列按钮：仅紧凑全屏 Sheet 显示，队列面板与歌词互斥 */
+.np-ios-queue-btn {
+  display: none !important;
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen .np-ios-queue-btn {
+  display: inline-flex !important;
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface);
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen .np-ios-queue-btn:hover {
+  background: var(--md-surface-container-highest);
+}
+:is(html[data-layout="phone"], html[data-layout="tablet"]) .now-playing-pane.fullscreen.ios-queue-open .np-ios-queue-btn {
+  background: var(--md-secondary-container);
+  color: var(--md-on-secondary-container);
 }
 
   /* Mode 1: solo (no lyrics) — original cover + 3-line info + progress + controls */

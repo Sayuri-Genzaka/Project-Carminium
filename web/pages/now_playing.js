@@ -2557,8 +2557,14 @@ let _lyricsCascadePlaying = false;
     '</div>';
   }
 
+  // 紧凑布局（手机 / 平板）没有双栏：内容模式只有 solo / lyrics
+  function _isCompactLayout() {
+    var l = document.documentElement.getAttribute('data-layout');
+    return l === 'phone' || l === 'tablet';
+  }
+
   // 默认机制：歌词里含「纯音乐」的曲目自动切到单列歌曲信息，
-  // 换到有歌词的曲目时自动切回双栏歌词。
+  // 换到有歌词的曲目时自动切回双栏歌词。（紧凑布局不自动切，保持用户所选模式）
   var _deferredAutoContent = null;
   function _applyAutoContentMode(track) {
     if (!track || !track.lyrics) return;
@@ -2571,6 +2577,7 @@ let _lyricsCascadePlaying = false;
     var key = track.id + '\n' + track.lyrics.length;
     if (key === _autoContentModeKey) return;
     _autoContentModeKey = key;
+    if (_isCompactLayout()) return;
     if (/纯音乐|純音樂/.test(track.lyrics)) {
       setContentMode('solo', false);
       return;
@@ -8219,6 +8226,8 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
   function setContentMode(mode, persist) {
     if (mode !== 'solo' && mode !== 'lyrics') mode = 'duo';
+    // 紧凑布局没有「双栏」：duo 一律落到 solo（含设置里存的 duo）
+    if (mode === 'duo' && _isCompactLayout()) mode = 'solo';
     var changed = mode !== _npContentMode;
     var pane = document.getElementById('now-playing-pane');
     var flipState = changed ? _captureContentFlip() : null;
