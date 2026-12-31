@@ -312,6 +312,9 @@ let _lyricsCascadePlaying = false;
   let _autoSearchGen = 0;
 
   let lyricsTimeOffset = 0;
+  let _lyricsOffsetSaveTimer = null;
+  let _pendingLyricsOffsetTrackId = null;
+  let _pendingLyricsOffsetMs = 0;
 
   let lyricsSource = null;
   let _pendingLyricsSource = null;
@@ -742,10 +745,22 @@ let _lyricsCascadePlaying = false;
     } catch (e) { }
   }
 
+  var _meshBgDisposeTimer = null;
+  var _bgRestoreTimer = null;
+  var _lastBgTransitionHidden = null;
+
+  function _cancelMeshBgDispose() {
+    if (_meshBgDisposeTimer) {
+      clearTimeout(_meshBgDisposeTimer);
+      _meshBgDisposeTimer = null;
+    }
+  }
+
   // 彻底销毁流体背景：释放网格/FBO/纹理、丢失 WebGL 上下文，并换一张新画布。
   // 只 delet 纹理但保留上下文/着色器/画布时，GPU 进程的内存会一直挂着；
   // 换新画布能让旧上下文彻底归还，下次需要时再重建。
   function _disposeMeshBg() {
+    _cancelMeshBgDispose();
     var bg = _meshBg;
     _meshBg = null;
     _meshBgRunning = false;
@@ -766,15 +781,34 @@ let _lyricsCascadePlaying = false;
     }
   }
 
-  // 按当前可见性启停：不可见（非全窗口 / 视频 / 亚克力 / 折叠 / 后台）时整份销毁，
-  // 不再只是停 RAF 或部分释放；下次进入全窗口时 _ensureMeshBg 重新创建。
+  // 按当前可见性启停：
+  // - 仅因窗口进入后台（最小化/失焦）不可见时，先轻量 pause() 停掉 RAF，延迟 15s 仍在后台
+  //   再销毁 WebGL 上下文，避免短时间最小化/恢复时同步销毁+重编着色器阻塞主线程导致音频卡顿；
+  // - 切走全窗口/切换背景模式等主动离开场景则立即销毁释放显存。
   function _syncMeshBg() {
     var want = _meshBgShouldRun();
     if (!want) {
-      if (_meshBg) _disposeMeshBg();
-      else _meshBgRunning = false;
+      if (_meshBg) {
+        if (_isBackground()) {
+          _meshBgRunning = false;
+          if (typeof _meshBg.pause === 'function') {
+            try { _meshBg.pause(); } catch (e) {  }
+          }
+          if (!_meshBgDisposeTimer) {
+            _meshBgDisposeTimer = setTimeout(function () {
+              _meshBgDisposeTimer = null;
+              if (_meshBg && !_meshBgShouldRun()) _disposeMeshBg();
+            }, 15000);
+          }
+        } else {
+          _disposeMeshBg();
+        }
+      } else {
+        _meshBgRunning = false;
+      }
       return;
     }
+    _cancelMeshBgDispose();
     if (!_meshBg && !_ensureMeshBg()) return;
     var bg = _meshBg;
     if (!bg) {
@@ -866,6 +900,22 @@ let _lyricsCascadePlaying = false;
   var _nomandBg = null;
   var _nomandBgFailed = false;
   var _nomandBgRunning = false;
+  var _nomandBgDisposeTimer = null;
+  var _dynamicCoverDisposeTimer = null;
+
+  function _cancelNomandBgDispose() {
+    if (_nomandBgDisposeTimer) {
+      clearTimeout(_nomandBgDisposeTimer);
+      _nomandBgDisposeTimer = null;
+    }
+  }
+
+  function _cancelDynamicCoverDispose() {
+    if (_dynamicCoverDisposeTimer) {
+      clearTimeout(_dynamicCoverDisposeTimer);
+      _dynamicCoverDisposeTimer = null;
+    }
+  }
 
   function _ensureNomandBg() {
     if (_nomandBg || _nomandBgFailed) return _nomandBg;
@@ -898,15 +948,30 @@ let _lyricsCascadePlaying = false;
     var bg = _nomandBg;
     if (!bg) { _nomandBgRunning = false; return; }
     if (run !== _nomandBgRunning) {
-      _nomandBgRunning = run;
       if (run) {
+        _cancelNomandBgDispose();
+        _nomandBgRunning = true;
         bg.setEffect(_nomandBgEffect);
         bg.setAlbum(_meshBgAlbumUrl);
         bg.start();
+      } else if (_isBackground()) {
+        // 仅因窗口进入后台不可见时延迟 15s 再销毁 Paper Shaders WebGL，避免最小化/恢复同步重编着色器
+        if (!_nomandBgDisposeTimer) {
+          _nomandBgDisposeTimer = setTimeout(function () {
+            _nomandBgDisposeTimer = null;
+            if (_nomandBg && !_nomandBgShouldRun()) {
+              _nomandBgRunning = false;
+              _nomandBg.stop();
+            }
+          }, 15000);
+        }
       } else {
+        _cancelNomandBgDispose();
+        _nomandBgRunning = false;
         bg.stop();
       }
     } else if (run) {
+      _cancelNomandBgDispose();
       bg.setEffect(_nomandBgEffect);
       bg.setAlbum(_meshBgAlbumUrl);
     }
@@ -1095,6 +1160,37 @@ let _lyricsCascadePlaying = false;
     _refreshLyricTimeLabels();
   }
 
+  function _flushPendingLyricsOffset() {
+    if (_lyricsOffsetSaveTimer) {
+      clearTimeout(_lyricsOffsetSaveTimer);
+      _lyricsOffsetSaveTimer = null;
+    }
+    if (_pendingLyricsOffsetTrackId != null) {
+      var tid = _pendingLyricsOffsetTrackId;
+      var ms = _pendingLyricsOffsetMs;
+      _pendingLyricsOffsetTrackId = null;
+      _pendingLyricsOffsetMs = 0;
+      try { App.utils.call('set_track_lyrics_offset', tid, ms); } catch (_) {}
+    }
+  }
+
+  function _applyLyricsTimeOffset(nextOffsetMs, persist) {
+    var clamped = Math.max(-10000, Math.min(10000, Math.round(Number(nextOffsetMs) || 0)));
+    lyricsTimeOffset = clamped;
+    _updateOffsetDisplay();
+    if (lyricsData.length > 0) {
+      _updateLyrics(_lastKnownPositionMs);
+    }
+    if (persist && App.state && App.state.currentTrack && App.state.currentTrack.id != null) {
+      var trackId = App.state.currentTrack.id;
+      App.state.currentTrack.lyrics_offset_ms = clamped;
+      _pendingLyricsOffsetTrackId = trackId;
+      _pendingLyricsOffsetMs = clamped;
+      if (_lyricsOffsetSaveTimer) clearTimeout(_lyricsOffsetSaveTimer);
+      _lyricsOffsetSaveTimer = setTimeout(_flushPendingLyricsOffset, 250);
+    }
+  }
+
   function _openLyricsSettings() {
     if (!els.lyricsSettingsPopup) return;
     if (els.bgModeMenu && els.bgModeMenu.style.display !== 'none') _closeBgModeMenu();
@@ -1248,18 +1344,48 @@ let _lyricsCascadePlaying = false;
   }
 
   // 进入/退出后台时统一同步流体背景、律动循环与动态封面。
-  // 既能由主进程的 app:visibility 驱动，也兼容页面 visibilitychange。
+  // 既能由主进程的 app:visibility 驱动，也兼容页面 visibilitychange；做去重避免最小化/恢复连续跑两次。
   function _onBackgroundTransition(hidden) {
-    if (hidden) {
-      _clearDynamicCover();
+    var nextHidden = !!hidden;
+    if (nextHidden === _lastBgTransitionHidden) return;
+    _lastBgTransitionHidden = nextHidden;
+
+    if (_bgRestoreTimer) {
+      clearTimeout(_bgRestoreTimer);
+      _bgRestoreTimer = null;
+    }
+
+    if (nextHidden) {
+      // 动态封面先只 pause()，持续在后台 15s 后再卸载视频解码器，避免短时间最小化/恢复反复拆建 VideoToolbox
+      _syncDynamicCoverPlayback(false);
+      if (!_dynamicCoverDisposeTimer) {
+        _dynamicCoverDisposeTimer = setTimeout(function () {
+          _dynamicCoverDisposeTimer = null;
+          if (_isBackground()) _clearDynamicCover();
+        }, 15000);
+      }
       _syncBgActivity();
       _stopBeatLoop();
-    } else {
+      return;
+    }
+
+    _cancelMeshBgDispose();
+    _cancelNomandBgDispose();
+    _cancelDynamicCoverDispose();
+    // 窗口刚从最小化恢复时，把可能涉及 WebGL 重建与视频解码的视觉恢复延后一帧（80ms），
+    // 错开系统恢复动画与音频渲染，避免主线程卡顿。
+    _bgRestoreTimer = setTimeout(function () {
+      _bgRestoreTimer = null;
+      if (_isBackground()) return;
       _syncBgActivity();
       if (_videoBg) _videoBg.onFullscreenChange();
-      _loadDynamicCover(App.state && App.state.currentTrack);
-    }
-    _syncDynamicCoverPlayback(App.state && App.state.playbackState === 'playing');
+      var cur = App.state && App.state.currentTrack;
+      var curId = cur && cur.id != null ? cur.id : '';
+      if (!_dynamicCoverActive || _dynamicCoverTrackId !== curId) {
+        _loadDynamicCover(cur);
+      }
+      _syncDynamicCoverPlayback(App.state && App.state.playbackState === 'playing');
+    }, 80);
   }
 
   // 主进程 app:visibility 事件入口：后台释放 WebGL / 律动，回前台重建并重载封面。
@@ -1613,18 +1739,22 @@ let _lyricsCascadePlaying = false;
     });
     if (els.lyricsOffsetDec) {
       els.lyricsOffsetDec.addEventListener('click', function () {
-        lyricsTimeOffset -= 200;
-        if (lyricsTimeOffset < -10000) lyricsTimeOffset = -10000;
-        _updateOffsetDisplay();
+        _applyLyricsTimeOffset(lyricsTimeOffset - 200, true);
       });
     }
     if (els.lyricsOffsetInc) {
       els.lyricsOffsetInc.addEventListener('click', function () {
-        lyricsTimeOffset += 200;
-        if (lyricsTimeOffset > 10000) lyricsTimeOffset = 10000;
-        _updateOffsetDisplay();
+        _applyLyricsTimeOffset(lyricsTimeOffset + 200, true);
       });
     }
+    if (els.lyricsOffsetValue) {
+      els.lyricsOffsetValue.style.cursor = 'pointer';
+      els.lyricsOffsetValue.title = '0ms';
+      els.lyricsOffsetValue.addEventListener('click', function () {
+        if (lyricsTimeOffset !== 0) _applyLyricsTimeOffset(0, true);
+      });
+    }
+    window.addEventListener('beforeunload', _flushPendingLyricsOffset);
     if (els.lyricsFontSizeSlider) {
       // 拖动过程只改本地预览，松手才落盘——和设置页均衡器滑块一个范式，
       // 避免每帧一次 save_settings + 广播回灌。
@@ -2462,10 +2592,18 @@ let _lyricsCascadePlaying = false;
     _lyricLineEls = null;
     _lyricScrollEls = null;
     _miniLrcClear();
-    lyricsTimeOffset = 0;
+    var nextTrackId = track ? track.id : null;
+    if (_pendingLyricsOffsetTrackId != null && _pendingLyricsOffsetTrackId !== nextTrackId) {
+      _flushPendingLyricsOffset();
+    }
+    var savedOffset = (track && typeof track.lyrics_offset_ms === 'number' && isFinite(track.lyrics_offset_ms))
+      ? Math.max(-10000, Math.min(10000, Math.round(track.lyrics_offset_ms)))
+      : 0;
+    lyricsTimeOffset = savedOffset;
+    _updateOffsetDisplay();
     // 切歌或无歌词时释放上一首的判定键，避免旧曲目被判定状态拖住
-    if (!track || !track.lyrics || _lyricsTrackId !== track.id) _autoContentModeKey = '';
-    _lyricsTrackId = track ? track.id : null;
+    if (!track || !track.lyrics || _lyricsTrackId !== nextTrackId) _autoContentModeKey = '';
+    _lyricsTrackId = nextTrackId;
     interludes = [];
     _activeInterlude = null;
     _interludeExiting = false;

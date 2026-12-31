@@ -701,16 +701,56 @@ class MusicPlayer extends EventEmitter {
     return text;
   }
 
-  /** 对外发送当前曲信息时临时带上歌词，队列里的原始对象保持轻量（无 lyrics 字段） */
+  _getLyricsOffsetForTrack(track) {
+    if (!track || track.id == null) return 0;
+    const id = String(track.id);
+    if (this._lyricsOffsetCacheId === id && typeof this._lyricsOffsetCacheMs === 'number') {
+      return this._lyricsOffsetCacheMs;
+    }
+    let offsetMs = 0;
+    try {
+      if (this._library && typeof this._library.getTrackLyricsOffset === 'function') {
+        offsetMs = this._library.getTrackLyricsOffset(id);
+      }
+    } catch (_) { offsetMs = 0; }
+    this._lyricsOffsetCacheId = id;
+    this._lyricsOffsetCacheMs = offsetMs;
+    return offsetMs;
+  }
+
+  getCurrentLyricsOffset() {
+    return this._getLyricsOffsetForTrack(this.currentTrack);
+  }
+
+  updateTrackLyricsOffset(trackId, offsetMs) {
+    const id = String(trackId || '');
+    if (!id) return;
+    const clamped = Math.max(-10000, Math.min(10000, Math.round(Number(offsetMs) || 0)));
+    if (this._lyricsOffsetCacheId === id) {
+      this._lyricsOffsetCacheMs = clamped;
+    }
+    const cur = this.currentTrack;
+    if (cur && String(cur.id) === id) {
+      this._lyricsOffsetCacheId = id;
+      this._lyricsOffsetCacheMs = clamped;
+      this.emit('lyrics_offset_changed', id, clamped);
+    }
+  }
+
+  /** 对外发送当前曲信息时临时带上歌词与偏移，队列里的原始对象保持轻量（无 lyrics 字段） */
   _withCurrentLyrics(track) {
     if (!track) return track;
     const lyrics = this._getLyricsForTrack(track);
-    if (lyrics === undefined && track.lyrics === undefined) return track;
+    const offsetMs = this._getLyricsOffsetForTrack(track);
+    if (lyrics === undefined && track.lyrics === undefined && offsetMs === 0 && track.lyrics_offset_ms === undefined) {
+      return track;
+    }
     const out = {};
     for (const k in track) {
       if (k !== 'lyrics') out[k] = track[k];
     }
     if (lyrics !== undefined && lyrics !== null) out.lyrics = lyrics;
+    out.lyrics_offset_ms = offsetMs;
     return out;
   }
 

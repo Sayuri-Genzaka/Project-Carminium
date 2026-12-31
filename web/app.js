@@ -881,6 +881,10 @@
         }).catch(function () {});
       }
 
+      if (!changed && App.state.queue && App.state.queue.length > 0) {
+        return;
+      }
+
       return App.utils.call('get_queue').then(function (qres) {
         if (token !== _resyncToken) return;
         var qstate;
