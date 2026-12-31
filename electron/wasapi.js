@@ -45,12 +45,16 @@ function _ensureExecutable(binPath) {
 const _runnableBinCache = new Map();
 
 // 校验候选二进制文件是否真能在当前机器上运行：
-// 1. 非 Windows 上若缺失 +x 权限先尝试自愈 chmod 0755；
-// 2. 若 Mach-O/ELF 架构与当前进程不一致（例如仓库内 x86_64 的 ffmpeg 在未装 Rosetta 2
-//    的 Apple Silicon 上运行会报 EBADARCH/-86），做一次轻量 `-version` 探测；不可运行则
-//    跳过该候选，继续回退到 Homebrew/系统 PATH 或浏览器原生解码。
+// 1. 排除 < 1KB 的非真实可执行体（例如未 smudge 的 ~133B Git LFS 指针文本文件）；
+// 2. 非 Windows 上若缺失 +x 权限先尝试自愈 chmod 0755；
+// 3. 若 Mach-O/ELF 架构无法识别或与当前进程不一致（例如仓库内 x86_64 的 ffmpeg 在未装
+//    Rosetta 2 的 Apple Silicon 上运行会报 EBADARCH/-86），做一次轻量 `-version` 探测；
+//    不可运行则跳过该候选，继续回退到 Homebrew/系统 PATH 或浏览器原生解码。
 function _isRunnableBinary(binPath) {
-  if (!binPath || !fs.existsSync(binPath)) return false;
+  if (!binPath) return false;
+  let st;
+  try { st = fs.statSync(binPath); } catch { return false; }
+  if (!st.isFile() || st.size < 1024) return false;
   _ensureExecutable(binPath);
   if (IS_WIN) return true;
   if (_runnableBinCache.has(binPath)) return _runnableBinCache.get(binPath);
@@ -59,13 +63,13 @@ function _isRunnableBinary(binPath) {
     fs.accessSync(binPath, fs.constants.X_OK);
     const expectedArch = processArch();
     const archs = detectBinaryArchs(binPath);
-    if (archs.length && expectedArch && !archs.includes(expectedArch)) {
+    if (!archs.length || (expectedArch && !archs.includes(expectedArch))) {
       try {
         execFileSync(binPath, ['-version'], { stdio: 'ignore', timeout: 3000 });
       } catch (e) {
         ok = false;
         console.warn('[wasapi] Skipping incompatible binary ' + binPath +
-          ' [' + archs.join(',') + '] on ' + expectedArch + ': ' + (e && e.message || e));
+          ' [' + (archs.join(',') || 'unknown') + '] on ' + expectedArch + ': ' + (e && e.message || e));
       }
     }
   } catch {
