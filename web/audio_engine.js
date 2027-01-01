@@ -1088,6 +1088,12 @@
           if (this._currentSource !== source) return;
 
           if (this._crossfadeActive) return;
+          // 专辑连续曲 gapless：下一首已按音频时钟精确预排并自动起播，
+          // 这里只做状态晋升（时间轴/当前曲目/回调），绝不触发 onEnded 让主进程再切一次。
+          if (this._gaplessScheduledSource) {
+            this._promoteGaplessScheduled();
+            return;
+          }
           this._isPlaying = false;
           if (this.onEnded) this.onEnded();
         }
@@ -1121,6 +1127,9 @@
       }
       this._userRate = rate;
       this._pushTempoPitch();
+      // 预排的无缝源建在旧速率的时间点上；速率变了必须撤销（回到 1x 时重排）
+      this._cancelGaplessSchedule();
+      if (this._autoGaplessEligible()) this._scheduleGaplessSwitch();
     }
 
     // 音高倍率（pitch）：1.0 为原调，0.5 = 低八度，2.0 = 高八度。
@@ -1128,6 +1137,8 @@
       var p = Math.max(0.5, Math.min(2.0, parseFloat(pitch) || 1.0));
       this._userPitch = p;
       this._pushTempoPitch();
+      this._cancelGaplessSchedule();
+      if (this._autoGaplessEligible()) this._scheduleGaplessSwitch();
     }
 
     setTempoPitch(tempo, pitch) {
@@ -1621,6 +1632,7 @@
         this._startPositionTimer();
       }
 
+      this._cancelGaplessSchedule();
       this._scheduleGaplessSwitch();
       if (this._vocalControlEnabled) this._beginVocalSeparation();
       requestPlan();
@@ -2191,12 +2203,114 @@
     }
 
     _autoGaplessEligible() {
-      return false;
+      var plan = this._transitionPlan;
+      // 人声控制开着时不预排下一首：预排源直接连总输入，会绕过人声 stem 图
+      if (this._vocalControlEnabled) return false;
+      return !!(plan && plan.seamless && this._crossfadeEnabled &&
+        this._currentBuffer && this._nextBuffer && !this._nextIsStreaming &&
+        Math.abs((this._userRate || 1) - 1) < 1e-6 &&
+        Math.abs((this._userPitch || 1) - 1) < 1e-6 &&
+        !this._crossfadeActive && !this._pendingBufferToStreamingCrossfade &&
+        this._isPlaying && !this._isPaused);
     }
 
-    _scheduleGaplessSwitch() {}
+    _scheduleGaplessSwitch() {
+      if (!this._autoGaplessEligible()) return;
+      if (this._gaplessScheduledSource) return;
 
-    _cancelGaplessSchedule() {}
+      var posMs = this._tlPositionNow();
+      var gRate = (this._userRate > 0) ? this._userRate : 1;
+      var remainingSec = (this._currentBuffer.duration * 1000 - posMs) / (1000 * gRate);
+      if (remainingSec <= 0.1) return;
+
+      // 下一首必须恰好在当前曲最后一个采样播完的音频时钟时刻起播（不提前、不留空）
+      var endTime = this._ctx.currentTime + remainingSec;
+      if (endTime <= this._ctx.currentTime + 0.05) return;
+
+      var nextSrc = new AudioBufferSourceNode(this._ctx, { buffer: this._nextBuffer });
+      var nextGain = this._ctx.createGain();
+      nextGain.gain.value = this._effectiveVolume();
+      this._connectDeckSource(nextSrc, nextGain, this._nextBuffer);
+      nextGain.connect(this._effectsInput || this._outputNode);
+      nextSrc.start(endTime, 0);
+
+      this._gaplessScheduledSource = nextSrc;
+      this._gaplessScheduledGain = nextGain;
+      this._gaplessScheduledEndTime = endTime;
+      this._lastTransitionExecution = 'seamless';
+
+      console.log('[AudioEngine] AutoMix seamless scheduled: next starts in',
+        Math.round((endTime - this._ctx.currentTime) * 1000) + 'ms');
+    }
+
+    _cancelGaplessSchedule() {
+      if (this._gaplessScheduledSource) {
+        this._safeStopSource(this._gaplessScheduledSource);
+        this._gaplessScheduledSource = null;
+      }
+      if (this._gaplessScheduledGain) {
+        this._safeDisconnect(this._gaplessScheduledGain);
+        this._gaplessScheduledGain = null;
+      }
+      this._gaplessScheduledEndTime = 0;
+    }
+
+    _promoteGaplessScheduled() {
+      if (!this._gaplessScheduledSource) return;
+
+      if (this._currentSource) this._safeStopSource(this._currentSource);
+      if (this._currentGain) this._safeDisconnect(this._currentGain);
+
+      this._currentSource = this._gaplessScheduledSource;
+      this._currentGain = this._gaplessScheduledGain;
+      this._currentBuffer = this._nextBuffer;
+      this._sourceStartCtxTime = this._gaplessScheduledEndTime;
+      this._seekOffsetMs = 0;
+      // 时间轴锚点＝预排的起播音频时钟时刻（下一首的 0ms），不是 onended 回调落地时刻
+      this._tlSeed(this._gaplessScheduledEndTime, 0, this._userRate);
+      this._xfadeAnchor = null;
+
+      this._currentFilePath = this._nextFilePath;
+      this._currentDurationMs = this._nextDurationMs;
+
+      var source = this._currentSource;
+      var gen = this._generation;
+      var self = this;
+
+      this._gaplessScheduledSource = null;
+      this._gaplessScheduledGain = null;
+      this._gaplessScheduledEndTime = 0;
+      this._transitionPlan = null;
+      this._cachedCrossfadeCurves = null;
+
+      this._nextSource = null;
+      this._nextGain = null;
+      this._nextBuffer = null;
+      this._nextFilePath = '';
+      this._nextDurationMs = 0;
+      this._nextStartOffsetMs = 0;
+      this._nextIsStreaming = false;
+
+      source.onended = () => {
+        if (self._generation !== gen) return;
+        if (self._currentSource !== source) return;
+        if (self._gaplessScheduledSource) {
+          self._promoteGaplessScheduled();
+        } else {
+          self._isPlaying = false;
+          if (self.onEnded) self.onEnded();
+        }
+      };
+
+      console.log('[AudioEngine] AutoMix gapless switch (pre-scheduled buffer)');
+
+      if (this.onGaplessSwitch) {
+        setTimeout(function () {
+          if (self._currentSource !== source) return;
+          self.onGaplessSwitch(self.getCurrentPositionMs(), self._currentDurationMs);
+        }, 0);
+      }
+    }
 
     switchToNext() {
       var nextIsBuffer = !!this._nextBuffer && !this._nextIsStreaming;
@@ -3960,6 +4074,8 @@
       this._lastTransitionExecution = '';
       this._lastTransitionRendered = !!this._renderedTransition;
       this._cancelGaplessSchedule();
+      // 专辑连续曲的 seamless 计划：下一首可能早已解码好，立刻按自然结束点重排
+      if (this._autoGaplessEligible()) this._scheduleGaplessSwitch();
       if (plan) {
         console.log('[AudioEngine] AutoMix plan set: ' + (plan.summary ||
           ('style ' + plan.styleId + ' ' + (plan.styleName || ''))) +
@@ -4327,6 +4443,12 @@
       if (this._pendingBufferToStreamingCrossfade || this._isPaused || this._vocalControlEnabled) return;
 
       var plan = this._transitionPlan;
+      // 专辑连续曲的 gapless 计划：不交叠、不渲染、不滑进现场交叉淡化；
+      // 只按当前曲自然结束的音频时钟时刻预排下一首（流式/变速下无法预排时由自然结束推进）。
+      if (plan && plan.seamless) {
+        if (this._autoGaplessEligible()) this._scheduleGaplessSwitch();
+        return;
+      }
       var durMs = this._currentDurationMs;
       if (!(durMs > 0) || !this._ctx) return;
       var cfMs = plan && plan.durationMs > 0 ? plan.durationMs : this._crossfadeDurationMs;

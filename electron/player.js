@@ -1807,6 +1807,15 @@ class MusicPlayer extends EventEmitter {
           trackId: currentTrack.id || '',
           title: currentTrack.title || '',
           artist: currentTrack.artist || currentTrack.album_artist || '',
+          album: currentTrack.album || '',
+          albumArtist: currentTrack.album_artist || '',
+          trackNumber: currentTrack.track_number || 0,
+          discNumber: currentTrack.disc_number || 0,
+          fileSize: currentTrack.file_size || 0,
+          suffix: currentTrack.suffix || '',
+          source: currentTrack.source || 'local',
+          external: !!currentTrack.external,
+          genre: currentTrack.genre || '',
         });
         if (this._webAudioEnabled && needsFFmpeg) {
           this._emitAudioControl('play_streaming', {
@@ -1820,6 +1829,15 @@ class MusicPlayer extends EventEmitter {
             trackId: currentTrack.id || '',
             title: currentTrack.title || '',
             artist: currentTrack.artist || currentTrack.album_artist || '',
+            album: currentTrack.album || '',
+            albumArtist: currentTrack.album_artist || '',
+            trackNumber: currentTrack.track_number || 0,
+            discNumber: currentTrack.disc_number || 0,
+            fileSize: currentTrack.file_size || 0,
+            suffix: currentTrack.suffix || '',
+            source: currentTrack.source || 'local',
+            external: !!currentTrack.external,
+            genre: currentTrack.genre || '',
           });
         }
 
@@ -1904,6 +1922,15 @@ class MusicPlayer extends EventEmitter {
           trackId: currentTrack.id || '',
           title: currentTrack.title || '',
           artist: currentTrack.artist || currentTrack.album_artist || '',
+          album: currentTrack.album || '',
+          albumArtist: currentTrack.album_artist || '',
+          trackNumber: currentTrack.track_number || 0,
+          discNumber: currentTrack.disc_number || 0,
+          fileSize: currentTrack.file_size || 0,
+          suffix: currentTrack.suffix || '',
+          source: currentTrack.source || 'local',
+          external: !!currentTrack.external,
+          genre: currentTrack.genre || '',
         });
         if (this._webAudioEnabled && needsFFmpeg) {
           this._emitAudioControl('play_streaming', {
@@ -1917,6 +1944,15 @@ class MusicPlayer extends EventEmitter {
             trackId: currentTrack.id || '',
             title: currentTrack.title || '',
             artist: currentTrack.artist || currentTrack.album_artist || '',
+            album: currentTrack.album || '',
+            albumArtist: currentTrack.album_artist || '',
+            trackNumber: currentTrack.track_number || 0,
+            discNumber: currentTrack.disc_number || 0,
+            fileSize: currentTrack.file_size || 0,
+            suffix: currentTrack.suffix || '',
+            source: currentTrack.source || 'local',
+            external: !!currentTrack.external,
+            genre: currentTrack.genre || '',
           });
         }
 

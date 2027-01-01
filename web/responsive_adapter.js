@@ -721,6 +721,12 @@
     if (!el || !_isPhone()) return;
     _clearInlineMotion(el);
     el.classList.remove('page-enter', 'mobile-anim-push-in', 'mobile-anim-pop-in');
+    // 整页换页已由 EM.page 播过（或正在播）→ 不再叠一层子页动画
+    if (window.EM && window.EM._paging) return;
+    if (window.EM && typeof window.EM.pageCompact === 'function') {
+      var list = window.EM.pageCompact(el, kind);
+      if (list && list.length) return;
+    }
     void el.offsetWidth;
     var cls = (kind === 'pop') ? 'mobile-anim-pop-in' : 'mobile-anim-push-in';
     el.classList.add(cls);
@@ -732,7 +738,7 @@
       el.removeEventListener('animationend', cleanup);
     }
     el.addEventListener('animationend', cleanup);
-    setTimeout(cleanup, 380);
+    setTimeout(cleanup, 470);
   }
 
   function _ensureSubpageTitleEl() {
@@ -1503,10 +1509,18 @@
         var triggerNext = !cancelled && (dx < -46 || vx < -0.42);
         var triggerPrev = !cancelled && (dx > 46 || vx > 0.42);
 
+        var ems = window.EM;
+        var tmQuick = (ems && ems.timing) ? ems.timing('spatialQuick') : null;
+        var tmFast = (ems && ems.timing) ? ems.timing('spatialFast') : null;
+        var tmFx = (ems && ems.timing) ? ems.timing('effectsFast') : null;
+        var quickCss = tmQuick ? (tmQuick.duration + 'ms ' + tmQuick.easing) : '130ms cubic-bezier(0.3, 0, 0.8, 0.15)';
+        var fastCss = tmFast ? (tmFast.duration + 'ms ' + tmFast.easing) : '250ms cubic-bezier(0.28, 0.88, 0.24, 1)';
+        var fxCss = tmFx ? (tmFx.duration + 'ms ' + tmFx.easing) : '180ms ease';
+
         if (triggerNext || triggerPrev) {
           var outX = triggerNext ? -46 : 46;
           var inX = triggerNext ? 34 : -34;
-          leftEl.style.transition = 'transform 130ms cubic-bezier(0.3, 0, 0.8, 0.15), opacity 130ms ease';
+          leftEl.style.transition = 'transform ' + quickCss + ', opacity ' + fxCss;
           leftEl.style.transform = 'translate3d(' + outX + 'px, 0, 0)';
           leftEl.style.opacity = '0';
 
@@ -1522,7 +1536,7 @@
             leftEl.style.transform = 'translate3d(' + inX + 'px, 0, 0)';
             leftEl.style.opacity = '0';
             void leftEl.offsetWidth;
-            leftEl.style.transition = 'transform 250ms cubic-bezier(0.28, 0.88, 0.24, 1), opacity 220ms ease';
+            leftEl.style.transition = 'transform ' + fastCss + ', opacity ' + fxCss;
             leftEl.style.transform = 'translate3d(0, 0, 0)';
             leftEl.style.opacity = '1';
             mSlideTimer = setTimeout(function () {
@@ -1532,6 +1546,31 @@
               mSlideTimer = null;
             }, 260);
           }, 130);
+        } else if (ems && typeof ems.spring === 'function' && !_reducedMotion()) {
+          // 回弹：从当前阻尼位移 + 当前手指速度接续物理弹簧（松手甩回/继续滑都有惯性）
+          var fromDamped = Math.max(-88, Math.min(88, dx * 0.72));
+          var dampVel = Math.max(-3200, Math.min(3200, vx * 0.72 * 1000));
+          var spring = ems.spring({
+            token: 'spatialFast', from: fromDamped, to: 0, velocity: dampVel,
+            onUpdate: function (v) {
+              var raw = v / 0.72;
+              leftEl.style.transform = 'translate3d(' + v.toFixed(1) + 'px, 0, 0)';
+              leftEl.style.opacity = Math.max(0.45, 1 - Math.abs(raw) / 210).toFixed(3);
+            },
+            onComplete: function () {
+              leftEl.style.transition = '';
+              leftEl.style.transform = '';
+              leftEl.style.opacity = '';
+              mSlideTimer = null;
+            }
+          });
+          mSlideTimer = setTimeout(function () {
+            try { spring.stop(); } catch (e5) {}
+            leftEl.style.transition = '';
+            leftEl.style.transform = '';
+            leftEl.style.opacity = '';
+            mSlideTimer = null;
+          }, 360);
         } else {
           leftEl.style.transition = 'transform 220ms cubic-bezier(0.28, 0.88, 0.24, 1), opacity 200ms ease';
           leftEl.style.transform = 'translate3d(0, 0, 0)';
@@ -1769,6 +1808,7 @@
     var edgeStartTime = 0;
     var edgeLastDx = 0;
     var edgeTarget = null;
+    var edgeSpring = null;
 
     document.addEventListener('touchstart', function (e) {
       if (!_isPhone() || e.touches.length !== 1) return;
@@ -1776,6 +1816,7 @@
       if (document.body.classList.contains('roam-active')) return;
       if (e.target && e.target.closest && e.target.closest('#mini-player')) return;
       var t = e.touches[0];
+      if (edgeSpring) { try { edgeSpring.stop(); } catch (e2) {} edgeSpring = null; }
       var target = _getActiveSubpageDragTarget();
       if (target && t.clientX <= 36) {
         edgeActive = true;
@@ -1833,10 +1874,17 @@
       if (!wasLocked) return;
 
       var shouldCommit = !cancelled && (dx > window.innerWidth * 0.30 || vx > 0.45);
+      // 松手带速度接续弹簧：甩出去/弹回来都从当前位移 + 当前速度起算，
+      // 中途再按住也能立刻打断（跟手），不是从 0 速度重新起跑的 CSS 过渡。
+      var ems = window.EM;
+      var velPx = Math.max(-4200, Math.min(4200, vx * 1000));
       if (shouldCommit) {
-        target.style.transition = 'transform 200ms cubic-bezier(0.32, 0.72, 0, 1)';
-        target.style.transform = 'translate3d(100%, 0, 0)';
-        setTimeout(function () {
+        var endX = window.innerWidth;
+        var fired = false;
+        var afterCommit = function () {
+          if (fired) return;
+          fired = true;
+          edgeSpring = null;
           if (target.id === 'page-container') {
             // 先把旧详情页占住，等 App.navigate() 换回父页，避免返回瞬间闪出旧页
             _holdElementHiddenUntilNextRender(target);
@@ -1845,13 +1893,43 @@
             _triggerActiveSubpageBack(false);
             _clearInlineMotion(target);
           }
-        }, 205);
+        };
+        if (ems && typeof ems.spring === 'function' && !_reducedMotion()) {
+          target.style.transition = 'none';
+          var spOut = ems.spring({
+            token: 'spatialDefault', from: dx, to: endX, velocity: Math.max(0, velPx),
+            onUpdate: function (v) { target.style.transform = 'translate3d(' + v.toFixed(1) + 'px, 0, 0)'; },
+            onComplete: afterCommit
+          });
+          edgeSpring = spOut;
+          setTimeout(function () { try { spOut.stop(); } catch (e3) {} afterCommit(); }, 420);
+        } else {
+          target.style.transition = 'transform 200ms cubic-bezier(0.32, 0.72, 0, 1)';
+          target.style.transform = 'translate3d(100%, 0, 0)';
+          setTimeout(afterCommit, 205);
+        }
       } else {
-        target.style.transition = 'transform 240ms cubic-bezier(0.32, 0.72, 0, 1)';
-        target.style.transform = 'translate3d(0, 0, 0)';
-        setTimeout(function () {
+        var fired2 = false;
+        var afterBounce = function () {
+          if (fired2) return;
+          fired2 = true;
+          edgeSpring = null;
           _clearInlineMotion(target);
-        }, 245);
+        };
+        if (ems && typeof ems.spring === 'function' && !_reducedMotion()) {
+          target.style.transition = 'none';
+          var spBack = ems.spring({
+            token: 'spatialFast', from: dx, to: 0, velocity: velPx,
+            onUpdate: function (v) { target.style.transform = 'translate3d(' + v.toFixed(1) + 'px, 0, 0)'; },
+            onComplete: afterBounce
+          });
+          edgeSpring = spBack;
+          setTimeout(function () { try { spBack.stop(); } catch (e4) {} afterBounce(); }, 480);
+        } else {
+          target.style.transition = 'transform 240ms cubic-bezier(0.32, 0.72, 0, 1)';
+          target.style.transform = 'translate3d(0, 0, 0)';
+          setTimeout(afterBounce, 245);
+        }
       }
     }
 
@@ -1952,14 +2030,20 @@
   // ── 7. 窗口调整尺寸 HUD：拖拽调窗口时冻结背后画面，居中显示分辨率与等效布局 ──
   // 原生 resize 事件已被 index.html 头部内联的 window.__resizeShield 拦下（不派发给任何页面
   // 监听），这里只接收尺寸变化信号：
-  //   · 连续两次以上 resize → 判定为交互式拖拽，弹出蒙层（模糊的窗口快照 + 表面蒙层），
-  //     给 <html> 挂 rz-frozen 让 #app-root 跳过布局/绘制，rz-protect 冻结过渡与动画；
-  //   · 拖拽停手 130ms（或单次 resize 等 80ms 无后续）→ 撤掉冻结，由盾补发一条合成 resize
-  //     让全部监听在最终尺寸上跑一次，HUD 随即淡出。
-  // 最大化 / 贴靠 / 程序化改尺寸只有单次 resize：不弹 HUD，80ms 后照常补发。
+  //   · 拖拽：Windows 主进程通过 bridge 事件 window:resize-session 下发原生 sizing 循环的
+  //     起止（WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE）。会话内第一次 resize 就弹蒙层（模糊窗口
+  //     快照 + 表面蒙层），给 <html> 挂 rz-frozen 让 #app-root 跳过布局/绘制，rz-protect 冻结
+  //     过渡与动画；会话内鼠标按住不动、事件停发也不收尾，只有收到 exit（真正松手）才撤冻结、
+  //     稍等一拍让尾帧尺寸收敛，再由盾补发一条合成 resize，让全部监听在最终尺寸上跑一次，HUD 淡出。
+  //   · 无会话信号时（非 Windows / 事件没到）：连续三次以上 resize 视为拖拽；空闲 RZ_DRAG_IDLE
+  //     后收尾，单次 resize（最大化 / 贴靠 / 程序化）等 RZ_SINGLE_WAIT 后照常补发、不弹 HUD。
+  //     阈值取 3 而不是 2：Windows 最大化动画实测会连发两帧尺寸（939→940 高一像素差），
+  //     两帧就弹会闪一下蒙层。
   var RZ_SINGLE_WAIT = 80;
-  var RZ_DRAG_IDLE = 130;
+  var RZ_DRAG_IDLE = 260;
   var RZ_SNAP_TIMEOUT = 180;
+  var RZ_EXIT_SETTLE = 40;
+  var RZ_SESSION_IDLE = 5000;
   var RZ_LABELS = {
     desktop: ['resize.layout.desktop', 'PC', 'computer'],
     phonePortrait: ['resize.layout.phonePortrait', '手机竖屏', 'smartphone'],
@@ -1969,6 +2053,7 @@
   };
   var _rz = {
     dragging: false,
+    session: false,
     events: 0,
     active: false,
     pending: false,
@@ -1978,6 +2063,7 @@
     gen: 0,
     timer: 0,
     pendingTimer: 0,
+    exitTimer: 0,
     fadeTimer: 0,
     els: null,
   };
@@ -2087,8 +2173,10 @@
   function _endWindowResize() {
     if (_rz.timer) { clearTimeout(_rz.timer); _rz.timer = 0; }
     if (_rz.pendingTimer) { clearTimeout(_rz.pendingTimer); _rz.pendingTimer = 0; }
+    if (_rz.exitTimer) { clearTimeout(_rz.exitTimer); _rz.exitTimer = 0; }
     if (!_rz.dragging) return;
     _rz.dragging = false;
+    _rz.session = false;
     _rz.events = 0;
     var wasActive = _rz.active;
     _rz.active = false;
@@ -2113,6 +2201,31 @@
     }
   }
 
+  // 主进程下发的交互式 sizing 会话边界（Windows WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE）。
+  // 拖动标题栏移动窗口也会有 enter/exit，但期间没有 resize 事件，dragging 始终为 false，直接忽略。
+  function _onWindowResizeSession(phase) {
+    if (phase === 'enter') {
+      if (_rz.exitTimer) { clearTimeout(_rz.exitTimer); _rz.exitTimer = 0; }
+      _rz.session = true;
+      if (_rz.dragging) {
+        if (!_rz.active && !_rz.pending && _rz.events >= 1) _beginResizeHud();
+        if (_rz.timer) { clearTimeout(_rz.timer); _rz.timer = 0; }
+        _rz.timer = setTimeout(_endWindowResize, RZ_SESSION_IDLE);
+      }
+      return;
+    }
+    if (phase !== 'exit') return;
+    _rz.session = false;
+    if (_rz.timer) { clearTimeout(_rz.timer); _rz.timer = 0; }
+    if (!_rz.dragging) return;
+    // 尾帧 resize 事件可能晚于 exit 到达：稍等一拍再收尾，让 lastW/lastH 落到最终尺寸
+    if (_rz.exitTimer) clearTimeout(_rz.exitTimer);
+    _rz.exitTimer = setTimeout(function () {
+      _rz.exitTimer = 0;
+      _endWindowResize();
+    }, RZ_EXIT_SETTLE);
+  }
+
   function _onWindowResizeGated() {
     if (!document.body) {
       if (window.__resizeShield && typeof window.__resizeShield.replay === 'function') {
@@ -2125,10 +2238,12 @@
     _rz.lastH = window.innerHeight || 0;
     _rz.events++;
     _rz.dragging = true;
-    if (!_rz.active && !_rz.pending && _rz.events >= 2) _beginResizeHud();
+    if (!_rz.active && !_rz.pending && (_rz.session || _rz.events >= 3)) _beginResizeHud();
     if (_rz.active) _updateResizeHudContent();
     if (_rz.timer) clearTimeout(_rz.timer);
-    var wait = (!_rz.active && !_rz.pending) ? RZ_SINGLE_WAIT : RZ_DRAG_IDLE;
+    var wait;
+    if (_rz.session) wait = RZ_SESSION_IDLE; // 会话内只当看门狗用；真正松手由 exit 收尾
+    else wait = (!_rz.active && !_rz.pending) ? RZ_SINGLE_WAIT : RZ_DRAG_IDLE;
     _rz.timer = setTimeout(_endWindowResize, wait);
   }
 
@@ -2191,6 +2306,7 @@
     }
 
     if (window.__bridge && window.__bridge.on) {
+      window.__bridge.on('window:resize-session', _onWindowResizeSession);
       window.__bridge.on('settings_changed', function (raw) {
         try {
           _applyNavSettings(typeof raw === 'string' ? JSON.parse(raw) : raw);

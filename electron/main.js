@@ -1043,6 +1043,21 @@ function createMainWindow() {
   mainWindow.on('enter-full-screen', () => _pushFullscreenState(true));
   mainWindow.on('leave-full-screen', () => _pushFullscreenState(false));
 
+  // 交互式拖拽窗口改尺寸的起止（Windows 原生 sizing 循环的 WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE）。
+  // 拖拽途中鼠标按住不动时 WM_SIZE 会完全停发（实测按住 0.9s 无任何消息），渲染侧只靠
+  // resize 事件空闲超时会把「还按着没松手」误判成松手，提前撤掉冻结蒙层、切掉布局；
+  // 这两个消息给出会话的真实边界，渲染侧据此只在真正松手后才收尾。
+  // 拖动标题栏移动窗口时同一对消息也会触发——没有 resize 事件时渲染侧直接忽略。
+  if (process.platform === 'win32') {
+    const sendResizeSession = (phase) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('bridge:event', { event: 'window:resize-session', payload: phase });
+      }
+    };
+    mainWindow.hookWindowMessage(0x0231, () => sendResizeSession('enter'));
+    mainWindow.hookWindowMessage(0x0232, () => sendResizeSession('exit'));
+  }
+
   // 前台/后台只按变化通知一次：最小化会连着触发 blur + minimize，
   // 重复下发会让渲染侧多做一次状态对齐。
   // 🔴 这里不再「后台即挂起」（以前会 suspendDecoders、渲染侧还会冻结更新）：

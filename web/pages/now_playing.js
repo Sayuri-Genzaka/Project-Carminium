@@ -4850,9 +4850,16 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
     }
   };
 
+  function _emEffectEase() {
+    try {
+      if (window.EM && typeof window.EM.easing === 'function') return window.EM.easing('effectsDefault');
+    } catch (e) { }
+    return 'cubic-bezier(0.34, 0.80, 0.34, 1.00)';
+  }
+
   function _animateGlitch(toHidden) {
     var dur = _glitchDuration;
-    var ease = 'cubic-bezier(0.34, 0.80, 0.34, 1.00)'; // M3E effects spring default
+    var ease = _emEffectEase(); // M3E effects spring default（引擎接管时是采样弹簧曲线）
 
     var targets = [
       els.title, els.artist, els.album,
@@ -4879,11 +4886,12 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
 
   function _setMysteryVisuals(toHidden) {
     var dur = _glitchDuration + 'ms';
+    var emEase = _emEffectEase();
     if (toHidden) {
-      els.coverImg.style.transition = 'opacity ' + dur + ', filter ' + dur;
+      els.coverImg.style.transition = 'opacity ' + dur + ' ' + emEase + ', filter ' + dur + ' ' + emEase;
       els.coverImg.style.opacity = '0';
       els.coverImg.style.filter = 'blur(12px)';
-      els.lyricsWrap.style.transition = 'filter ' + dur + ', opacity ' + dur;
+      els.lyricsWrap.style.transition = 'filter ' + dur + ' ' + emEase + ', opacity ' + dur + ' ' + emEase;
       els.lyricsWrap.style.filter = 'blur(8px)';
       els.lyricsWrap.style.opacity = '0.15';
       _setBgCover(null);
@@ -4893,10 +4901,10 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       lastGroupIdx = -1;
       _miniLrcClear();
     } else {
-      els.coverImg.style.transition = 'opacity ' + dur + ', filter ' + dur;
+      els.coverImg.style.transition = 'opacity ' + dur + ' ' + emEase + ', filter ' + dur + ' ' + emEase;
       els.coverImg.style.opacity = '';
       els.coverImg.style.filter = '';
-      els.lyricsWrap.style.transition = 'filter ' + dur + ', opacity ' + dur;
+      els.lyricsWrap.style.transition = 'filter ' + dur + ' ' + emEase + ', opacity ' + dur + ' ' + emEase;
       els.lyricsWrap.style.filter = '';
       els.lyricsWrap.style.opacity = '';
       setTimeout(function () {
@@ -5349,8 +5357,19 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
       ], { duration: coverDur, easing: MIX_EASE_SPATIAL, fill: 'forwards' });
     }
 
-    // 5) 落地后收尾：去掉叠加层（主封面/主标题已就位）+ 其余信息入场
-    var settleMs = Math.max(titleDur, coverDur, 300) + 20;
+    // 5) 落地后收尾：去掉叠加层（主封面/主标题已就位）+ 其余信息入场。
+    // 收尾时刻取「实际排程时长」（引擎会把长动画收紧，不能按原始 titleDur/coverDur 死等，
+    // 否则动画早已落位、主标题/主封面却还藏着，收尾瞬间才突然换图 = 闪一下）。
+    var settleMs = 0;
+    for (var ai = 0; ai < anims.length; ai++) {
+      try {
+        var tm = anims[ai].effect.getTiming();
+        var dd = (Number(tm.duration) || 0) + (Number(tm.delay) || 0);
+        if (dd > settleMs) settleMs = dd;
+      } catch (_) { }
+    }
+    if (!settleMs) settleMs = Math.max(titleDur, coverDur, 300);
+    settleMs += 20;
     _mixFx.handoffTimer = setTimeout(function () {
       _mixFx.handoffTimer = 0;
       for (var i = 0; i < anims.length; i++) { try { anims[i].cancel(); } catch (_) {} }
@@ -7909,7 +7928,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
        · 只动 transform / opacity / 单个封面圆角，不触发大区域重栅格；
        · prefers-reduced-motion 下跳过所有形变，直接切换。
      ═══════════════════════════════════════════════════════════════════ */
-  var _MORPH_MS = 340;
+  var _MORPH_MS = 220;
   var _MORPH_EASE = 'cubic-bezier(0.38, 1.21, 0.22, 1)';
   var _MORPH_PAIRS = [
     { key: 'cover',    pane: '#np-cover',       mini: '#mini-player .mini-player-cover', radius: true },
@@ -8183,7 +8202,7 @@ if (_videoBg) _videoBg.updatePosition(clampedMs);
           _morphTrack(node.animate([
             { opacity: 0, transform: 'translateY(8px)' },
             { opacity: 1, transform: 'translateY(0px)' }
-          ], { duration: 240, delay: (delay || 0) + idx * 24, easing: _MORPH_EASE, fill: 'backwards' }));
+          ], { duration: 240, delay: (delay || 0) + idx * 12, easing: _MORPH_EASE, fill: 'backwards' }));
         } catch (e) {}
       })(el, i);
     }

@@ -1295,9 +1295,8 @@
   };
 
   // ── M3 Expressive 页面切换：新旧页面并行交叉形变 ──────────────────────
-  // 旧页节点原样搬进一个 fixed 剪裁层（保留当前滚动位置），新页立刻在原位渲染；
-  // 旧页加速淡出并向反方向位移/微缩，新页用空间弹簧从行进方向滑入（带过冲），
-  // 新页的顶层块再按 22ms 错峰淡入。两层同帧起跑，不再等旧页退场再渲染。
+  // 旧页节点原样搬进内容区内的快照层（保留当前滚动位置），新页立刻在原位渲染；
+  // 随后由 EM.page 播放 Android 10/11 缩放转场（新旧页同帧起跑，见 expressive_motion.js 第 4 节）。
   let _pageMorph = null;
 
   function _finishPageMorph() {
@@ -1310,14 +1309,14 @@
     }
     if (st.layer && st.layer.parentNode) st.layer.parentNode.removeChild(st.layer);
     if (st.container) st.container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back');
+    if (window.EM && window.EM.shared && window.EM.shared.cancel) { try { window.EM.shared.cancel(); } catch (e) { } }
   }
 
+  // 逻辑导航顺序（不是 DOM 顺序）：手机/平板会把侧栏项重排、隐藏进「更多」，
+  // 按 DOM 里出现位置判断方向会把「发现 → 专辑」误判成后退。
+  var _NAV_ORDER = ['your_mix', 'music', 'albums', 'artists', 'folders', 'history', 'liked', 'playlists', 'settings'];
   function _pageNavIndex(id) {
-    var items = document.querySelectorAll('.nav-item[data-page]');
-    for (var i = 0; i < items.length; i++) {
-      if (items[i].getAttribute('data-page') === id) return i;
-    }
-    return -1;
+    return _NAV_ORDER.indexOf(id);
   }
 
   function _makeOldPageLayer(container) {
@@ -1328,27 +1327,55 @@
     if (paneRect.width < 2 || paneRect.height < 2) return null;
     var paneCs = window.getComputedStyle(pane);
 
+    // 快照层挂进内容区（.content-pane）：Android 10/11 缩放转场里新页会以视口中心缩到
+    // 0.85、旧页要垫在下层放大并压暗 —— 都必须在内容区自己的层叠上下文与圆角裁切内完成。
+    // clip 外壳负责钉在视口位置并裁掉缩放溢出（否则 1.05 倍会撑大内容区可滚动范围），
+    // 内部 layer 做淡出、stage 做缩放、inner 承载原页面（保留滚动位置 + 容器查询上下文）。
+    var clip = document.createElement('div');
+    clip.className = 'page-morph-clip';
+    clip.setAttribute('aria-hidden', 'true');
+    if ('inert' in clip) clip.inert = true;
+    var cs0 = clip.style;
+    cs0.position = 'absolute';
+    cs0.left = '0px';
+    cs0.top = pane.scrollTop + 'px';
+    cs0.width = paneRect.width + 'px';
+    cs0.height = paneRect.height + 'px';
+    cs0.overflow = 'hidden';
+    cs0.pointerEvents = 'none';
+    cs0.zIndex = '-1';
+
     var layer = document.createElement('div');
     layer.className = 'page-morph-old';
-    layer.setAttribute('aria-hidden', 'true');
-    if ('inert' in layer) layer.inert = true;
     var ls = layer.style;
-    ls.position = 'fixed';
-    ls.left = paneRect.left + 'px';
-    ls.top = paneRect.top + 'px';
-    ls.width = paneRect.width + 'px';
-    ls.height = paneRect.height + 'px';
+    ls.position = 'absolute';
+    ls.left = '0px';
+    ls.top = '0px';
+    ls.width = '100%';
+    ls.height = '100%';
     ls.overflow = 'hidden';
-    ls.pointerEvents = 'none';
-    ls.zIndex = '40';
-    ls.borderRadius = paneCs.borderTopLeftRadius;
     ls.background = paneCs.backgroundColor;
-    ls.transformOrigin = 'center center';
+
+    // 旧页内容搬进 stage（真正被动画的元素：缩放交给 EM.page 驱动）；
+    // layer 负责 overflow hidden 与旧页淡出，inner 承载原页面内容（含滚动偏移）。
+    var stage = document.createElement('div');
+    stage.className = 'page-morph-old-stage';
+    stage.style.position = 'absolute';
+    stage.style.left = '0';
+    stage.style.top = '0';
+    stage.style.width = '100%';
+    stage.style.height = '100%';
+    stage.style.willChange = 'transform';
 
     var inner = document.createElement('div');
     inner.className = 'page-morph-old-inner';
     inner.style.width = pageRect.width + 'px';
     inner.style.transform = 'translateY(' + (-pane.scrollTop) + 'px)';
+    // 旧页节点搬出 #page-container 会丢掉 ympage 容器查询上下文：@container 规则失效、
+    // 100cqw 回退到视口宽度，发现页卡片（--ym-card-w / 手机卡片宽）会在退场瞬间按错误尺寸
+    // 整体重排（拼贴封面被撑大）。在快照内重建同名 inline-size 容器，让旧页布局与搬出前一致。
+    inner.style.containerType = 'inline-size';
+    inner.style.containerName = 'ympage';
 
     // 旧页节点原样搬过去（不克隆），先摘掉 id 防止与新页短暂重名
     var nodes = Array.prototype.slice.call(container.childNodes);
@@ -1361,9 +1388,11 @@
       }
       inner.appendChild(node);
     }
-    layer.appendChild(inner);
-    document.body.appendChild(layer);
-    return layer;
+    stage.appendChild(inner);
+    layer.appendChild(stage);
+    clip.appendChild(layer);
+    pane.appendChild(clip);
+    return clip;
   }
 
   function navigate(pageId, params) {
@@ -1408,10 +1437,23 @@
       try { App.pageDock.releaseMemory(); } catch (e) {  }
     }
 
-    // 行进方向：返回固定向左；其余按导航顺序判断，详情页默认向右
+    // 行进方向：返回固定倒放（-1）；其余按导航顺序判断，详情推入默认正向（+1）
     var dir = 1;
-    if (goingBack) {
+    var samePageReturn = !!(window.EM && window.EM._navBack);
+    if (window.EM) window.EM._navBack = false;
+    if (goingBack || samePageReturn) {
       dir = -1;
+    } else if (leavingPage && leavingPage === pageId) {
+      // 同页详情（探新合集 / 专辑 / 艺人 / 歌单）：带详情参数进入算「前进」，
+      // 无参数回到同页列表（再点当前导航项 / 手机返回）算「退回」
+      var hasDetailParams = false;
+      if (params && typeof params === 'object') {
+        for (var pk in params) {
+          if (Object.prototype.hasOwnProperty.call(params, pk) &&
+              params[pk] !== undefined && params[pk] !== null && params[pk] !== '') { hasDetailParams = true; break; }
+        }
+      }
+      dir = hasDetailParams ? 1 : -1;
     } else if (leavingPage && leavingPage !== pageId) {
       var oldIdx = _pageNavIndex(leavingPage);
       var newIdx = _pageNavIndex(pageId);
@@ -1455,56 +1497,49 @@
       }
     };
 
-    if (useInternalTransition || reducedMotion) {
-      // about 内部转场 / 减少动态效果：直接换内容（沿用极短调度）
+    if (useInternalTransition || reducedMotion || !window.EM || typeof window.EM.page !== 'function') {
+      // about 内部转场 / 减少动态效果 / 引擎缺席：直接换内容（沿用极短调度）
       container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back');
       pageSwapTimer = setTimeout(renderPage, useInternalTransition ? 10 : 0);
     } else {
-      // 旧页快照层（保留原滚动位置）→ 立即渲染新页 → 两层同帧并行转场
+      // 旧页快照层（保留原滚动位置）→ 立即渲染新页 → 引擎按 Android 10/11 缩放观感 + M3E 弹簧节奏驱动：
+      // 前进＝新页 0.88→1（始终不透明），旧页在下层 1→1.06 并压暗；
+      // 返回＝旧页在上层缩到 0.92 并淡出，回归页自 1.08→1。方向由 dir 决定，保证「从哪来回哪去」。
       var layer = _makeOldPageLayer(container);
+      window.EM._paging = true;
       renderPage();
 
-      container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back');
-      void container.offsetWidth;
-      container.classList.add('page-enter', dir > 0 ? 'page-enter-forward' : 'page-enter-back');
+      container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back',
+        'mobile-anim-push-in', 'mobile-anim-pop-in');
 
-      var anims = [];
-      if (layer && typeof layer.animate === 'function') {
-        try {
-          anims.push(layer.animate([
-            { opacity: 1, transform: 'translate3d(0px, 0px, 0px) scale(1)' },
-            { opacity: 0, transform: 'translate3d(' + (-dir * 26) + 'px, 0px, 0px) scale(0.985)' }
-          ], { duration: 140, easing: 'cubic-bezier(0.30, 0.00, 0.80, 0.15)', fill: 'forwards' }));
-        } catch (e) {}
+      // 共享元素：点击时记下的卡片封面 → 新页详情封面，flyTo 找不到目标就静默跳过
+      if (window.EM.shared && typeof window.EM.shared.flyTo === 'function') {
+        try { window.EM.shared.flyTo(container); } catch (e) { }
       }
 
-      // 新页顶层块错峰淡入（只动 opacity，合成层即可）
-      var kids = [];
-      for (var k = 0; k < container.children.length && kids.length < 6; k++) {
-        var kid = container.children[k];
-        if (kid.classList && (kid.classList.contains('page-dock') || kid.classList.contains('pd-dock'))) continue;
-        kids.push(kid);
-      }
-      for (var c = 0; c < kids.length; c++) {
-        try {
-          anims.push(kids[c].animate([
-            { opacity: 0 },
-            { opacity: 1 }
-          ], { duration: 220, delay: 40 + c * 22, easing: 'cubic-bezier(0.34, 0.80, 0.34, 1.00)', fill: 'backwards' }));
-        } catch (e) {}
-      }
-
-      var state = {
-        layer: layer,
-        container: container,
-        anims: anims,
-        timer: setTimeout(function () {
-          if (_pageMorph === state) _pageMorph = null;
+      var state = { layer: layer, container: container, anims: [], timer: null };
+      _pageMorph = state;
+      state.anims = window.EM.page({
+        incoming: container,
+        outgoing: layer,
+        dir: dir,
+        onDone: function () {
+          // 只有仍是当前转场时才能清 _paging：被新一次 navigate 顶掉时由新转场接管
+          if (_pageMorph !== state) return;
+          window.EM._paging = false;
+          _pageMorph = null;
           container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back');
           if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
-        }, 400)
-      };
-      _pageMorph = state;
+        }
+      }) || [];
+      state.timer = setTimeout(function () {
+        // 兜底：动画事件被系统吞掉时也不能把旧页快照层留在屏幕上
+        if (_pageMorph !== state) return;
+        window.EM._paging = false;
+        _pageMorph = null;
+        container.classList.remove('page-enter', 'page-enter-forward', 'page-enter-back');
+        if (layer && layer.parentNode) layer.parentNode.removeChild(layer);
+      }, 460);
     }
 
     if (App.titlebar && App.titlebar.updateBackButton) App.titlebar.updateBackButton();
@@ -3144,9 +3179,60 @@
     };
   }
 
-  /** AM++ 过渡规划自行判断 BeatMatched / Smart / DeadAir / Fallback，不再有专辑连号特判。 */
+  /**
+   * 专辑连续曲＝同专辑 + 同碟/紧邻下一碟 + 轨号紧接。纯结构判定（不看边界留白），
+   * 必须保留作者设计的原曲自然衔接（gapless），不能被 AM++ 的 BeatMatched/Smart 交叠过渡覆盖。
+   */
   function _isAlbumSequence(cur, next) {
-    return false;
+    if (!cur || !next) return false;
+    var albumA = String(cur.album || '').trim();
+    var albumB = String(next.album || '').trim();
+    if (!albumA || albumA !== albumB) return false;
+    var artistA = String(cur.albumArtist || '').trim().toLowerCase();
+    var artistB = String(next.albumArtist || '').trim().toLowerCase();
+    if (artistA && artistB && artistA !== artistB) return false;
+    var trackA = Number(cur.trackNumber) || 0;
+    var trackB = Number(next.trackNumber) || 0;
+    if (trackA <= 0 || trackB <= 0) return false;
+    var discA = Number(cur.discNumber) || 0;
+    var discB = Number(next.discNumber) || 0;
+    if (discA === discB) return trackB === trackA + 1;
+    return discB === discA + 1 && trackB === 1;
+  }
+
+  /**
+   * 专辑连续曲的 gapless 计划：durationMs=0 / transitionStartMs=-1，不交叠、不渲染、
+   * 不点亮过渡 UI；引擎在当前曲自然结束的音频时钟时刻预排下一首（plan.seamless）。
+   */
+  function _albumSequencePlan() {
+    return {
+      v: 1,
+      engine: 'carminium-automix',
+      strategy: 'album-sequence',
+      styleId: 0,
+      styleName: 'Gapless',
+      source: 'Gapless',
+      seamless: true,
+      gaplessFallback: false,
+      preserveOriginal: true,
+      a: _currentProfileId || '',
+      b: _nextProfileId || '',
+      outgoingStartMs: -1,
+      transitionStartMs: -1,
+      exitMs: -1,
+      entryMs: 0,
+      incomingStartMs: 0,
+      nextStartOffsetMs: 0,
+      durationMs: 0,
+      crossfadeDurationMs: 0,
+      outgoingSpanMs: 0,
+      incomingSpanMs: 0,
+      outgoingEndMs: 0,
+      incomingEndMs: 0,
+      confidence: 1,
+      summary: 'Gapless (专辑连续曲)',
+      __pairKey: (_currentProfileId || '') + '|' + (_nextProfileId || ''),
+    };
   }
 
   /** 取（或重取）当前曲档案；token 变化即作废更早的请求 */
@@ -3343,6 +3429,17 @@
     }
     // 过渡已经排进音频时钟后绝不再换计划；分析回调只能影响下一对歌曲。
     if (_lastPlan && (_audioEngine._crossfadeActive || _audioEngine._renderedTransition)) return;
+
+    // 专辑连续曲：直接给 gapless 计划，不请求 AM++ 交叠过渡（AM++ 不认识专辑曲序）。
+    if (_isAlbumSequence(_currentTrackMeta, _nextTrackMeta)) {
+      var gaplessPairKey = (_currentProfileId || '') + '|' + (_nextProfileId || '');
+      var retainedGapless = !!(_lastPlan && _lastPlan.seamless &&
+        _lastPlan.__pairKey === gaplessPairKey);
+      if (retainedGapless && _audioEngine._transitionPlan === _lastPlan) return;
+      _cancelPlanRequest();
+      _applyTransitionPlan(retainedGapless ? _lastPlan : _albumSequencePlan(), retainedGapless);
+      return;
+    }
 
     var options = {
       // AM++ Core27：过渡点必须至少比当前播放位置晚 10.5 秒
